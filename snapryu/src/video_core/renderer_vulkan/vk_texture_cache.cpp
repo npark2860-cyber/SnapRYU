@@ -30,6 +30,7 @@
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/nx2.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/samples_helper.h"
@@ -217,9 +218,113 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
     return image_ci;
 }
 
+// A large color array in a Switch 2 sparse region (Mario Kart World's 8192x8192x68 ASTC terrain
+// arrays, 1.42 GiB each, of which the game maps a few layers): created unbacked, each layer gets
+// device memory as it is written (Image::BindLayers), as on the console only mapped tiles have
+// memory. Only formats the host samples as the guest stores them, so layers upload one by one
+// (Lichii UsesSparseLayers; native ASTC/BCn added for devices that sample them).
+[[nodiscard]] bool UsesSparseLayers(const Device& device, const ImageInfo& info, GPUVAddr gpu_addr) {
+    if (!device.CanUseUnbackedSparseImages() ||
+        (!device.IsSparseResidencyImage2DSupported() && !device.UnboundSparseImageReadsZero()) ||
+        info.type != ImageType::e2D || info.resources.layers <= 1 || info.num_samples != 1 ||
+        VideoCore::Surface::GetFormatType(info.format) !=
+            VideoCore::Surface::SurfaceType::ColorTexture) {
+        return false;
+    }
+    if ((IsPixelFormatASTC(info.format) && !device.IsOptimalAstcSupported()) ||
+        (IsPixelFormatBCn(info.format) && !device.IsOptimalBcnSupported())) {
+        return false;
+    }
+    const u32 size = VideoCommon::CalculateGuestSizeInBytes(info);
+    return size >= (32U << 20) && Tegra::Nx2InSparseRegion(gpu_addr, size);
+}
+
+// Whether SparseLayers images use image residency (blocks bound per level) rather than one opaque
+// range per layer. Where unbound sparse memory reads zero (Turnip on Windows) the layers stay
+// opaque ranges, as they were before the driver offered residency.
+[[nodiscard]] bool SparseLayersUseResidency(const Device& device) {
+    return device.IsSparseResidencyImage2DSupported() && !device.UnboundSparseImageReadsZero();
+}
+
+// A large single 2D image in a Switch 2 sparse region (Mario Kart World's world-sized R8/RG16/R16
+// masks, 170-341 MiB, of which the game maps a few MiB): created with image residency and no
+// memory, then each host sparse block under a tile the game maps gets memory of its own
+// (Image::BindTiles), as on the console only mapped tiles have memory (Lichii UsesSparseTiles,
+// its unbound mode only). Formats of one texel per block that the host samples as they are.
+// SNAPRYU_NX2_SPARSE_TILES=0 turns it off.
+[[nodiscard]] bool UsesSparseTiles(const Device& device, const ImageInfo& info, GPUVAddr gpu_addr) {
+    static const bool enabled = [] {
+        const char* const env = std::getenv("SNAPRYU_NX2_SPARSE_TILES");
+        return env == nullptr || env[0] != '0';
+    }();
+    if (!enabled || !device.IsSparseResidencyImage2DSupported() ||
+        !device.CanUseUnbackedSparseImages() || info.type != ImageType::e2D ||
+        info.resources.layers != 1 || info.num_samples != 1 || info.size.depth != 1 ||
+        info.block.width != 0 || VideoCore::Surface::DefaultBlockWidth(info.format) != 1 ||
+        VideoCore::Surface::DefaultBlockHeight(info.format) != 1 ||
+        VideoCore::Surface::GetFormatType(info.format) !=
+            VideoCore::Surface::SurfaceType::ColorTexture) {
+        return false;
+    }
+    const u32 size = VideoCommon::CalculateGuestSizeInBytes(info);
+    return size >= (32U << 20) && Tegra::Nx2InSparseRegion(gpu_addr, size);
+}
+
+// The view formats a sparse tiled image keeps when its full list can't be created with residency:
+// the formats of its own component layout. Turnip without ubwc_all_formats_compatible (X1-85)
+// makes a mutable image linear, and refuses residency for it, when its view list mixes R8G8 with
+// R16 or has component swaps (tu_image_sparse_residency_forces_linear), which the 16 and 32 bit
+// view classes do. 0: no group, the image keeps its list.
+[[nodiscard]] int SparseViewGroup(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R8_UNORM:
+    case VK_FORMAT_R8_SNORM:
+    case VK_FORMAT_R8_UINT:
+    case VK_FORMAT_R8_SINT:
+    case VK_FORMAT_R8_SRGB:
+        return 1;
+    case VK_FORMAT_R16_UNORM:
+    case VK_FORMAT_R16_SNORM:
+    case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R16_SFLOAT:
+        return 2;
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_UINT:
+    case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R16G16_SFLOAT:
+        return 3;
+    case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8G8_SNORM:
+    case VK_FORMAT_R8G8_UINT:
+    case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R8G8_SRGB:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+// Device-local memory a texture cache image that may fail leaves free for staging buffers, the
+// stream buffer and the driver (SNAPRYU_NX2_IMAGE_RESERVE_MIB, default 1024; images under 64 MiB
+// keep a quarter of it).
+[[nodiscard]] VkDeviceSize ImageReserveBytes() {
+    static const VkDeviceSize reserve = [] {
+        const char* const env = std::getenv("SNAPRYU_NX2_IMAGE_RESERVE_MIB");
+        const VkDeviceSize mib = env != nullptr ? std::strtoull(env, nullptr, 10) : 1024;
+        LOG_INFO(Render_Vulkan, "Switch 2 texture images leave {} MiB of the budget free", mib);
+        return mib << 20;
+    }();
+    return reserve;
+}
+
 [[nodiscard]] vk::Image MakeImage(const Device& device, const MemoryAllocator& allocator,
                                   const ImageInfo& info, std::span<const VkFormat> view_formats,
-                                  std::optional<VkFormat> format_override = {}) {
+                                  std::optional<VkFormat> format_override = {},
+                                  bool unbacked = false, bool may_fail = false,
+                                  bool residency = false,
+                                  std::vector<VkFormat>* kept_view_formats = nullptr) {
     if (info.type == ImageType::Buffer) {
         return vk::Image{};
     }
@@ -246,6 +351,51 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
         if (device.IsKhrImageFormatListSupported()) {
             image_ci.pNext = &image_format_list;
         }
+    }
+    if (unbacked) {
+        if (vk::Image image = allocator.CreateUnbackedImage(image_ci, residency)) {
+            return image;
+        }
+        const int group = SparseViewGroup(image_ci.format);
+        if (residency && kept_view_formats != nullptr && view_formats.size() > 1 && group != 0) {
+            // Again with only the view formats of its own layout (see SparseViewGroup).
+            std::vector<VkFormat> kept{image_ci.format}; // its own format first
+            for (const VkFormat view_format : view_formats) {
+                if (SparseViewGroup(view_format) == group &&
+                    std::ranges::find(kept, view_format) == kept.end()) {
+                    kept.push_back(view_format);
+                }
+            }
+            VkImageCreateInfo kept_ci = image_ci;
+            const VkImageFormatListCreateInfo kept_list{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                .pNext = nullptr,
+                .viewFormatCount = static_cast<u32>(kept.size()),
+                .pViewFormats = kept.data(),
+            };
+            if (kept.size() > 1) {
+                kept_ci.pNext = device.IsKhrImageFormatListSupported() ? &kept_list : nullptr;
+            } else {
+                kept_ci.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                                   VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+                kept_ci.pNext = nullptr;
+            }
+            if (vk::Image image = allocator.CreateUnbackedImage(kept_ci, residency)) {
+                LOG_ERROR(Render_Vulkan,
+                          "Sparse image {}x{} (format {}): created with {} of its {} view formats",
+                          image_ci.extent.width, image_ci.extent.height,
+                          static_cast<u32>(image_ci.format), kept.size(), view_formats.size());
+                *kept_view_formats = std::move(kept);
+                return image;
+            }
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "Sparse image {}x{} ({} layers, format {}) could not be created; backing it",
+                    image_ci.extent.width, image_ci.extent.height, image_ci.arrayLayers,
+                    static_cast<u32>(image_ci.format));
+    }
+    if (may_fail) {
+        return allocator.TryCreateImage(image_ci, ImageReserveBytes());
     }
     return allocator.CreateImage(image_ci);
 }
@@ -1803,6 +1953,10 @@ u64 TextureCacheRuntime::GetDeviceMemoryUsage() const {
     return device.GetDeviceMemoryUsage();
 }
 
+u64 TextureCacheRuntime::GetDeviceMemoryBudget() const {
+    return device.GetDeviceMemoryBudget();
+}
+
 bool TextureCacheRuntime::CanDownloadMsaa(const VideoCommon::ImageInfo& info) const {
     const VkImageAspectFlags aspect_mask = ImageAspectMask(info.format);
     if ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
@@ -1884,8 +2038,45 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
       runtime{&runtime_},
       original_image(MakeImage(runtime_.device, runtime_.memory_allocator, info,
-                               runtime->ViewFormats(info.format))),
+                               runtime->ViewFormats(info.format), {},
+                               UsesSparseLayers(runtime_.device, info, gpu_addr_) ||
+                                   UsesSparseTiles(runtime_.device, info, gpu_addr_),
+                               Settings::CurrentProgramIsSwitch2(),
+                               UsesSparseTiles(runtime_.device, info, gpu_addr_) ||
+                                   SparseLayersUseResidency(runtime_.device),
+                               &kept_view_formats)),
       aspect_mask(ImageAspectMask(info.format)) {
+    if (OutOfMemory()) {
+        return; // left out of the texture cache (JoinImages)
+    }
+    if (guest_size_bytes >= (64U << 20) || info.size.width * info.size.height >= 4096U * 4096U) {
+        LOG_INFO(Render_Vulkan,
+                 "Large guest image at {:#x}: {}x{}x{} pixel format {}, type {}, {} levels, "
+                 "{} layers, {} samples, guest {} MiB, unbacked {}",
+                 gpu_addr_, info.size.width, info.size.height, info.size.depth,
+                 static_cast<u32>(info.format), static_cast<u32>(info.type),
+                 info.resources.levels, info.resources.layers, info.num_samples,
+                 guest_size_bytes >> 20, original_image.IsUnbacked());
+    }
+    if (original_image.IsUnbacked() && info.resources.layers == 1) {
+        if (InitSparseTiles()) {
+            flags |= VideoCommon::ImageFlagBits::Unbacked | VideoCommon::ImageFlagBits::SparseTiles;
+        } else {
+            // Without usable sparse blocks: a backed image, as before.
+            kept_view_formats.clear();
+            original_image = MakeImage(runtime_.device, runtime_.memory_allocator, info,
+                                       runtime->ViewFormats(info.format), {}, false,
+                                       Settings::CurrentProgramIsSwitch2());
+            if (OutOfMemory()) {
+                return;
+            }
+        }
+    } else if (original_image.IsUnbacked()) {
+        flags |= VideoCommon::ImageFlagBits::Unbacked;
+        if (InitSparseLayers()) {
+            flags |= VideoCommon::ImageFlagBits::SparseLayers;
+        }
+    }
     if (IsPixelFormatASTC(info.format) && !runtime->device.IsOptimalAstcSupported()) {
         switch (Settings::values.accelerate_astc.GetValue()) {
         case Settings::AstcDecodeMode::Gpu:
@@ -1922,6 +2113,512 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
 }
 
 Image::Image(const VideoCommon::NullImageParams& params) : VideoCommon::ImageBase{params} {}
+
+bool Image::InitSparseLayers() {
+    const Device& device = runtime->device;
+    const VkImage handle = *original_image;
+    if (!SparseLayersUseResidency(device)) {
+        // Sparse binding only: each layer (all its levels) is one opaque range of the image's
+        // memory, bound whole. The layers must split the memory evenly into whole sparse blocks
+        // (Turnip lays 2D arrays out layer by layer: 8192x8192 ASTC 8x8 x 12 levels = 22478848
+        // bytes a layer).
+        auto s = std::make_unique<SparseLayerMemory>();
+        s->allocator = &runtime->memory_allocator;
+        s->requirements = device.GetLogical().GetImageMemoryRequirements(handle);
+        s->opaque_layers = true;
+        const u64 layers = static_cast<u64>(info.resources.layers);
+        const u64 tile = s->requirements.alignment;
+        if (layers == 0 || tile == 0 || s->requirements.size % layers != 0 ||
+            (s->requirements.size / layers) % tile != 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "Sparse layered image {:#x}: {} bytes don't split into {} layers of whole "
+                        "{} byte blocks; not using sparse layers",
+                        gpu_addr, s->requirements.size, layers, tile);
+            return false;
+        }
+        s->levels = static_cast<u32>(info.resources.levels);
+        s->layer_bytes = s->requirements.size / layers;
+        s->layer_memory.assign(static_cast<size_t>(layers), VK_NULL_HANDLE);
+        LOG_INFO(Render_Vulkan,
+                 "Sparse layered image {:#x}: {}x{} {} levels {} layers, {} KiB a layer, bound as "
+                 "opaque ranges",
+                 gpu_addr, info.size.width, info.size.height, s->levels, layers,
+                 s->layer_bytes >> 10);
+        sparse_layers = std::move(s);
+        return true;
+    }
+    const auto requirements = device.GetLogical().GetImageSparseMemoryRequirements(handle);
+    const auto it = std::ranges::find_if(requirements, [](const auto& r) {
+        return (r.formatProperties.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+    });
+    if (it == requirements.end()) {
+        LOG_WARNING(Render_Vulkan, "Sparse layered image {:#x}: no color sparse requirements",
+                    gpu_addr);
+        return false;
+    }
+    auto s = std::make_unique<SparseLayerMemory>();
+    s->allocator = &runtime->memory_allocator;
+    s->requirements = device.GetLogical().GetImageMemoryRequirements(handle);
+    s->sparse = *it;
+    s->width = info.size.width;
+    s->height = info.size.height;
+    s->levels = static_cast<u32>(info.resources.levels);
+    const u32 block_width = VideoCore::Surface::DefaultBlockWidth(info.format);
+    const u32 block_height = VideoCore::Surface::DefaultBlockHeight(info.format);
+    const u64 block_bytes = VideoCore::Surface::BytesPerBlock(info.format);
+    const VkExtent3D granularity = it->formatProperties.imageGranularity;
+    s->tile_width = granularity.width;
+    s->tile_height = granularity.height;
+    const u64 tile = s->requirements.alignment;
+    if (granularity.width != 0 && granularity.height != 0 &&
+        u64{granularity.width / block_width} * (granularity.height / block_height) * block_bytes !=
+            tile &&
+        u64{granularity.width} * granularity.height * block_bytes == tile) {
+        // Given in compressed blocks rather than texels.
+        s->tile_width *= block_width;
+        s->tile_height *= block_height;
+    }
+    if (s->tile_width < block_width || s->tile_height < block_height ||
+        u64{s->tile_width / block_width} * (s->tile_height / block_height) * block_bytes != tile) {
+        LOG_WARNING(Render_Vulkan,
+                    "Sparse layered image {:#x}: driver block {}x{} is not a {} byte page; not "
+                    "using sparse layers",
+                    gpu_addr, granularity.width, granularity.height, tile);
+        return false;
+    }
+    const u32 tail_lod = (std::min)(it->imageMipTailFirstLod, s->levels);
+    VkDeviceSize bytes = 0;
+    for (u32 level = 0; level < tail_lod; ++level) {
+        const u32 width = (std::max)(s->width >> level, 1U);
+        const u32 height = (std::max)(s->height >> level, 1U);
+        bytes += u64{Common::DivCeil(width, s->tile_width)} *
+                 Common::DivCeil(height, s->tile_height) * tile;
+    }
+    if (tail_lod < s->levels &&
+        (it->formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) == 0) {
+        bytes += it->imageMipTailSize;
+    }
+    s->layer_bytes = Common::AlignUp(bytes, tile);
+    s->layer_memory.assign(static_cast<size_t>(info.resources.layers), VK_NULL_HANDLE);
+    LOG_INFO(Render_Vulkan,
+             "Sparse layered image {:#x}: {}x{} {} levels {} layers, {} KiB a layer, block {}x{}, "
+             "tail from level {} ({} bytes, stride {})",
+             gpu_addr, s->width, s->height, s->levels, info.resources.layers, s->layer_bytes >> 10,
+             s->tile_width, s->tile_height, it->imageMipTailFirstLod, it->imageMipTailSize,
+             it->imageMipTailStride);
+    sparse_layers = std::move(s);
+    return true;
+}
+
+std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
+    std::vector<u32> bound;
+    if (!sparse_layers) {
+        return bound;
+    }
+    SparseLayerMemory& s = *sparse_layers;
+    const Device& device = runtime->device;
+    const u64 tile = s.requirements.alignment;
+    const u32 tail_lod =
+        s.opaque_layers ? 0 : (std::min)(s.sparse.imageMipTailFirstLod, s.levels);
+    const bool has_tail = !s.opaque_layers && tail_lod < s.levels;
+    const bool single_tail =
+        (s.sparse.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0;
+    // The most device memory one image binds: 768 MiB, 384 MiB on GPUs with less than 7 GiB
+    // (Lichii SparseLayersCap).
+    const VkDeviceSize cap = device.GetDeviceLocalMemory() < (u64{7} << 30)
+                                 ? (VkDeviceSize{384} << 20)
+                                 : (VkDeviceSize{768} << 20);
+    std::vector<VkSparseImageMemoryBind> image_binds;
+    std::vector<VkSparseMemoryBind> opaque_binds;
+    const bool tail_was_bound = s.tail_memory != VK_NULL_HANDLE;
+    std::vector<u32> fresh; // Layers given memory by this call
+    // A failed bind leaves the layers as they were, so the next call tries them again.
+    const auto roll_back = [&] {
+        for (const u32 layer : fresh) {
+            s.allocator->FreeSparseMemory(s.layer_memory[layer]);
+            s.layer_memory[layer] = VK_NULL_HANDLE;
+            s.bound_bytes -= s.layer_bytes;
+        }
+        if (s.tail_memory != VK_NULL_HANDLE && !tail_was_bound) {
+            s.allocator->FreeSparseMemory(s.tail_memory);
+            s.tail_memory = VK_NULL_HANDLE;
+        }
+    };
+    for (const u32 layer : layers) {
+        if (layer >= s.layer_memory.size()) {
+            continue;
+        }
+        if (s.layer_memory[layer] != VK_NULL_HANDLE) {
+            bound.push_back(layer);
+            continue;
+        }
+        if (s.bound_bytes + s.layer_bytes > cap) {
+            if (!std::exchange(s.warned, true)) {
+                LOG_WARNING(Render_Vulkan,
+                            "Sparse layered image {:#x}: {} MiB bound, more layers stay without "
+                            "memory",
+                            gpu_addr, s.bound_bytes >> 20);
+            }
+            continue;
+        }
+        const VkMemoryRequirements requirements{
+            .size = s.layer_bytes,
+            .alignment = tile,
+            .memoryTypeBits = s.requirements.memoryTypeBits,
+        };
+        VkDeviceMemory memory{};
+        VkDeviceSize offset{};
+        // AllocateSparseMemory already gave back idle staging buffers and retried.
+        const VmaAllocation allocation =
+            s.allocator->AllocateSparseMemory(requirements, memory, offset);
+        if (allocation == VK_NULL_HANDLE) {
+            LOG_WARNING(Render_Vulkan, "Sparse layered image {:#x}: out of device memory",
+                        gpu_addr);
+            break;
+        }
+        s.layer_memory[layer] = allocation;
+        s.bound_bytes += s.layer_bytes;
+        fresh.push_back(layer);
+        if (s.opaque_layers) {
+            opaque_binds.push_back(VkSparseMemoryBind{
+                .resourceOffset = u64{layer} * s.layer_bytes,
+                .size = s.layer_bytes,
+                .memory = memory,
+                .memoryOffset = offset,
+                .flags = 0,
+            });
+            bound.push_back(layer);
+            continue;
+        }
+        for (u32 level = 0; level < tail_lod; ++level) {
+            const u32 width = (std::max)(s.width >> level, 1U);
+            const u32 height = (std::max)(s.height >> level, 1U);
+            image_binds.push_back(VkSparseImageMemoryBind{
+                .subresource{
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel = level,
+                    .arrayLayer = layer,
+                },
+                .offset{0, 0, 0},
+                .extent{width, height, 1},
+                .memory = memory,
+                .memoryOffset = offset,
+                .flags = 0,
+            });
+            offset += u64{Common::DivCeil(width, s.tile_width)} *
+                      Common::DivCeil(height, s.tile_height) * tile;
+        }
+        if (has_tail && !single_tail) {
+            opaque_binds.push_back(VkSparseMemoryBind{
+                .resourceOffset = s.sparse.imageMipTailOffset + layer * s.sparse.imageMipTailStride,
+                .size = s.sparse.imageMipTailSize,
+                .memory = memory,
+                .memoryOffset = offset,
+                .flags = 0,
+            });
+        }
+        bound.push_back(layer);
+    }
+    if (has_tail && single_tail && s.tail_memory == VK_NULL_HANDLE && !bound.empty()) {
+        const VkMemoryRequirements requirements{
+            .size = Common::AlignUp(s.sparse.imageMipTailSize, tile),
+            .alignment = tile,
+            .memoryTypeBits = s.requirements.memoryTypeBits,
+        };
+        VkDeviceMemory memory{};
+        VkDeviceSize offset{};
+        s.tail_memory = s.allocator->AllocateSparseMemory(requirements, memory, offset);
+        if (s.tail_memory == VK_NULL_HANDLE) {
+            LOG_WARNING(Render_Vulkan,
+                        "Sparse layered image {:#x}: out of device memory for the mip tail",
+                        gpu_addr);
+            roll_back();
+            return {};
+        }
+        opaque_binds.push_back(VkSparseMemoryBind{
+            .resourceOffset = s.sparse.imageMipTailOffset,
+            .size = s.sparse.imageMipTailSize,
+            .memory = memory,
+            .memoryOffset = offset,
+            .flags = 0,
+        });
+    }
+    if (image_binds.empty() && opaque_binds.empty()) {
+        return bound;
+    }
+    const VkSparseImageMemoryBindInfo image_bind_info{
+        .image = *original_image,
+        .bindCount = static_cast<u32>(image_binds.size()),
+        .pBinds = image_binds.data(),
+    };
+    const VkSparseImageOpaqueMemoryBindInfo opaque_bind_info{
+        .image = *original_image,
+        .bindCount = static_cast<u32>(opaque_binds.size()),
+        .pBinds = opaque_binds.data(),
+    };
+    const VkBindSparseInfo bind_info{
+        .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+        .pNext = nullptr,
+        .waitSemaphoreCount = 0,
+        .pWaitSemaphores = nullptr,
+        .bufferBindCount = 0,
+        .pBufferBinds = nullptr,
+        .imageOpaqueBindCount = opaque_binds.empty() ? 0U : 1U,
+        .pImageOpaqueBinds = opaque_binds.empty() ? nullptr : &opaque_bind_info,
+        .imageBindCount = image_binds.empty() ? 0U : 1U,
+        .pImageBinds = image_binds.empty() ? nullptr : &image_bind_info,
+        .signalSemaphoreCount = 0,
+        .pSignalSemaphores = nullptr,
+    };
+    // Bound (and waited for) before the command buffer that uploads the layers is submitted.
+    vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+    });
+    VkResult result;
+    {
+        std::scoped_lock lock{scheduler->submit_mutex};
+        result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
+    }
+    if (result != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Sparse layered image {:#x}: binding failed ({})", gpu_addr,
+                  static_cast<int>(result));
+        roll_back();
+        return {};
+    }
+    fence.Wait();
+    return bound;
+}
+
+bool Image::InitSparseTiles() {
+    const Device& device = runtime->device;
+    const VkImage handle = *original_image;
+    const auto requirements = device.GetLogical().GetImageSparseMemoryRequirements(handle);
+    const auto it = std::ranges::find_if(requirements, [](const auto& r) {
+        return (r.formatProperties.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+    });
+    if (it == requirements.end()) {
+        LOG_WARNING(Render_Vulkan, "Sparse tiled image {:#x}: no color sparse requirements",
+                    gpu_addr);
+        return false;
+    }
+    auto s = std::make_unique<SparseLayerMemory>();
+    s->allocator = &runtime->memory_allocator;
+    s->requirements = device.GetLogical().GetImageMemoryRequirements(handle);
+    const VkExtent3D granularity = it->formatProperties.imageGranularity;
+    const u64 bytes = VideoCore::Surface::BytesPerBlock(info.format);
+    // Rectangles are uploaded by whole GOB columns (64 bytes across).
+    if (granularity.width == 0 || granularity.height == 0 || (granularity.width * bytes) % 64 != 0 ||
+        u64{granularity.width} * granularity.height * bytes != s->requirements.alignment) {
+        LOG_WARNING(Render_Vulkan,
+                    "Sparse tiled image {:#x}: driver block {}x{} is not a {} byte page of GOB "
+                    "columns; backing it whole",
+                    gpu_addr, granularity.width, granularity.height, s->requirements.alignment);
+        return false;
+    }
+    s->sparse = *it;
+    s->width = info.size.width;
+    s->height = info.size.height;
+    s->levels = static_cast<u32>(info.resources.levels);
+    s->tile_width = granularity.width;
+    s->tile_height = granularity.height;
+    s->tail_level = (std::min)(it->imageMipTailFirstLod, s->levels);
+    s->level_tiles.resize(s->tail_level);
+    for (u32 level = 0; level < s->tail_level; ++level) {
+        const u32 width = (std::max)(s->width >> level, 1U);
+        const u32 height = (std::max)(s->height >> level, 1U);
+        s->level_tiles[level].assign(size_t{Common::DivCeil(width, s->tile_width)} *
+                                         Common::DivCeil(height, s->tile_height),
+                                     VK_NULL_HANDLE);
+    }
+    // Error level so the line is written even if the run ends badly (warnings are buffered).
+    LOG_ERROR(Render_Vulkan,
+              "Sparse tiled image {:#x}: {}x{} format {} {} levels, {} MiB, block {}x{}, mip "
+              "tail from level {} ({} bytes); only blocks under mapped tiles get memory",
+              gpu_addr, s->width, s->height, static_cast<u32>(info.format), s->levels,
+              s->requirements.size >> 20, s->tile_width, s->tile_height, s->tail_level,
+              it->imageMipTailSize);
+    sparse_layers = std::move(s);
+    return true;
+}
+
+bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
+    if (!sparse_layers) {
+        return false;
+    }
+    SparseLayerMemory& s = *sparse_layers;
+    const Device& device = runtime->device;
+    const u64 tile = s.requirements.alignment;
+    const VkMemoryRequirements tile_requirements{
+        .size = tile,
+        .alignment = tile,
+        .memoryTypeBits = s.requirements.memoryTypeBits,
+    };
+    // The most device memory one image binds, as for SparseLayers (Lichii SparseLayersCap; the
+    // game maps far less of these images).
+    const VkDeviceSize cap = device.GetDeviceLocalMemory() < (u64{7} << 30)
+                                 ? (VkDeviceSize{384} << 20)
+                                 : (VkDeviceSize{768} << 20);
+    std::vector<VkSparseImageMemoryBind> image_binds;
+    std::vector<VkSparseMemoryBind> opaque_binds;
+    std::vector<VmaAllocation*> fresh; // Blocks given memory by this call
+    bool fresh_tail = false;
+    const VkDeviceSize tail_bytes = Common::AlignUp(s.sparse.imageMipTailSize, tile);
+    const VkDeviceSize bound_before = s.bound_bytes;
+    // A failed bind leaves the blocks as they were, so the next call tries them again.
+    const auto roll_back = [&] {
+        for (VmaAllocation* const allocation : fresh) {
+            s.allocator->FreeSparseMemory(*allocation);
+            *allocation = VK_NULL_HANDLE;
+            s.bound_bytes -= tile;
+        }
+        if (fresh_tail) {
+            s.allocator->FreeSparseMemory(s.tail_memory);
+            s.tail_memory = VK_NULL_HANDLE;
+            s.bound_bytes -= tail_bytes;
+        }
+    };
+    bool needs_tail = false;
+    bool capped = false;
+    for (const VideoCommon::LevelRect& rect : rects) {
+        const u32 level = static_cast<u32>(rect.level);
+        if (level >= s.tail_level) {
+            needs_tail = true;
+            continue;
+        }
+        if (rect.width == 0 || rect.height == 0) {
+            continue;
+        }
+        const u32 width = (std::max)(s.width >> level, 1U);
+        const u32 height = (std::max)(s.height >> level, 1U);
+        const u32 tiles_x = Common::DivCeil(width, s.tile_width);
+        const u32 last_y = (std::min)(rect.y + rect.height, height) - 1;
+        const u32 last_x = (std::min)(rect.x + rect.width, width) - 1;
+        for (u32 ty = rect.y / s.tile_height; ty <= last_y / s.tile_height; ++ty) {
+            for (u32 tx = rect.x / s.tile_width; tx <= last_x / s.tile_width; ++tx) {
+                VmaAllocation& allocation = s.level_tiles[level][size_t{ty} * tiles_x + tx];
+                if (allocation != VK_NULL_HANDLE) {
+                    continue;
+                }
+                if (s.bound_bytes + tile > cap) {
+                    capped = true;
+                    continue;
+                }
+                VkDeviceMemory memory{};
+                VkDeviceSize offset{};
+                // AllocateSparseMemory already gave back idle staging buffers and retried.
+                allocation = s.allocator->AllocateSparseMemory(tile_requirements, memory, offset);
+                if (allocation == VK_NULL_HANDLE) {
+                    LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: out of device memory",
+                              gpu_addr);
+                    roll_back();
+                    return false;
+                }
+                fresh.push_back(&allocation);
+                s.bound_bytes += tile;
+                const u32 x = tx * s.tile_width;
+                const u32 y = ty * s.tile_height;
+                image_binds.push_back(VkSparseImageMemoryBind{
+                    .subresource{
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .mipLevel = level,
+                        .arrayLayer = 0,
+                    },
+                    .offset{static_cast<s32>(x), static_cast<s32>(y), 0},
+                    .extent{(std::min)(s.tile_width, width - x),
+                            (std::min)(s.tile_height, height - y), 1},
+                    .memory = memory,
+                    .memoryOffset = offset,
+                    .flags = 0,
+                });
+            }
+        }
+    }
+    if (capped && !std::exchange(s.warned, true)) {
+        LOG_ERROR(Render_Vulkan,
+                  "Sparse tiled image {:#x}: {} MiB bound, more blocks stay without memory",
+                  gpu_addr, s.bound_bytes >> 20);
+    }
+    if (needs_tail && s.tail_level < s.levels && tail_bytes != 0 &&
+        s.tail_memory == VK_NULL_HANDLE) {
+        const VkMemoryRequirements requirements{
+            .size = tail_bytes,
+            .alignment = tile,
+            .memoryTypeBits = s.requirements.memoryTypeBits,
+        };
+        VkDeviceMemory memory{};
+        VkDeviceSize offset{};
+        s.tail_memory = s.allocator->AllocateSparseMemory(requirements, memory, offset);
+        if (s.tail_memory == VK_NULL_HANDLE) {
+            LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: out of device memory for the mip "
+                                     "tail",
+                      gpu_addr);
+            roll_back();
+            return false;
+        }
+        fresh_tail = true;
+        s.bound_bytes += tail_bytes;
+        opaque_binds.push_back(VkSparseMemoryBind{
+            .resourceOffset = s.sparse.imageMipTailOffset,
+            .size = s.sparse.imageMipTailSize,
+            .memory = memory,
+            .memoryOffset = offset,
+            .flags = 0,
+        });
+    }
+    if (image_binds.empty() && opaque_binds.empty()) {
+        return true;
+    }
+    const VkSparseImageMemoryBindInfo image_bind_info{
+        .image = *original_image,
+        .bindCount = static_cast<u32>(image_binds.size()),
+        .pBinds = image_binds.data(),
+    };
+    const VkSparseImageOpaqueMemoryBindInfo opaque_bind_info{
+        .image = *original_image,
+        .bindCount = static_cast<u32>(opaque_binds.size()),
+        .pBinds = opaque_binds.data(),
+    };
+    const VkBindSparseInfo bind_info{
+        .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+        .pNext = nullptr,
+        .waitSemaphoreCount = 0,
+        .pWaitSemaphores = nullptr,
+        .bufferBindCount = 0,
+        .pBufferBinds = nullptr,
+        .imageOpaqueBindCount = opaque_binds.empty() ? 0U : 1U,
+        .pImageOpaqueBinds = opaque_binds.empty() ? nullptr : &opaque_bind_info,
+        .imageBindCount = image_binds.empty() ? 0U : 1U,
+        .pImageBinds = image_binds.empty() ? nullptr : &image_bind_info,
+        .signalSemaphoreCount = 0,
+        .pSignalSemaphores = nullptr,
+    };
+    // Bound (and waited for) before the command buffer that uploads the blocks is submitted.
+    vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+    });
+    VkResult result;
+    {
+        std::scoped_lock lock{scheduler->submit_mutex};
+        result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
+    }
+    if (result != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: binding failed ({})", gpu_addr,
+                  static_cast<int>(result));
+        roll_back();
+        return false;
+    }
+    fence.Wait();
+    // One line per 16 MiB step, so the log shows how much of each image the game maps.
+    if ((s.bound_bytes >> 24) != (bound_before >> 24) || bound_before == 0) {
+        LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: {} KiB of {} MiB bound", gpu_addr,
+                  s.bound_bytes >> 10, s.requirements.size >> 20);
+    }
+    return true;
+}
 
 Image::~Image() {
     if (ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
@@ -2348,7 +3045,7 @@ bool Image::IsRescaled() const noexcept {
 
 bool Image::ScaleUp(bool ignore) {
     const auto& resolution = runtime->resolution;
-    if (!resolution.active) {
+    if (!resolution.active || True(flags & ImageFlagBits::Unbacked)) {
         return false;
     }
     if (True(flags & ImageFlagBits::Rescaled)) {
@@ -2526,6 +3223,19 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
         }
     }
     auto format_info = MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format);
+    if (!image.AllowsViewFormat(format_info.format)) {
+        // A sparse tiled image made with fewer view formats (MakeImage): a view in another one
+        // would be invalid, so it reads the image in its own format.
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 32) {
+            LOG_ERROR(Render_Vulkan,
+                      "View of sparse image {:#x} in format {} not among its view formats; using "
+                      "format {}",
+                      image.gpu_addr, static_cast<u32>(format_info.format),
+                      static_cast<u32>(image.KeptViewFormats().front()));
+        }
+        format_info.format = image.KeptViewFormats().front();
+    }
     if (device->ApiVersion() >= VK_API_VERSION_1_3) {
         const VkFormatProperties3 properties3 =
             device->GetPhysical().GetFormatProperties3(format_info.format);
@@ -2648,10 +3358,14 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::NullImageV
 ImageView::~ImageView() = default;
 
 VkImageView ImageView::DepthCompareHandle(Shader::TextureType texture_type) {
+#if SNAPRYU_DIAGNOSTICS
     static const bool disabled = [] {
         const char* const value = std::getenv("EDEN_NO_DEPTH_COMPARE_TWIN");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
+#else
+    constexpr bool disabled = false;
+#endif
     if (disabled || runtime_ptr == nullptr || slot_images == nullptr ||
         format != PixelFormat::R32_FLOAT ||
         (texture_type != Shader::TextureType::Color2D &&
@@ -3051,13 +3765,18 @@ Sampler::VariantKey Sampler::MakeKey(const ImageView& image_view, bool is_depth)
     key.reduce_anisotropy = has_added_anisotropy && !image_view.SupportsAnisotropy();
     key.force_nearest = has_linear_filtering && IsPixelFormatInteger(image_view.format);
     // Upstream #4408 removed the depth-comparison drop (it broke shadow lookups: Alan Wake's
-    // flashlight). EDEN_DROP_DEPTH_COMPARE=1 restores the old behaviour for comparison.
+    // flashlight). EDEN_DROP_DEPTH_COMPARE=1 restores the old behaviour for comparison
+    // (diagnostic builds only).
     // EDEN_KEEP_MINMAX=1 keeps min/max reduction samplers even when the view format does not
     // advertise SAMPLED_IMAGE_FILTER_MINMAX (Hi-Z / occlusion pyramids depend on it).
+#if SNAPRYU_DIAGNOSTICS
     static const bool drop_depth_compare_env = [] {
         const char* const value = std::getenv("EDEN_DROP_DEPTH_COMPARE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
+#else
+    constexpr bool drop_depth_compare_env = false;
+#endif
     static const bool keep_minmax_env = [] {
         const char* const value = std::getenv("EDEN_KEEP_MINMAX");
         return value != nullptr && value[0] != '\0' && value[0] != '0';

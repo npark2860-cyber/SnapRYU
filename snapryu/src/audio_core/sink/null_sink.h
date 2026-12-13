@@ -1,4 +1,6 @@
-// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -21,6 +23,19 @@ public:
         : SinkStream{system_, type_} {}
     ~NullSinkStreamImpl() override {}
     void AppendBuffer(SinkBuffer&, std::span<s16>) override {}
+    bool TryAppendOutputBlock(SinkBuffer& buffer, std::span<s16> samples) override {
+        return buffer.frames == TargetSampleCount && buffer.frames_played == 0 &&
+               !buffer.consumed && samples.size() == TargetSampleCount * 2;
+    }
+    bool IsReady() const override {
+        return true;
+    }
+    void Start(bool = false) override {
+        paused = false;
+    }
+    void Stop() override {
+        SignalPause();
+    }
     std::vector<s16> ReleaseBuffer(u64) override {
         return {};
     }
@@ -38,6 +53,7 @@ public:
                                   StreamType type) override {
         if (null_sink == nullptr) {
             null_sink = std::make_unique<NullSinkStreamImpl>(system, type);
+            null_sink->SetDeviceVolume(device_volume);
         }
         return null_sink.get();
     }
@@ -45,9 +61,14 @@ public:
     void CloseStream(SinkStream*) override {}
     void CloseStreams() override {}
     f32 GetDeviceVolume() const override {
-        return 1.0f;
+        return device_volume;
     }
-    void SetDeviceVolume(f32 volume) override {}
+    void SetDeviceVolume(f32 volume) override {
+        device_volume = volume;
+        if (null_sink != nullptr) {
+            null_sink->SetDeviceVolume(volume);
+        }
+    }
     void SetSystemVolume(f32 volume) override {}
 
 private:

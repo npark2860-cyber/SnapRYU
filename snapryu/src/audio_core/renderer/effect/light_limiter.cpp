@@ -1,19 +1,15 @@
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "audio_core/renderer/effect/light_limiter.h"
 
 namespace AudioCore::Renderer {
 
-void LightLimiterInfo::Update(BehaviorInfo::ErrorInfo& error_info,
-                              const InParameterVersion1& in_params, const PoolMapper& pool_mapper) {
-    auto in_specific{reinterpret_cast<const ParameterVersion1*>(in_params.specific.data())};
+template <typename InParameter>
+void LightLimiterInfo::UpdateParameters(BehaviorInfo::ErrorInfo& error_info, const InParameter& in_params,
+                                        const PoolMapper& pool_mapper) {
     auto params{reinterpret_cast<ParameterVersion1*>(parameter.data())};
 
-    std::memcpy(params, in_specific, sizeof(ParameterVersion1));
-    mix_id = in_params.mix_id;
-    process_order = in_params.process_order;
-    enabled = in_params.enabled;
+    CopyParameters<ParameterVersion1>(in_params);
 
     if (buffer_unmapped || in_params.is_new) {
         usage_state = UsageState::New;
@@ -27,24 +23,13 @@ void LightLimiterInfo::Update(BehaviorInfo::ErrorInfo& error_info,
 }
 
 void LightLimiterInfo::Update(BehaviorInfo::ErrorInfo& error_info,
+                              const InParameterVersion1& in_params, const PoolMapper& pool_mapper) {
+    UpdateParameters(error_info, in_params, pool_mapper);
+}
+
+void LightLimiterInfo::Update(BehaviorInfo::ErrorInfo& error_info,
                               const InParameterVersion2& in_params, const PoolMapper& pool_mapper) {
-    auto in_specific{reinterpret_cast<const ParameterVersion1*>(in_params.specific.data())};
-    auto params{reinterpret_cast<ParameterVersion1*>(parameter.data())};
-
-    std::memcpy(params, in_specific, sizeof(ParameterVersion1));
-    mix_id = in_params.mix_id;
-    process_order = in_params.process_order;
-    enabled = in_params.enabled;
-
-    if (buffer_unmapped || in_params.is_new) {
-        usage_state = UsageState::New;
-        params->state = ParameterState::Initialized;
-        buffer_unmapped = !pool_mapper.TryAttachBuffer(
-            error_info, workbuffers[0], in_params.workbuffer, in_params.workbuffer_size);
-    } else {
-        error_info.error_code = ResultSuccess;
-        error_info.address = CpuAddr(0);
-    }
+    UpdateParameters(error_info, in_params, pool_mapper);
 }
 
 void LightLimiterInfo::UpdateForCommandGeneration() {

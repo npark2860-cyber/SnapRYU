@@ -55,4 +55,5 @@ private:
 
     QComboBox* accuracy_combobox;
     QComboBox* backend_combobox;
+    QWidget* gpu_path_widget{}; ///< nce_gpu_path radio group, enabled under NCE only
 };

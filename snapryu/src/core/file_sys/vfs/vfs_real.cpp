@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <utility>
 #include "common/assert.h"
@@ -33,7 +35,35 @@ namespace FS = Common::FS;
 
 namespace {
 
-constexpr size_t MaxOpenFiles = 8192;
+// maxopen: files stay open (up to this many, least recently used closed first) through C stdio
+// FILE*s. On Windows the CRT allows 512 of those unless raised, so a game read from loose files
+// (Fire Emblem Fortune's Weave's romfs folder: 250k files) failed opens with "Too many open files"
+// long before 8192. Raise the CRT limit to 8192 and keep 1024 of it for everything else.
+// SNAPRYU_VFS_MAXOPEN=<n> sets the count by hand.
+size_t MaxOpenFilesNow() {
+    static const size_t value = [] {
+        size_t n = 8192;
+        const char* env = std::getenv("SNAPRYU_VFS_MAXOPEN");
+        if (env && *env) {
+            n = (std::max)(static_cast<size_t>(std::strtoull(env, nullptr, 10)), size_t{16});
+        } else {
+#ifdef _WIN32
+            const int raised = _setmaxstdio(8192);
+            const int limit = raised > 0 ? raised : _getmaxstdio();
+            n = limit > 2048 ? static_cast<size_t>(limit - 1024) : static_cast<size_t>(limit / 2);
+#endif
+        }
+        LOG_INFO(Common_Filesystem, "maxopen: up to {} game files kept open, CRT stdio limit {} ({})", n,
+#ifdef _WIN32
+                 _getmaxstdio(),
+#else
+                 0,
+#endif
+                 env && *env ? "SNAPRYU_VFS_MAXOPEN, CRT limit untouched" : "raised; SNAPRYU_VFS_MAXOPEN=<n> sets it by hand");
+        return n;
+    }();
+    return value;
+}
 
 bool IsWithinRoot(std::string_view root, std::string_view full_path) {
     if (root.empty())
@@ -252,7 +282,7 @@ void RealVfsFilesystem::DropReference(std::unique_ptr<FileReference>&& reference
 }
 
 void RealVfsFilesystem::EvictSingleReferenceLocked() {
-    if (num_open_files < MaxOpenFiles || open_references.empty()) {
+    if (num_open_files < MaxOpenFilesNow() || open_references.empty()) {
         return;
     }
 

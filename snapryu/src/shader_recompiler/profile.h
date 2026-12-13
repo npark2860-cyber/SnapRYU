@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -37,14 +36,23 @@ struct Profile {
     bool support_explicit_workgroup_layout{};
     bool support_workgroup_layout_8bit_access{};
     bool support_workgroup_layout_16bit_access{};
+    bool support_shader_quad_control{};
+    bool support_quad_shuffles{};
     bool support_vote{};
+    bool support_shuffle_relative{};
     u32 supported_subgroup_stages{0x7F};
     bool support_viewport_index_layer_non_geometry{};
     bool support_viewport_mask{};
     bool support_typeless_image_loads{};
     bool support_demote_to_helper_invocation{};
+    // SnapRYU S3z13: fragment shaders with subgroup shuffles get RequireFullQuadsKHR (Turnip launches
+    // no helper lanes for subgroup ops without it: Bayonetta 3 purple dots on triangle edges)
+    bool support_full_quads{};
     bool support_int64_atomics{};
     bool support_shared_int64_atomics{};
+    /// VK_EXT_shader_atomic_float shaderBufferFloat32AtomicAdd: storage (and global) f32 atomic
+    /// add is emitted as OpAtomicFAddEXT instead of a compare-and-swap loop
+    bool support_float32_atomic_add{};
     bool support_derivative_control{};
     bool support_geometry_shader_passthrough{};
     bool support_native_ndc{};
@@ -86,6 +94,8 @@ struct Profile {
     bool has_broken_signed_operations{};
     /// Float controls break when fp16 is enabled
     bool has_broken_fp16_float_controls{};
+    /// Shared memory limit for compute shaders in bytes (0 = unknown).
+    u32 max_compute_shared_memory_size{};
     /// Declaring fp32 denorm flush to zero miscompiles on some drivers
     bool has_broken_fp32_denorm_flush{};
     /// Dynamic vec4 indexing is broken on some OpenGL drivers
@@ -100,6 +110,13 @@ struct Profile {
     bool ignore_nan_fp_comparisons{};
     /// Some drivers have broken support for OpVectorExtractDynamic on subgroup mask inputs
     bool has_broken_spirv_subgroup_mask_vector_extract_dynamic{};
+    bool has_broken_spirv_subgroup_shuffle{};
+    bool has_broken_spirv_fragment_shuffle{};
+    /// The guest's HMMA.16816.F16 runs on a cooperative matrix, in compute shaders
+    bool support_cooperative_hmma{};
+    /// Without the above, HMMA runs on 16x16x16 cooperative matrices through shared memory
+    bool support_cooperative_hmma_16x16x16{};
+    u32 max_subgroup_size{};
 
     u32 gl_max_compute_smem_size{};
 
@@ -108,6 +125,8 @@ struct Profile {
 
     u64 min_ssbo_alignment{};
     u32 max_user_clip_distances{};
+    bool support_fragment_shader_barycentric{};
+    bool support_nv_fragment_shader_barycentric{};
 
     bool SupportsSubgroupStage(Stage stage) const {
         return (supported_subgroup_stages & (1u << static_cast<u32>(stage))) != 0;

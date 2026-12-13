@@ -1,0 +1,158 @@
+// SPDX-FileCopyrightText: Copyright 2026 SnapRYU Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Desktop/PC Vulkan 1.3 full-FP32 FSR4 PostA Pass:
+// Dequantizes Hexagon HTP NPU 8-channel output (kernel correlation/scale + blend + 4ch recurrent),
+// runs full-FP32 3x3 anisotropic Gaussian reconstruction in 16B-aligned shared memory, blends
+// temporally with rectified history, and writes recurrent RGBA8 + mu-law FP16 history for RCAS.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_color;
+layout(std430, set = 0, binding = 1) readonly buffer NpuIn     { uint npu[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ReprojIn  { uint rpj[]; };
+layout(std430, set = 0, binding = 3) readonly buffer DistIn    { uint distd[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer RecOut   { uint recout[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer HistOut  { uint hist[]; };
+
+layout(push_constant) uniform PushConstants {
+    vec2 crop_offset;   // +0
+    vec2 crop_scale;    // +8  (signed: preserves FlipV / FlipH)
+    vec2 jitter;        // +16
+    vec2 sub_uv_off;    // +24 (quarter-LR-pixel UV offset for 4-tap supersampling when downscaling)
+    float exposure;     // +32
+    float s_out;        // +36 (default 0.303211569786)
+    float bfloor;       // +40 (default 0.0 = AMD reference)
+    float bftau;        // +44 (default 0.0)
+    uint lr_w;          // +48
+    uint lr_h;          // +52
+    uint os_w;          // +56
+    uint os_h;          // +60
+    uint out_xor_mask;  // +64 (0x80808080u for UINT8 zp=128, 0u for INT8 zp=0)
+    uint bypass_npu;    // +68 (1 when NPU warmup/fallback uses isotropic Gaussian)
+} pc;
+
+int sbx(uint w, uint sh) {
+    uint b = (w >> sh) & 0xffu;
+    return (b & 0x80u) != 0u ? int(b) - 256 : int(b);
+}
+
+vec3 loadRepj(uvec2 p) {
+    uint base = (p.y * pc.os_w + p.x) * 2u;
+    return vec3(unpackHalf2x16(rpj[base]), unpackHalf2x16(rpj[base + 1u]).x);
+}
+
+vec3 sampleColorLinear(vec2 uv) {
+    if (pc.sub_uv_off.x == 0.0 && pc.sub_uv_off.y == 0.0) {
+        return max(textureLod(u_color, uv, 0.0).rgb, vec3(0.0));
+    }
+    vec2 o = pc.sub_uv_off;
+    vec3 c0 = max(textureLod(u_color, uv + vec2(-o.x, -o.y), 0.0).rgb, vec3(0.0));
+    vec3 c1 = max(textureLod(u_color, uv + vec2( o.x, -o.y), 0.0).rgb, vec3(0.0));
+    vec3 c2 = max(textureLod(u_color, uv + vec2(-o.x,  o.y), 0.0).rgb, vec3(0.0));
+    vec3 c3 = max(textureLod(u_color, uv + vec2( o.x,  o.y), 0.0).rgb, vec3(0.0));
+    return 0.25 * (c0 + c1 + c2 + c3);
+}
+
+shared vec4 s_lr[64]; // 16-byte aligned LDS slots for Adreno ir3
+
+void main() {
+    ivec2 g8 = ivec2(gl_WorkGroupID.xy) * 8;
+    int bc = int(roundEven(-0.25 + float(g8.x) * 0.5 + pc.jitter.x)) - 1;
+    int br = int(roundEven(-0.25 + float(g8.y) * 0.5 + pc.jitter.y)) - 1;
+
+    uint li = gl_LocalInvocationIndex;
+    if (li < 64u) {
+        int px = clamp(bc + int(li & 7u), 0, int(pc.lr_w) - 1);
+        int py = clamp(br + int(li >> 3u), 0, int(pc.lr_h) - 1);
+        vec2 uv = pc.crop_offset +
+                  ((vec2(float(px), float(py)) + vec2(0.5)) /
+                   vec2(float(pc.lr_w), float(pc.lr_h))) * pc.crop_scale;
+        vec3 c = sampleColorLinear(uv) * pc.exposure;
+        vec3 m = max(vec3(0.1174) * log(vec3(1.0) + 150.0 * c), vec3(0.0));
+        s_lr[li] = vec4(m, 1.0);
+    }
+    barrier();
+
+    uvec2 tid = gl_GlobalInvocationID.xy;
+    if (tid.x >= pc.os_w || tid.y >= pc.os_h) {
+        return;
+    }
+
+    float p0 = 0.0;
+    float p1 = 0.0;
+    float p2 = 0.0;
+    float p3 = -12.0; // sigmoid(-12) ~ 0 -> pure current frame when bypass_npu != 0
+
+    if (pc.bypass_npu == 0u) {
+        uint idx2 = (tid.y * pc.os_w + tid.x) * 2u;
+        uint w0 = npu[idx2] ^ pc.out_xor_mask;
+        uint w1 = npu[idx2 + 1u] ^ pc.out_xor_mask;
+
+        p0 = float(sbx(w0, 0u))  * pc.s_out;
+        p1 = float(sbx(w0, 8u))  * pc.s_out;
+        p2 = float(sbx(w0, 16u)) * pc.s_out;
+        p3 = float(sbx(w0, 24u)) * pc.s_out;
+        vec4 rv = vec4(float(sbx(w1, 0u)),
+                       float(sbx(w1, 8u)),
+                       float(sbx(w1, 16u)),
+                       float(sbx(w1, 24u))) * pc.s_out;
+
+        vec4 rec = vec4(1.0) / (vec4(1.0) + exp2(-rv * 1.4426950409));
+        uvec4 rb = uvec4(clamp(floor(rec * 255.0 + vec4(0.5)), vec4(0.0), vec4(255.0)));
+        recout[tid.y * pc.os_w + tid.x] =
+            (rb.x & 0xffu) | ((rb.y & 0xffu) << 8u) | ((rb.z & 0xffu) << 16u) | ((rb.w & 0xffu) << 24u);
+    } else {
+        recout[tid.y * pc.os_w + tid.x] = 0x80808080u;
+    }
+
+    float ep0 = exp2(p0 * 1.4426950409);
+    float em0 = exp2(-p0 * 1.4426950409);
+    float correlation = (ep0 - em0) / max(ep0 + em0, 1e-12);
+    float sfx = 2.0 / (1.0 + exp2(-p1 * 1.4426950409));
+    float sfy = 2.0 / (1.0 + exp2(-p2 * 1.4426950409));
+
+    vec2 lr_f = vec2(-0.25) + vec2(tid) * 0.5 + pc.jitter;
+    ivec2 lr_i = ivec2(roundEven(lr_f));
+
+    vec3 up = vec3(0.0);
+    float tw = 0.0;
+    for (int dy = 0; dy < 3; ++dy) {
+        float yd = (float(lr_i.y + dy - 1) - lr_f.y) * 2.0;
+        int ly = clamp(clamp(lr_i.y + dy - 1, 0, int(pc.lr_h) - 1) - br, 0, 7);
+        uint rowbase = uint(ly) * 8u;
+        for (int dx = 0; dx < 3; ++dx) {
+            float xd = (float(lr_i.x + dx - 1) - lr_f.x) * 2.0;
+            float gw = exp2((-0.5 / (0.47 * 0.47)) * 1.4426950409 *
+                            (xd * xd * sfx * sfx +
+                             2.0 * correlation * (xd * yd) * sfx * sfy +
+                             yd * yd * sfy * sfy));
+            tw += gw;
+            int lx = clamp(clamp(lr_i.x + dx - 1, 0, int(pc.lr_w) - 1) - bc, 0, 7);
+            up += s_lr[rowbase + uint(lx)].rgb * gw;
+        }
+    }
+    up /= max(tw, 1e-12);
+
+    vec3 model_color = up;
+    if (pc.bypass_npu == 0u) {
+        float blend = 1.0 / (1.0 + exp2(-p3 * 1.4426950409));
+        vec3 rp = loadRepj(tid);
+        float bfloor = pc.bfloor;
+        if (max(max(rp.r, rp.g), rp.b) <= 0.0) {
+            bfloor = 0.0;
+        } else if (pc.bftau > 0.0) {
+            vec2 dl = unpackHalf2x16(distd[tid.y * pc.os_w + tid.x]);
+            float diff_metric = max(dl.x, dl.y);
+            bfloor *= clamp(1.0 - diff_metric / pc.bftau, 0.0, 1.0);
+        }
+        blend = max(blend, bfloor);
+        model_color = up * (1.0 - blend) + rp * blend;
+    }
+
+    uint obase = (tid.y * pc.os_w + tid.x) * 2u;
+    hist[obase]      = packHalf2x16(model_color.xy);
+    hist[obase + 1u] = packHalf2x16(vec2(model_color.z, 1.0));
+}

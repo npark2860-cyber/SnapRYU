@@ -153,6 +153,12 @@ public:
 
     /// Notify the cache that a new frame has been queued
     void TickFrame();
+    void RequestCooperativePressure() { cooperative_pressure=true; }
+
+    /// Logs how much image memory was last used how many frames ago (largest images too), so an
+    /// out-of-memory failure shows what the garbage collector could still free. Skipped when
+    /// another thread holds the cache.
+    void ReportMemory();
 
     /// Return a constant reference to the given image view id
     [[nodiscard]] const ImageView& GetImageView(ImageViewId id) const noexcept;
@@ -234,6 +240,10 @@ public:
     /// Pop asynchronous downloads
     void PopAsyncFlushes();
 
+    /// s57: true once per CommitAsyncFlushes that queued eager write-backs (the fence must complete them before its
+    /// func runs). already_delayed: the fence would be delayed anyway; trailing: delayed behind an eager fence (counters)
+    [[nodiscard]] bool S57TakeEagerFence(bool already_delayed, bool trailing);
+
     [[nodiscard]] ImageId DmaImageId(const Tegra::DMA::ImageOperand& operand, bool is_upload);
 
     [[nodiscard]] std::pair<Image*, BufferImageCopy> DmaBufferImageCopy(
@@ -294,7 +304,17 @@ private:
     void OnGPUASRegister(size_t map_id) final override;
 
     /// Runs the Garbage Collector.
-    void RunGarbageCollector();
+    bool cooperative_pressure{};
+    void RunGarbageCollector(bool out_of_memory = false);
+
+    /// Images the runtime could not make so far (0 without that report).
+    [[nodiscard]] u32 FailedImageCount() const noexcept {
+        if constexpr (requires { runtime.FailedImages(); }) {
+            return runtime.FailedImages();
+        } else {
+            return 0;
+        }
+    }
 
     /// Find or create an image view in the guest descriptor table
     ImageViewId VisitImageView(u32 index, bool compute);
@@ -306,6 +326,37 @@ private:
     [[nodiscard]] bool IsDownloadable(const ImageBase& image) const noexcept;
 
     void RefreshContents(Image& image, ImageId image_id);
+
+    /// SparseLayers images (Switch 2 sparse arrays): the layers written since the last upload.
+    /// Each newly written layer stops being tracked, so its pages become writable again (NCE
+    /// write-protects tracked pages; a write to a page still tracked would fault forever).
+    void MarkLayersWritten(Image& image, DAddr cpu_addr, size_t size);
+
+    /// Tracks (delta 1) or stops tracking (-1) one layer of a SparseLayers image.
+    void UpdateLayerCachedCount(const ImageBase& image, u32 layer, int delta);
+
+    /// Gives the written layers of a SparseLayers image memory and uploads them.
+    void RefreshSparseLayers(Image& image);
+
+    /// SparseTiles images: gives the host blocks under the tiles the game maps memory and
+    /// uploads them (all of the mapped data, whatever was written).
+    void RefreshSparseTiles(Image& image);
+
+    /// Image::BindTiles, with the memory it binds counted in total_used_memory.
+    bool BindSparseTiles(Image& image, std::span<const LevelRect> rects);
+
+    /// Image::BindLayers, with the memory it binds counted in total_used_memory.
+    std::vector<u32> BindSparseLayers(Image& image, std::span<const u32> layers);
+
+    /// Unswizzles `layers` of the image into its layers on the host, one by one.
+    void UploadLayers(Image& image, std::span<const u32> layers);
+
+    /// Uploads a large plain 2D color image through staging buffers of at most 64 MiB, split by
+    /// layer and block row. Returns false (nothing done) for images it does not handle.
+    bool UploadInChunks(Image& image);
+
+    /// Device memory an image takes, as total_used_memory counts it.
+    [[nodiscard]] u64 ImageMemoryBytes(const Image& image) const;
 
     /// Upload data from guest to an image
     template <typename StagingBuffer>
@@ -393,7 +444,7 @@ private:
     /// Windows NCE read guard: guest reads of the image's cached pages fault (core/memory.cpp)
     void GuardNceReads(const ImageBase& image);
 
-    enum class MemoryGenCause : u8 { Delete = 1, CpuWrite, GpuUnmap, Download };
+    enum class MemoryGenCause : u8 { Delete = 1, CpuWrite, GpuUnmap, Download, EarlyLand /* s57b */ };
 
     /// The image slot's memory generation (see image_memory_gens)
     [[nodiscard]] u64 ImageMemoryGen(ImageId image_id) const noexcept;
@@ -462,6 +513,7 @@ private:
     bool is_rescaling = false;
     u64 total_used_memory = 0;
     u64 minimum_memory;
+    u32 seen_failed_images{}; ///< FailedImageCount() already collected for
     u64 expected_memory;
     u64 critical_memory;
     size_t gpu_unswizzle_maxsize = 0;
@@ -481,6 +533,10 @@ private:
         // buffer (0: left out at commit). See ImageMemoryGen.
         u64 memory_gen;
         size_t staging_size;
+        // s57: an eager write-back (queued from PrepareImage candidates). Dropped only when the image's hard generation
+        // (delete, GPU unmap, synchronous download) changed, not on CPU stores to its pages (S57EagerStale)
+        bool s57_eager = false;
+        u64 s57_hard_gen = 0;
     };
 
     Common::SlotVector<Image> slot_images;
@@ -511,6 +567,41 @@ private:
     void WatchImage(const char* what, u32 index, const ImageBase& image);
     void NoteAsyncDrop(const char* where, const PendingDownload& download);
 #endif
+
+    // s57: eager write-back of small GPU-written colour images (texture_cache.h, S57NoteModification)
+    bool S57Enabled() noexcept;
+    [[nodiscard]] bool S57IsCandidate(const ImageBase& image) const noexcept;
+    void S57NoteModification(ImageId image_id, const ImageBase& image);
+    void S57QueueEager();
+    [[nodiscard]] bool S57EagerStale(const PendingDownload& download) noexcept;
+    void S57NoteHardGen(ImageId image_id, MemoryGenCause cause);
+    void S57Report();
+    // s57b: a CpuModified image with a pending s57 write-back lands its GPU result before RefreshContents uploads
+    [[nodiscard]] bool S57HasPendingWriteBack(ImageId image_id) const noexcept;
+    void S57LandEarly(Image& image, ImageId image_id);
+    // s57c: guest ranges read back through DownloadMemory while GPU-modified (eager candidates must be one of them)
+    void S57NoteRead(const ImageBase& image);
+    [[nodiscard]] static constexpr u64 S57RangeKey(u64 cpu_addr, u64 size) noexcept {
+        return cpu_addr | (size << 40);
+    }
+    struct S57Stats {
+        u64 queued, queued_bytes, landed, landed_bytes, skipped;
+        u64 dropped_delete, dropped_unmap, dropped_download, kept_cpu_write;
+        u64 fences, fences_forced, fences_trailing;
+        u64 landed_early, landed_early_bytes, early_wait_ns, dropped_early; // s57b
+        u64 landed_early_other, read_noted;                                 // s57c
+    };
+    S57Stats s57_stats{};
+    ankerl::unordered_dense::set<ImageId> s57_candidates;
+    std::vector<u64> s57_hard_gens;   // per image slot: memory_gen_counter at its last hard change
+    std::vector<u8> s57_hard_causes;
+    std::vector<u64> s57_eager_ticks; // per image slot: modification_tick at its last eager download
+    ankerl::unordered_dense::set<u64> s57_read_seen;   // s57c: S57RangeKey of guest ranges the CPU read while GPU-modified
+    u64 s57_read_seen_resets = 0;
+    u64 s57_program_id = 0;
+    bool s57_enabled = false;
+    bool s57_commit_eager = false;
+    u64 s57_next_report_ns = 0;
 
     struct LRUItemParams {
         using ObjectType = ImageId;

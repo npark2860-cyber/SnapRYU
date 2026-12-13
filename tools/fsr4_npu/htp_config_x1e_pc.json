@@ -1,0 +1,22 @@
+{
+  "graphs": [
+    {
+      "graph_names": ["fsr4_720p_pc", "fsr4_1080p_pc", "fsr4_1440p_pc"],
+      "vtcm_mb": 8,
+      "O": 3,
+      "fp16_relaxed_precision": 1
+    }
+  ],
+  "devices": [
+    {
+      "dsp_arch": "v73",
+      "soc_id": 60,
+      "cores": [
+        {
+          "perf_profile": "burst",
+          "rpc_control_latency": 100
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <bit>
@@ -317,11 +316,46 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
             // Attribute is disabled or varying component is not written
             return ctx.Const(element == 3 ? 1.0f : 0.0f);
         }
-        const Id pointer{generic.num_components == 1
-                             ? generic.id
-                             : AttrPointer(ctx, generic.pointer_type, vertex, generic.id,
-                                           ctx.Const(element - generic.first_element))};
-        const Id value{ctx.OpLoad(generic.component_type, pointer)};
+        Id value{};
+        if (generic.is_per_vertex) {
+            const Id elem_id{ctx.Const(element - generic.first_element)};
+            const auto load_vtx = [&](Id vtx) {
+                return ctx.OpLoad(generic.component_type,
+                                  ctx.OpAccessChain(generic.pointer_type, generic.id, vtx, elem_id));
+            };
+            if (generic.load_op != InputGenericLoadOp::None ||
+                generic.interpolation == Interpolation::Flat) {
+                value = load_vtx(ctx.u32_zero_value);
+            } else {
+                const Id bary_var{generic.interpolation == Interpolation::NoPerspective
+                                      ? ctx.bary_coord_nopersp
+                                      : ctx.bary_coord};
+                const Id bary{ctx.OpLoad(ctx.F32[3], bary_var)};
+                const Id b0{ctx.OpCompositeExtract(ctx.F32[1], bary, 0u)};
+                const Id b1{ctx.OpCompositeExtract(ctx.F32[1], bary, 1u)};
+                const Id b2{ctx.OpCompositeExtract(ctx.F32[1], bary, 2u)};
+                const Id v0{load_vtx(ctx.u32_zero_value)};
+                const Id v1{load_vtx(ctx.Const(1u))};
+                const Id v2{load_vtx(ctx.Const(2u))};
+                value = ctx.OpFma(
+                    ctx.F32[1], v2, b2,
+                    ctx.OpFma(ctx.F32[1], v1, b1, ctx.OpFMul(ctx.F32[1], v0, b0)));
+            }
+        } else {
+            const Id pointer{generic.num_components == 1
+                                 ? generic.id
+                                 : AttrPointer(ctx, generic.pointer_type, vertex, generic.id,
+                                               ctx.Const(element - generic.first_element))};
+            value = ctx.OpLoad(generic.component_type, pointer);
+        }
+        if (ctx.stage == Stage::Fragment && ctx.noperspective_as_smooth_inputs[index]) {
+            // Written times Position.w and interpolated perspective-correct: undo with 1/w.
+            // Only float inputs are marked, and DefineInputs forces FragCoord for them.
+            ASSERT(generic.load_op == InputGenericLoadOp::None && ValidId(ctx.input_position));
+            const Id frag_w{ctx.OpLoad(
+                ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.input_position, ctx.Const(3u)))};
+            value = ctx.OpFMul(ctx.F32[1], value, frag_w);
+        }
         return [&ctx, generic, value]() {
             switch (generic.load_op) {
             case InputGenericLoadOp::Bitcast:
@@ -386,12 +420,50 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
     case IR::Attribute::TessellationEvaluationPointV:
         return ctx.OpLoad(ctx.F32[1],
                           ctx.OpAccessChain(ctx.input_f32, ctx.tess_coord, ctx.Const(1U)));
+    case IR::Attribute::BaryCoordU:
+    case IR::Attribute::BaryCoordV: {
+        if (!ValidId(ctx.bary_coord)) {
+            return ctx.f32_zero_value;
+        }
+        const u32 comp{attr == IR::Attribute::BaryCoordU ? 1U : 2U};
+        return ctx.OpLoad(ctx.F32[1],
+                          ctx.OpAccessChain(ctx.input_f32, ctx.bary_coord, ctx.Const(comp)));
+    }
+    case IR::Attribute::BaryCoordNoPerspU:
+    case IR::Attribute::BaryCoordNoPerspV: {
+        if (!ValidId(ctx.bary_coord_nopersp)) {
+            return ctx.f32_zero_value;
+        }
+        const u32 comp{attr == IR::Attribute::BaryCoordNoPerspU ? 1U : 2U};
+        return ctx.OpLoad(ctx.F32[1],
+                          ctx.OpAccessChain(ctx.input_f32, ctx.bary_coord_nopersp, ctx.Const(comp)));
+    }
     default:
         throw NotImplementedException("Read attribute {}", attr);
     }
 }
 
-Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, Id) {
+Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, Id vertex) {
+    if (IR::IsGeneric(attr)) {
+        const u32 index{IR::GenericAttributeIndex(attr)};
+        const u32 element{IR::GenericAttributeElement(attr)};
+        const auto& generic{ctx.input_generics.at(index)};
+        if (!ValidId(generic.id) || element < generic.first_element ||
+            element >= generic.first_element + generic.num_components) {
+            return ctx.Const(element == 3 ? 0x3f800000U : 0U);
+        }
+        const Id elem_id{ctx.Const(element - generic.first_element)};
+        const Id pointer{generic.is_per_vertex
+                             ? ctx.OpAccessChain(generic.pointer_type, generic.id, vertex, elem_id)
+                             : (generic.num_components == 1
+                                    ? generic.id
+                                    : AttrPointer(ctx, generic.pointer_type, vertex, generic.id,
+                                                  elem_id))};
+        const Id value{ctx.OpLoad(generic.component_type, pointer)};
+        return generic.component_type.value == ctx.U32[1].value
+                   ? value
+                   : ctx.OpBitcast(ctx.U32[1], value);
+    }
     switch (attr) {
     case IR::Attribute::PrimitiveId:
         return ctx.OpLoad(ctx.U32[1], ctx.primitive_id);
@@ -429,13 +501,6 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, [[maybe_un
         value = ctx.OpBitcast(output->type, value);
     }
 
-    static constexpr IR::Attribute cd0 = IR::Attribute::ClipDistance0;
-    static constexpr IR::Attribute cd7 = IR::Attribute::ClipDistance7;
-
-    if (attr >= cd0 && attr <= cd7) {
-        const u32 idx = (u32) attr - (u32) cd0;
-        clip_distance_written.set(idx);
-    }
     ctx.OpStore(output->pointer, value);
     if (attr == IR::Attribute::Layer && Sirit::ValidId(ctx.layer_shadow)) {
         ctx.OpStore(ctx.layer_shadow, value);
@@ -566,7 +631,21 @@ void EmitSetOFlag(EmitContext&) {
 }
 
 Id EmitWorkgroupId(EmitContext& ctx) {
-    return ctx.OpLoad(ctx.U32[3], ctx.workgroup_id);
+    if (Sirit::ValidId(ctx.mesh_group_index)) {
+        // Mesh emulation with a task: a mesh workgroup's index is within its task's, as in a
+        // mesh shader launched by a task shader.
+        const Id zero{ctx.u32_zero_value};
+        return ctx.OpCompositeConstruct(ctx.U32[3], ctx.OpLoad(ctx.U32[1], ctx.mesh_group_index),
+                                        zero, zero);
+    }
+    const Id group = ctx.OpLoad(ctx.U32[3], ctx.workgroup_id);
+    if (Sirit::ValidId(ctx.nvn_mesh_draw_args)) {
+        const Id ptr = ctx.OpAccessChain(ctx.storage_types.U32.element, ctx.nvn_mesh_draw_args,
+                                         ctx.u32_zero_value, ctx.Const(3U));
+        const Id x = ctx.OpCompositeExtract(ctx.U32[1], group, 0U);
+        return ctx.OpCompositeInsert(ctx.U32[3], ctx.OpIAdd(ctx.U32[1], x, ctx.OpLoad(ctx.U32[1], ptr)), group, 0U);
+    }
+    return group;
 }
 
 Id EmitLocalInvocationId(EmitContext& ctx) {
@@ -598,14 +677,16 @@ Id EmitIsHelperInvocation(EmitContext& ctx) {
     return ctx.OpLoad(ctx.U1, ctx.is_helper_invocation);
 }
 
+// No W-scaling viewports on the host: the clip-space scale is 1.0 (guardband tests compare
+// clip.w * scale with clip.xyz; RE4's UI vertex shaders read it)
+constexpr u32 W_SCALE_IDENTITY = 0x3f800000u;
+
 Id EmitSR_WScaleFactorXY(EmitContext& ctx) {
-    LOG_WARNING(Shader, "(STUBBED) called");
-    return ctx.Const(0x00ff0000u);
+    return ctx.Const(W_SCALE_IDENTITY);
 }
 
 Id EmitSR_WScaleFactorZ(EmitContext& ctx) {
-    LOG_WARNING(Shader, "(STUBBED) called");
-    return ctx.Const(0x00ff0000u);
+    return ctx.Const(W_SCALE_IDENTITY);
 }
 
 Id EmitYDirection(EmitContext& ctx) {

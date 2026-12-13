@@ -304,6 +304,13 @@ Result KPageTableBase::InitializeForProcess(Svc::CreateProcessFlag as_type, bool
         m_alias_region_extra_size = alias_region_extra_size;
     }
 
+    if (m_address_space_width == 39) {
+        // A mapped physical-memory probe can coexist with large guest allocator
+        // reservations in the ordinary region. Keep the NX2 region disjoint.
+        const size_t dedicated = KSystemControl::DedicatedNx2AddressRegionSize();
+        if (dedicated) alias_region_size += 2 * dedicated;
+    }
+
     const size_t needed_size =
         (alias_region_size + heap_region_size + stack_region_size + kernel_map_region_size);
     R_UNLESS(alloc_size >= needed_size, ResultOutOfMemory);
@@ -2072,7 +2079,8 @@ Result KPageTableBase::SetMemoryAttribute(KProcessAddress addr, size_t size, KMe
     constexpr KMemoryAttribute AttributeTestMask =
         ~(KMemoryAttribute::SetMask | KMemoryAttribute::DeviceShared);
     const KMemoryState state_test_mask =
-        (True(mask & KMemoryAttribute::Uncached) ? KMemoryState::FlagCanChangeAttribute
+        (True(mask & (KMemoryAttribute::Uncached | KMemoryAttribute::GpuAccessible))
+             ? KMemoryState::FlagCanChangeAttribute
                                                  : KMemoryState::None) |
         (True(mask & KMemoryAttribute::PermissionLocked) ? KMemoryState::FlagCanPermissionLock
                                                          : KMemoryState::None);

@@ -31,6 +31,17 @@ bool ReadFromUser(KernelCore& kernel, s32* out, KProcessAddress address) {
     return true;
 }
 
+// WaitIfEqual64 (firmware 21+ / Switch 2).
+bool ReadFromUser(KernelCore& kernel, s64* out, KProcessAddress address) {
+    auto& memory = GetCurrentMemory(kernel);
+    const u64 addr = GetInteger(address);
+    if (addr + sizeof(s64) < addr || !memory.IsValidVirtualAddressRange(addr, sizeof(s64))) {
+        return false;
+    }
+    *out = static_cast<s64>(memory.Read64(addr));
+    return true;
+}
+
 bool DecrementIfLessThan(KernelCore& kernel, s32* out, KProcessAddress address, s32 value) {
     auto& monitor = GetCurrentProcess(kernel).GetExclusiveMonitor();
     const auto current_core = kernel.CurrentPhysicalCoreIndex();
@@ -303,7 +314,7 @@ Result KAddressArbiter::WaitIfLessThan(uint64_t addr, s32 value, bool decrement,
     return cur_thread->GetWaitResult();
 }
 
-Result KAddressArbiter::WaitIfEqual(uint64_t addr, s32 value, s64 timeout) {
+Result KAddressArbiter::WaitIfEqual(uint64_t addr, s64 value, s64 timeout, bool is_64_bit) {
     // Prepare to wait.
     KThread* cur_thread = GetCurrentThreadPointer(system.Kernel());
     KHardwareTimer* timer{};
@@ -319,8 +330,16 @@ Result KAddressArbiter::WaitIfEqual(uint64_t addr, s32 value, s64 timeout) {
         }
 
         // Read the value from userspace.
-        s32 user_value{};
-        if (!ReadFromUser(system.Kernel(), std::addressof(user_value), addr)) {
+        s64 user_value{};
+        bool succeeded{};
+        if (is_64_bit) {
+            succeeded = ReadFromUser(system.Kernel(), std::addressof(user_value), addr);
+        } else {
+            s32 user_value32{};
+            succeeded = ReadFromUser(system.Kernel(), std::addressof(user_value32), addr);
+            user_value = user_value32;
+        }
+        if (!succeeded) {
             slp.CancelSleep();
             R_THROW(ResultInvalidCurrentMemory);
         }

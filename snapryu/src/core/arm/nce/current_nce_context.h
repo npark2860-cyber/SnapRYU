@@ -71,6 +71,19 @@ public:
     [[nodiscard]] static std::uint32_t ScratchSlotOffset(std::uint32_t which) noexcept {
         return TebTlsSlotsOffset + static_cast<std::uint32_t>(ScratchSlotIndex(which)) * 8U;
     }
+
+    // s55tls: the NVN gate's owed-call slot (nvn_gate.cpp S55::SetUp), reserved here with the others: by the time the
+    // NVN gate is built, Qt and the graphics drivers may have taken TLS indices >= 64.
+    [[nodiscard]] static DWORD S55SlotIndex() noexcept {
+        static const DWORD index = TlsAlloc();
+        return index;
+    }
+
+    static void ReserveDirectSlots() noexcept {
+        (void)TebSlotIndex();
+        (void)ScratchSlotIndex(0); // initializes both scratch slots
+        (void)S55SlotIndex();
+    }
 #endif
 
     static void Install(Parameters* parameters, std::uint32_t site = 0) noexcept {
@@ -79,8 +92,12 @@ public:
         if (HasTebSlot()) {
             TlsSetValue(TebSlotIndex(), parameters);
         }
+#if SNAPRYU_DIAGNOSTICS
         Record(EventInstall, parameters, site);
         Trace("install", parameters);
+#else
+        (void)site;
+#endif
 #else
         (void)site;
 #endif
@@ -95,8 +112,12 @@ public:
         if (HasTebSlot()) {
             TlsSetValue(TebSlotIndex(), nullptr);
         }
+#if SNAPRYU_DIAGNOSTICS
         Record(EventClear, current, site);
         Trace("clear", current);
+#else
+        (void)site;
+#endif
 #else
         (void)site;
 #endif

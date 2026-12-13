@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/alignment.h"
@@ -111,14 +110,40 @@ void CheckCBufNVN(Info& info, IR::Inst& inst) {
     }
     const u32 offset{cbuf_offset.U32()};
     const u32 descriptor_size{0x10};
-    const u32 upper_limit{info.nvn_buffer_base + descriptor_size * 16};
+    const u32 count{(std::min<u32>)(info.nvn_buffer_count, 16u)};
+    const u32 upper_limit{info.nvn_buffer_base + descriptor_size * count};
     if (offset >= info.nvn_buffer_base && offset < upper_limit) {
         const std::size_t nvn_index{(offset - info.nvn_buffer_base) / descriptor_size};
         info.nvn_buffer_used.set(nvn_index, true);
     }
 }
 
+/// Records the features, types and resources an instruction needs in the shader info
 void VisitUsages(Info& info, IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::ImageRead:
+    case IR::Opcode::ImageWrite:
+        info.requires_coherent_image_memory |= inst.Flags<IR::TextureInstInfo>().image_coherent != 0;
+        break;
+    case IR::Opcode::LoadGlobalU8:
+    case IR::Opcode::LoadGlobalS8:
+    case IR::Opcode::LoadGlobalU16:
+    case IR::Opcode::LoadGlobalS16:
+    case IR::Opcode::LoadGlobal32:
+    case IR::Opcode::LoadGlobal64:
+    case IR::Opcode::LoadGlobal128:
+    case IR::Opcode::LoadStorageU8:
+    case IR::Opcode::LoadStorageS8:
+    case IR::Opcode::LoadStorageU16:
+    case IR::Opcode::LoadStorageS16:
+    case IR::Opcode::LoadStorage32:
+    case IR::Opcode::LoadStorage64:
+    case IR::Opcode::LoadStorage128:
+        info.requires_coherent_global_memory |= inst.Flags<bool>();
+        break;
+    default:
+        break;
+    }
     switch (inst.GetOpcode()) {
     case IR::Opcode::CompositeConstructF16x2:
     case IR::Opcode::CompositeConstructF16x3:
@@ -388,6 +413,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::GlobalAtomicOr32:
     case IR::Opcode::GlobalAtomicXor32:
     case IR::Opcode::GlobalAtomicExchange32:
+    case IR::Opcode::GlobalAtomicCompareExchange32:
     case IR::Opcode::GlobalAtomicIAdd64:
     case IR::Opcode::GlobalAtomicSMin64:
     case IR::Opcode::GlobalAtomicUMin64:
@@ -438,10 +464,24 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::DemoteToHelperInvocation:
         info.uses_demote_to_helper_invocation = true;
         break;
-    case IR::Opcode::GetAttribute:
-    case IR::Opcode::GetAttributeU32:
-        info.loads.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
+    case IR::Opcode::GetAttribute: {
+        const IR::Attribute attr{inst.Arg(0).Attribute()};
+        info.loads.mask[static_cast<size_t>(attr)] = true;
+        if (attr == IR::Attribute::BaryCoordU || attr == IR::Attribute::BaryCoordV ||
+            attr == IR::Attribute::BaryCoordNoPerspU || attr == IR::Attribute::BaryCoordNoPerspV) {
+            info.uses_fragment_shader_barycentric = true;
+        }
         break;
+    }
+    case IR::Opcode::GetAttributeU32: {
+        const IR::Attribute attr{inst.Arg(0).Attribute()};
+        info.loads.mask[static_cast<size_t>(attr)] = true;
+        if (IR::IsGeneric(attr)) {
+            info.uses_fragment_shader_barycentric = true;
+            info.per_vertex_generics.set(IR::GenericAttributeIndex(attr));
+        }
+        break;
+    }
     case IR::Opcode::SetAttribute:
         info.stores.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
         break;
@@ -457,9 +497,13 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::SetAttributeIndexed:
         info.stores_indexed_attributes = true;
         break;
-    case IR::Opcode::SetFragColor:
-        info.stores_frag_color[inst.Arg(0).U32()] = true;
+    case IR::Opcode::SetFragColor: {
+        const u32 render_target{inst.Arg(0).U32()};
+        info.stores_frag_color[render_target] = true;
+        info.frag_color_components[render_target] |=
+            static_cast<u8>(1U << inst.Arg(1).U32());
         break;
+    }
     case IR::Opcode::SetSampleMask:
         info.stores_sample_mask = true;
         break;
@@ -489,6 +533,11 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::IsImageScaled:
         info.uses_rescaling_uniform = true;
         break;
+    case IR::Opcode::TensorMulAdd:
+        info.uses_subgroup_shuffles = true;
+        info.uses_fp32_denorms_preserve = true;
+        info.uses_subgroup_invocation_id = true;
+        break;
     case IR::Opcode::LaneId:
         info.uses_subgroup_invocation_id = true;
         break;
@@ -497,6 +546,10 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::ShuffleDown:
     case IR::Opcode::ShuffleButterfly:
         info.uses_subgroup_shuffles = true;
+        break;
+    case IR::Opcode::QuadBroadcast:
+    case IR::Opcode::QuadSwap:
+        info.uses_quad_shuffles = true;
         break;
     case IR::Opcode::GetCbufU8:
     case IR::Opcode::GetCbufS8:
@@ -626,6 +679,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::StorageAtomicOr32:
     case IR::Opcode::StorageAtomicXor32:
     case IR::Opcode::StorageAtomicExchange32:
+    case IR::Opcode::StorageAtomicCompareExchange32:
         info.used_storage_buffer_types |= IR::Type::U32;
         break;
     case IR::Opcode::LoadStorage64:
@@ -803,6 +857,8 @@ void VisitFpModifiers(Info& info, IR::Inst& inst) {
     case IR::Opcode::FPAdd32:
     case IR::Opcode::FPFma32:
     case IR::Opcode::FPMul32:
+    case IR::Opcode::FPMin32:
+    case IR::Opcode::FPMax32:
     case IR::Opcode::FPRoundEven32:
     case IR::Opcode::FPFloor32:
     case IR::Opcode::FPCeil32:
@@ -960,20 +1016,32 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
         case Stage::VertexA:
         case Stage::VertexB:
             return 0x110u;
+        case Stage::Task:
+            return 0x670u;
         case Stage::TessellationControl:
             return 0x210u;
         case Stage::TessellationEval:
             return 0x310u;
+        case Stage::Mesh:
+            return 0x770u;
         case Stage::Geometry:
             return 0x410u;
         case Stage::Fragment:
             return 0x510u;
         case Stage::Compute:
-            return 0x310u;
+            return info.nvn_buffer_base;
         }
         throw InvalidArgument("Invalid stage {}", program.stage);
     }()};
     info.nvn_buffer_base = base;
+    info.nvn_buffer_count = program.stage == Stage::Compute
+                                ? (std::min<u32>)(info.nvn_buffer_count, 16u)
+                                : 16u;
+    if (program.stage == Stage::Task || program.stage == Stage::Mesh) {
+        // The stage buffer reads the workgroup index; the epilogue splits work by invocation.
+        info.uses_workgroup_id = true;
+        info.uses_local_invocation_id = true;
+    }
 
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {

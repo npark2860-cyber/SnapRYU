@@ -19,7 +19,9 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/logging.h"
+#include "common/steady_clock.h"
 
 namespace Core::NCE::Stats {
 
@@ -58,10 +60,7 @@ enum Counter : std::size_t {
 };
 
 [[nodiscard]] inline bool Enabled() noexcept {
-    static const bool enabled = [] {
-        const char* const value = std::getenv("EDEN_NCE_STATS");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
-    }();
+    static const bool enabled = Common::EnvBool("EDEN_NCE_STATS", false);
     return enabled;
 }
 
@@ -97,9 +96,7 @@ inline void RecordTrapSite(u64 pc, u32 instruction) {
 inline std::atomic<s64> g_last_report_ns{0};
 
 [[nodiscard]] inline s64 SteadyNanos() noexcept {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return Common::SteadyClockSignedNs();
 }
 
 // Returns 0 when disabled so callers can unconditionally compute Now() deltas.

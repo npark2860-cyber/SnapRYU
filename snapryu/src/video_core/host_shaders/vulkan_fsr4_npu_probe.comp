@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: Copyright 2026 SnapRYU Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// bak106 (SNAPRYU_FSR4_DUMP=1, measurement only): per-row count of near-white pixels (op 0) or an RGBA8
+// copy (op 1) of one FSR4 stage: an image (mode 0: the source FSR4 samples, or the RCAS target) or
+// the mu-law history buffer post writes (mode 1). One workgroup per row.
+
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_img;
+layout(std430, set = 0, binding = 1) readonly buffer Hist { uint hist[]; };
+layout(std430, set = 0, binding = 2) buffer OutV { uint outv[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint mode;    // 0 image, 1 history buffer
+    uint op;      // 0 row stats, 1 RGBA8 dump
+    uint w;
+    uint h;
+    uint offset;  // in uints into outv
+} pc;
+
+shared uint s_count;
+
+vec3 removeMuLaw(vec3 rgb) {
+    return max((exp(8.51788 * rgb) - vec3(1.0)) / 150.0, vec3(0.0));
+}
+
+vec3 fetchPixel(uint x, uint y) {
+    if (pc.mode == 0u) {
+        return texelFetch(u_img, ivec2(int(x), int(y)), 0).rgb;
+    }
+    uint idx = (y * pc.w + x) * 2u;
+    vec3 mu = max(vec3(unpackHalf2x16(hist[idx]), unpackHalf2x16(hist[idx + 1u]).x), vec3(0.0));
+    return removeMuLaw(mu);
+}
+
+void main() {
+    uint y = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationIndex;
+    if (pc.op == 0u) {
+        if (lid == 0u) {
+            s_count = 0u;
+        }
+        barrier();
+        uint local_count = 0u;
+        for (uint x = lid; x < pc.w; x += 64u) {
+            vec3 c = fetchPixel(x, y);
+            float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            if (luma > 0.95) {
+                ++local_count;
+            }
+        }
+        atomicAdd(s_count, local_count);
+        barrier();
+        if (lid == 0u) {
+            outv[pc.offset + y] = s_count;
+        }
+    } else {
+        for (uint x = lid; x < pc.w; x += 64u) {
+            uvec3 b = uvec3(clamp(fetchPixel(x, y), vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5));
+            outv[pc.offset + y * pc.w + x] = b.r | (b.g << 8u) | (b.b << 16u) | (255u << 24u);
+        }
+    }
+}

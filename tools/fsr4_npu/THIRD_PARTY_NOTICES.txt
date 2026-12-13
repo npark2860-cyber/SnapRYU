@@ -1,0 +1,15 @@
+Third-Party Notices for SnapRYU PC FSR4 NPU Integration
+=======================================================
+
+1. fsr4-hexagon (https://github.com/puzzled-pancake/fsr4-hexagon)
+   Copyright (c) 2026 puzzled-pancake
+   Licensed under the MIT License.
+   Used as architectural & quantization reference for FSR4 v07 pass-0/postA/QDQ graph structure,
+   rewritten natively in C++20 / Vulkan 1.3 FP32 / Windows 11 ARM64 ORT-QNN HTP for PC.
+
+2. AMD FidelityFX-FSR RCAS (https://github.com/GPUOpen-Effects/FidelityFX-FSR)
+   Copyright (c) 2017-2024 Advanced Micro Devices, Inc.
+   Licensed under the MIT License.
+
+No proprietary AMD FSR4 neural weights, NVIDIA NGX binaries, or Qualcomm QAIRT SDK binaries
+are distributed in this repository.

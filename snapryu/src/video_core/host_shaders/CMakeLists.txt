@@ -91,6 +91,21 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/sgsr1_shader.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/sgsr1_shader_mobile.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/sgsr1_shader_mobile_edge_direction.frag
+
+    # Snapdragon Hexagon V73 NPU FSR4 (PC Full-FP32 Compute Pipeline)
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_npu_pre.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_npu_posta.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_npu_rcas.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_npu_rcas.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_npu_probe.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_mulr.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_pre.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_pass0.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_post.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_rcas.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_totk_mv.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_mv.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_down.frag
 )
 
 if (HAIKUOS)

@@ -206,4 +206,12 @@ bool TranslatorVisitor::LDAR(Imm<2> sz, Reg Rn, Reg Rt) {
     return OrderedSharedDecodeAndOperation(*this, size, L, o0, Rn, Rt);
 }
 
+// LDAPR (RCpc) is weaker than LDAR; executing it as LDAR (acquire) is a correct, stronger ordering.
+bool TranslatorVisitor::LDAPR_sz(Imm<2> sz, Reg Rn, Reg Rt) {
+    const size_t size = sz.ZeroExtend<size_t>();
+    const bool L = 1;
+    const bool o0 = 1;
+    return OrderedSharedDecodeAndOperation(*this, size, L, o0, Rn, Rt);
+}
+
 }  // namespace Dynarmic::A64

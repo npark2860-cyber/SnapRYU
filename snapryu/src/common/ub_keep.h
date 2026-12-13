@@ -77,6 +77,7 @@
 #endif
 
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/logging.h"
 
 #if SNAPRYU_DIAGNOSTICS
@@ -874,12 +875,8 @@ private:
     }
 
     static size_t EnvSize(const char* name, size_t fallback) {
-        const char* const value = std::getenv(name);
-        if (value == nullptr || value[0] == '\0') {
-            return fallback;
-        }
-        const size_t parsed = static_cast<size_t>(std::strtoull(value, nullptr, 10));
-        return parsed != 0 ? parsed : fallback;
+        const u64 parsed = Common::EnvU64(name, 0, 10);
+        return parsed != 0 ? static_cast<size_t>(parsed) : fallback;
     }
 
     /// Under the mutex: bytes of copies for the current command over dst.

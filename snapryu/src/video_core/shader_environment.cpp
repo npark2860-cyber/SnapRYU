@@ -1,28 +1,45 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 #include <filesystem>
+#include <cstring>
+#include <string>
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <utility>
 
 #include "common/assert.h"
 #include "common/cityhash.h"
 #include "common/common_types.h"
 #include "common/div_ceil.h"
+#include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include <ranges>
+#include "shader_recompiler/frontend/ampere/program_override.h"
 #include "shader_recompiler/environment.h"
+#include "shader_recompiler/exception.h"
+#include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ampere/trap_guards.h"
+#include "shader_recompiler/frontend/ampere/program_capture.h"
+#include "shader_recompiler/frontend/ampere/program_address_map.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/memory_manager.h"
+#include "video_core/native_lowering.h"
 #include "video_core/shader_environment.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/textures/texture.h"
@@ -35,9 +52,49 @@ constexpr size_t INST_SIZE = sizeof(u64);
 
 using Maxwell = Tegra::Engines::Maxwell3D::Regs;
 
-static u64 MakeCbufKey(u32 index, u32 offset) {
+// Constant buffer slots that held a null pointer when the program was translated and were
+// therefore not bound as storage buffers. A later non-null value makes the translation stale.
+static std::vector<std::pair<u32, u32>> NullStoragePointerSlots(
+    const ::Common::unordered_map<u64, u32>& cbuf_values,
+    const ::Common::unordered_map<u64, u8>& storage_pointer_types) {
+    std::vector<std::pair<u32, u32>> slots;
+    for (const auto& [key, type] : storage_pointer_types) {
+        if (type != 0 || (key >> 63) != 0) {
+            continue;
+        }
+        const auto low = cbuf_values.find(key);
+        const auto high = cbuf_values.find(key + 4);
+        if (low != cbuf_values.end() && high != cbuf_values.end() && low->second == 0 &&
+            high->second == 0) {
+            slots.emplace_back(static_cast<u32>(key >> 32), static_cast<u32>(key));
+        }
+    }
+    return slots;
+}
+
+static std::vector<u64> MappedStoragePointerKeys(
+    const ::Common::unordered_map<u64, u8>& storage_pointer_types) {
+    std::vector<u64> keys;
+    for (const auto& [key, type] : storage_pointer_types) {
+        if (type != 0) {
+            keys.push_back(key);
+        }
+    }
+    std::ranges::sort(keys);
+    return keys;
+}
+
+static constexpr u64 MakeCbufKey(u32 index, u32 offset) {
     return (static_cast<u64>(index) << 32) | offset;
 }
+
+
+// Pointer-table entries share the classification map with plain constant buffer pointers.
+static u64 MakeIndirectCbufKey(u32 index, u32 offset, u32 indirect) {
+    return (u64{1} << 63) | (static_cast<u64>(indirect & 0x3fffff) << 40) |
+           MakeCbufKey(index, offset);
+}
+
 
 static Shader::TextureType ConvertTextureType(const Tegra::Texture::TICEntry& entry) {
     switch (entry.texture_type) {
@@ -126,6 +183,23 @@ GenericEnvironment::GenericEnvironment(Tegra::MemoryManager& gpu_memory_, GPUVAd
 
 GenericEnvironment::~GenericEnvironment() = default;
 
+void GenericEnvironment::ReadProgramBlock(GPUVAddr addr, void* dst, size_t size) const {
+    if (gpu_memory) {
+        gpu_memory->ReadBlock(addr, dst, size);
+        return;
+    }
+    u8* const out = static_cast<u8*>(dst);
+    const u64 offset = addr - program_base;
+    const size_t have = offset < host_program.size() ? host_program.size() - offset : 0;
+    const size_t n = (std::min)(have, size);
+    if (n != 0) {
+        std::memcpy(out, host_program.data() + offset, n);
+    }
+    if (n < size) {
+        std::memset(out + n, 0, size - n);
+    }
+}
+
 u32 GenericEnvironment::TextureBoundBuffer() const {
     return texture_bound;
 }
@@ -149,11 +223,96 @@ u64 GenericEnvironment::ReadInstruction(u32 address) {
     if (address >= cached_lowest && address < cached_highest) {
         return code[(address - cached_lowest) / INST_SIZE];
     }
+    if (native_source_size) {
+        throw Shader::RuntimeError("Lowered native instruction address out of range: {:#x}", address);
+    }
     has_unbound_instructions = true;
+    if (!gpu_memory) {
+        u64 inst{};
+        ReadProgramBlock(program_base + address, &inst, sizeof(inst));
+        return inst;
+    }
     return gpu_memory->Read<u64>(program_base + address);
 }
 
+u32 GenericEnvironment::TranslateProgramAddress(u32 address) const {
+    if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) return *translated;
+    if (native_source_size || Shader::Ampere::HasNativeAddressMap(code))
+        throw Shader::RuntimeError("Invalid native indirect branch address {:#x}", address);
+    return address;
+}
+
+bool GenericEnvironment::IsNativeProgram() const {
+    return native_source_size != 0 || Shader::Ampere::HasNativeAddressMap(code);
+}
+
+bool GenericEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
+    if (!IsNativeProgram()) {
+        return true; // Shader::Environment default: Switch 1 programs are unchanged
+    }
+    if (!gpu_memory) {
+        // NVN2 path (nvn_shader_env.h): no guest GPU memory to look in; the host layer binds the storage buffers. The answer is recorded as on the
+        // Maxwell path, so the environment serialized into vulkan.bin has it (FileEnvironment::IsCbufStorageBufferPointer throws without it)
+        storage_pointer_types.emplace(MakeCbufKey(index, offset), u8{1});
+        return true;
+    }
+    const u64 key = MakeCbufKey(index, offset);
+    if (const auto it = storage_pointer_types.find(key); it != storage_pointer_types.end()) {
+        return it->second != 0;
+    }
+    const u64 address = u64{ReadCbufValue(index, offset)} |
+                        (u64{ReadCbufValue(index, offset + 4)} << 32);
+    const bool mapped = address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
+                        gpu_memory->IsFullyMappedRange(address, 1);
+    storage_pointer_types.emplace(key, static_cast<u8>(mapped));
+    return mapped;
+}
+
+bool GenericEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) {
+    if (!IsNativeProgram()) {
+        return true;
+    }
+    if (!gpu_memory) {
+        storage_pointer_types.emplace(MakeIndirectCbufKey(index, offset, indirect), u8{1});   // NVN2 path, as IsCbufStorageBufferPointer
+        return true;
+    }
+    const u64 key = MakeIndirectCbufKey(index, offset, indirect);
+    if (const auto it = storage_pointer_types.find(key); it != storage_pointer_types.end()) {
+        return it->second != 0;
+    }
+    bool mapped = false;
+    if (IsCbufStorageBufferPointer(index, offset)) {
+        const u64 holder =
+            u64{ReadCbufValue(index, offset)} | (u64{ReadCbufValue(index, offset + 4)} << 32);
+        if (gpu_memory->IsFullyMappedRange(holder + indirect, sizeof(u64))) {
+            const u64 address = gpu_memory->Read<u64>(holder + indirect);
+            mapped = address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
+                     gpu_memory->IsFullyMappedRange(address, 1);
+        }
+    }
+    storage_pointer_types.emplace(key, static_cast<u8>(mapped));
+    return mapped;
+}
+
+std::vector<std::pair<u32, u32>> GenericEnvironment::NullStoragePointerSlots() const {
+    return VideoCommon::NullStoragePointerSlots(cbuf_values, storage_pointer_types);
+}
+
+std::vector<u64> GenericEnvironment::MappedStoragePointerKeys() const {
+    return VideoCommon::MappedStoragePointerKeys(storage_pointer_types);
+}
+
+void GenericEnvironment::KeepStoragePointers(std::span<const u64> keys) {
+    for (const u64 key : keys) {
+        storage_pointer_types.insert_or_assign(key, u8{1});
+    }
+}
+
 std::optional<u64> GenericEnvironment::Analyze() {
+    if (native_source_size) {
+        // Include the converted header and a version tag to isolate this experimental ABI.
+        return NativeShaderHash(code);
+    }
     const std::optional<u64> size{TryFindSize()};
     if (!size) {
         return std::nullopt;
@@ -164,10 +323,16 @@ std::optional<u64> GenericEnvironment::Analyze() {
 }
 
 void GenericEnvironment::SetCachedSize(size_t size_bytes) {
+    if (native_source_size) {
+        if (size_bytes != CachedSizeBytes()) {
+            throw Shader::RuntimeError("Native shader changed while constructing pipeline");
+        }
+        return;
+    }
     cached_lowest = start_address;
     cached_highest = start_address + static_cast<u32>(size_bytes);
     code.resize(CachedSizeWords());
-    gpu_memory->ReadBlock(program_base + cached_lowest, code.data(), code.size() * sizeof(u64));
+    ReadProgramBlock(program_base + cached_lowest, code.data(), code.size() * sizeof(u64));
 }
 
 size_t GenericEnvironment::CachedSizeWords() const noexcept {
@@ -186,10 +351,18 @@ bool GenericEnvironment::CanBeSerialized() const noexcept {
     return !has_unbound_instructions;
 }
 
+bool GenericEnvironment::HasNativeInstructions() const {
+    return native_source_size || Shader::Ampere::HasNativeAddressMap(code);
+}
+
+bool FileEnvironment::HasNativeInstructions() const {
+    return Shader::Ampere::HasNativeAddressMap(code);
+}
+
 u64 GenericEnvironment::CalculateHash() const {
     const size_t size{ReadSizeBytes()};
     const auto data{std::make_unique<char[]>(size)};
-    gpu_memory->ReadBlock(program_base + read_lowest, data.get(), size);
+    ReadProgramBlock(program_base + read_lowest, data.get(), size);
     return Common::CityHash64(data.get(), size);
 }
 
@@ -197,7 +370,7 @@ void GenericEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
     DumpImpl(pipeline_hash, shader_hash, code, read_highest, read_lowest, initial_offset, stage);
 }
 
-void GenericEnvironment::Serialize(std::ofstream& file) const {
+void GenericEnvironment::Serialize(std::ostream& file) const {
     const u64 code_size{static_cast<u64>(CachedSizeBytes())};
     const u64 num_texture_types{static_cast<u64>(texture_types.size())};
     const u64 num_texture_pixel_formats{static_cast<u64>(texture_pixel_formats.size())};
@@ -246,6 +419,22 @@ void GenericEnvironment::Serialize(std::ofstream& file) const {
                        sizeof(gp_passthrough_mask));
         }
     }
+    if (Settings::CurrentProgramIsSwitch2()) {
+        // Switch 2 titles only (their cache files are their own): storage pointer answers of
+        // native programs and the mesh state of task and mesh programs.
+        const u64 num_storage_pointer_types{static_cast<u64>(storage_pointer_types.size())};
+        file.write(reinterpret_cast<const char*>(&num_storage_pointer_types),
+                   sizeof(num_storage_pointer_types));
+        for (const auto& [key, type] : storage_pointer_types) {
+            file.write(reinterpret_cast<const char*>(&key), sizeof(key))
+                .write(reinterpret_cast<const char*>(&type), sizeof(type));
+        }
+        if (stage == Shader::Stage::Task || stage == Shader::Stage::Mesh) {
+            file.write(reinterpret_cast<const char*>(&mesh_registers), sizeof(mesh_registers))
+                .write(reinterpret_cast<const char*>(&mesh_primitive_header),
+                       sizeof(mesh_primitive_header));
+        }
+    }
 }
 
 std::optional<u64> GenericEnvironment::TryFindSize() {
@@ -264,7 +453,7 @@ std::optional<u64> GenericEnvironment::TryFindSize() {
     size_t size{BLOCK_SIZE};
     while (size <= MAXIMUM_SIZE) {
         u64* const data = code.data() + offset / INST_SIZE;
-        gpu_memory->ReadBlock(guest_addr, data, BLOCK_SIZE);
+        ReadProgramBlock(guest_addr, data, BLOCK_SIZE);
         for (size_t index = 0; index < BLOCK_SIZE; index += INST_SIZE) {
             const u64 inst = data[index / INST_SIZE];
             if (inst == SELF_BRANCH_A || inst == SELF_BRANCH_B) {
@@ -284,20 +473,368 @@ std::optional<u64> GenericEnvironment::TryFindSize() {
 Tegra::Texture::TICEntry GenericEnvironment::ReadTextureInfo(GPUVAddr tic_addr, u32 tic_limit,
                                                              bool via_header_index, u32 raw) {
     const auto handle{Tegra::Texture::TexturePair(raw, via_header_index)};
-    ASSERT(handle.first <= tic_limit);
-    const GPUVAddr descriptor_addr{tic_addr + handle.first * sizeof(Tegra::Texture::TICEntry)};
+    const u32 index{Tegra::Texture::TextureHeaderIndex(handle.first, tic_limit,
+                                                       gpu_memory->UsesNativeTiling())};
     Tegra::Texture::TICEntry entry;
-    gpu_memory->ReadBlock(descriptor_addr, &entry, sizeof(entry));
+    // Switch 2 only (SnapRYU keeps the Switch 1 read as it was).
+    if (index > tic_limit && gpu_memory->UsesNativeTiling()) {
+        // Past the pool, the bytes are not a descriptor: reading them gave the shader a random
+        // texture type and format (garbage-format asserts, then crashes and device losses on AMD
+        // in Ocarina of Time). At draw time the texture cache binds the null view for such an
+        // index (VisitImageView), so compile for what that view is: a plain 2D RGBA8 texture.
+        static std::atomic<u32> warnings{};
+        if (warnings.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(HW_GPU, "Texture handle {:#x} indexes past the descriptor pool "
+                                "(index {} > limit {}); using a null 2D texture",
+                        raw, index, tic_limit);
+        }
+        entry.raw.fill(0);
+        entry.format.Assign(Tegra::Texture::TextureFormat::A8B8G8R8);
+        entry.r_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        entry.g_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        entry.b_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        entry.a_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        entry.texture_type.Assign(Tegra::Texture::TextureType::Texture2D);
+        entry.normalized_coords.Assign(1);
+        return entry;
+    }
+    const GPUVAddr descriptor_addr{tic_addr + index * sizeof(Tegra::Texture::TICEntry)};
+    if (texture_pool_flushed) {
+        gpu_memory->ReadBlockUnsafe(descriptor_addr, &entry, sizeof(entry));
+    } else {
+        gpu_memory->ReadBlock(descriptor_addr, &entry, sizeof(entry));
+    }
+    if (entry.format.Value() == Tegra::Texture::TextureFormat{} &&
+        std::getenv("EDEN_NX2_RENDER_TRACE")) {
+        static std::atomic<u32> traces{};
+        if (traces.fetch_add(1, std::memory_order_relaxed) < 64) {
+            LOG_WARNING(HW_GPU,
+                        "Zero-format shader TIC: program={:#x} stage={} handle={:#x} "
+                        "index={} limit={} descriptor={:#x} mapped={} image={:#x} "
+                        "size={}x{}x{} header={} type={} raw={:016x}/{:016x}/{:016x}/{:016x}",
+                        program_base, static_cast<u32>(stage), raw, index, tic_limit,
+                        descriptor_addr, gpu_memory->IsFullyMappedRange(descriptor_addr, sizeof(entry)),
+                        entry.Address(), entry.Width(), entry.Height(), entry.Depth(),
+                        static_cast<u32>(entry.header_version.Value()),
+                        static_cast<u32>(entry.texture_type.Value()),
+                        entry.raw[0], entry.raw[1], entry.raw[2], entry.raw[3]);
+        }
+    }
     return entry;
+}
+
+namespace {
+
+// Reads a native program a 4 KiB page at a time instead of one 16-byte instruction at a time.
+// Each page is read with ReadBlock, so GPU-written code is flushed first, once per page instead
+// of once per instruction. An instruction that is not inside a fully mapped page is left to the
+// caller.
+class NativeInstructionReader {
+public:
+    using Instruction = Shader::Ampere::Instruction;
+    static constexpr GPUVAddr PageSize = 0x1000;
+
+    explicit NativeInstructionReader(Tegra::MemoryManager& gpu_memory_)
+        : gpu_memory{gpu_memory_} {}
+
+    /// Copies the instruction at `address` into `out`, loading its page first if needed.
+    /// Returns false when the instruction is not inside a fully mapped page.
+    bool TryRead(GPUVAddr address, Instruction& out) {
+        if (!Holds(address)) {
+            LoadFrom(address);
+        }
+        if (!Holds(address)) {
+            return false;
+        }
+        out = page[(address - page_begin) / sizeof(Instruction)];
+        return true;
+    }
+
+private:
+    bool Holds(GPUVAddr address) const {
+        return address >= page_begin && address + sizeof(Instruction) <= page_end;
+    }
+
+    // Loads from `address` up to the next page boundary; loads nothing if that range is not
+    // fully mapped.
+    void LoadFrom(GPUVAddr address) {
+        const GPUVAddr next_page = (address | (PageSize - 1)) + 1;
+        const GPUVAddr length = next_page - address;
+        page_begin = address;
+        page_end = address;
+        if (length >= sizeof(Instruction) && gpu_memory.IsFullyMappedRange(address, length)) {
+            gpu_memory.ReadBlock(address, page.data(), length);
+            page_end = next_page;
+        }
+    }
+
+    Tegra::MemoryManager& gpu_memory;
+    std::array<Instruction, PageSize / sizeof(Instruction)> page;
+    GPUVAddr page_begin{};
+    GPUVAddr page_end{};
+};
+
+} // Anonymous namespace
+
+// A native program is captured and lowered once, when the shader cache first meets it. The
+// environments built later for its pipelines receive that result instead of lowering again.
+void GenericEnvironment::InitializeNativeCode(std::shared_ptr<const LoweredNativeCode> lowered,
+                                              u32 source_header_size, bool geometry_stage) {
+    if (!lowered) {
+        lowered = LowerNativeCode(source_header_size, geometry_stage);
+    }
+    if (!Shader::Ampere::VerifyTrapGuards(lowered->trap_prefix, [&](u32 bank, u32 offset) {
+            return ReadTrapGuardConstant(bank, offset);
+        }))
+        throw Shader::Ampere::TrapGuardError{};
+    if (lowered->texture_bound != ~0U) {
+        // Native TEX carries its cbuf index explicitly; TEXS obtains it from the environment.
+        texture_bound = lowered->texture_bound;
+    }
+    native_source_size = lowered->source_size;
+    code = lowered->code;
+    cached_lowest = 0;
+    cached_highest = static_cast<u32>((code.size() - 1) * sizeof(u64));
+    lowered_native = std::move(lowered);
+}
+
+std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(
+    u32 source_header_size, bool geometry_stage) {
+    using Shader::Ampere::Instruction;
+    const u32 native_header_size = source_header_size;
+    constexpr u32 maximum_instructions = Shader::Ampere::ProgramCaptureState::MaximumInstructions;
+    std::vector<Instruction> native;
+    Shader::Ampere::ProgramCaptureState capture;
+    // NVN2 path (nvn_shader_env.h): no gpu_memory; the program is the host copy of the code area (host_program, from program_base 0)
+    std::optional<NativeInstructionReader> reader;
+    if (gpu_memory) {
+        reader.emplace(*gpu_memory);
+    }
+    for (u32 index = 0; index < maximum_instructions; ++index) {
+        const GPUVAddr address = program_base + native_header_size + index * sizeof(Instruction);
+        Instruction instruction;
+        if (!gpu_memory) {
+            if (address + sizeof(Instruction) > host_program.size()) {
+                // the code area's end, as the mapping's end below
+                if (!native.empty()) break;
+                throw Shader::RuntimeError("Native shader instruction past the code area at {:#x}", address);
+            }
+            ReadProgramBlock(address, &instruction, sizeof(instruction));
+        } else if (!reader->TryRead(address, instruction)) {
+            // Not inside a fully mapped page: check and read this one instruction on its own.
+            if (!gpu_memory->IsFullyMappedRange(address, sizeof(Instruction))) {
+                // The program may end before a branch target past its last EXIT (the capture
+                // can't tell); stop at the mapping's end and let the lowering judge what was
+                // captured.
+                if (!native.empty()) break;
+                throw Shader::RuntimeError("Unmapped native shader instruction at {:#x}", address);
+            }
+            gpu_memory->ReadBlock(address, &instruction, sizeof(instruction));
+        }
+        native.push_back(instruction);
+        const auto status = capture.Observe(instruction, index);
+        if (status == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget) {
+            if (const char* dir = std::getenv("EDEN_NX2_SHADER_DUMP")) {
+                const auto path = fmt::format("{}/rejected-{:x}.bin", dir, program_base + native_header_size);
+                if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(native.data(), sizeof(Instruction), std::min<size_t>(native.size(), 4096), file);
+                    std::fclose(file);
+                }
+            }
+            throw Shader::RuntimeError("Native shader branch outside capture bounds at {:#x} +{:#x} [{:08x} {:08x} {:08x} {:08x}]",
+                                       program_base + native_header_size, index * 16,
+                                       instruction.words[0], instruction.words[1],
+                                       instruction.words[2], instruction.words[3]);
+        }
+        if (status == Shader::Ampere::ProgramCaptureState::Result::Complete) break;
+    }
+    const std::vector<u32> verified_traps = NativeTrapOffsets(native);
+    const size_t trap_count = verified_traps.empty() ? 0 : verified_traps.back() / sizeof(Instruction) + 1;
+    if (trap_count && (stage != Shader::Stage::Compute ||
+                      !Shader::Ampere::VerifyTrapGuards(std::span{native}.first(trap_count),
+                                                       [&](u32 bank, u32 offset) {
+                                                           return ReadTrapGuardConstant(bank, offset);
+                                                       })))
+        throw Shader::Ampere::TrapGuardError{};
+    const auto tessellation_stage = stage == Shader::Stage::TessellationControl
+                                       ? Shader::Ampere::TessellationStage::Control
+                                   : stage == Shader::Stage::TessellationEval
+                                       ? Shader::Ampere::TessellationStage::Evaluation
+                                       : Shader::Ampere::TessellationStage::None;
+    const NativeLoweringInputs inputs{.geometry = geometry_stage,
+                                      .tessellation_stage = tessellation_stage,
+                                      .native_code_address = program_base + native_header_size};
+    Shader::Ampere::LoweredProgram lowered = LowerNativeProgram(native, inputs);
+    // EDEN_NX2_REJECT=<hex address>,...: treat these programs as rejected (to find which newly
+    // lowered program changes a game's behaviour without rebuilding).
+    if (static const std::string reject_list = [] {
+            const char* text = std::getenv("EDEN_NX2_REJECT");
+            return text ? "," + std::string{text} + "," : std::string{};
+        }();
+        !reject_list.empty() &&
+        reject_list.find(fmt::format(",{:x},", program_base)) != std::string::npos) {
+        throw Shader::RuntimeError("Native shader at {:#x} rejected by EDEN_NX2_REJECT", program_base);
+    }
+    // EDEN_NX2_SHADER_DUMP=<dir>: keep every captured native program (named by its key) so the
+    // lowering can be tested offline against all of a game's shaders.
+    if (static const char* const dump_directory = std::getenv("EDEN_NX2_SHADER_DUMP");
+        dump_directory != nullptr) {
+        const auto folder = std::filesystem::path{dump_directory};
+        const auto path = folder / fmt::format("{:016x}-{}-{:x}.bin", Shader::Ampere::NativeProgramKey(native),
+                                               source_header_size == 0 ? "cs" : "gfx", program_base);
+        if (!std::filesystem::exists(path)) {
+            std::filesystem::create_directories(folder);
+            std::ofstream dump(path, std::ios::binary);
+            dump.write(reinterpret_cast<const char*>(native.data()),
+                       native.size() * sizeof(Shader::Ampere::Instruction));
+        }
+        if (native_header_size != 0 && gpu_memory) {
+            auto header_path = path;
+            header_path.replace_extension(".header.bin");
+            if (!std::filesystem::exists(header_path) &&
+                gpu_memory->IsFullyMappedRange(program_base, native_header_size)) {
+                std::vector<u8> header(native_header_size);
+                gpu_memory->ReadBlock(program_base, header.data(), header.size());
+                std::ofstream dump(header_path, std::ios::binary);
+                dump.write(reinterpret_cast<const char*>(header.data()), header.size());
+                dump.close();
+                if (dump) {
+                    LOG_INFO(Shader, "Captured native shader header at {:#x}: {} bytes, path={}",
+                             program_base, header.size(), header_path.string());
+                } else {
+                    LOG_ERROR(Shader, "Cannot write native shader header {}", header_path.string());
+                }
+            }
+        }
+    }
+    if (!lowered) {
+        const size_t failed = lowered.error_offset / sizeof(Shader::Ampere::Instruction);
+        const auto words = failed < native.size() ? native[failed].words : std::array<u32, 4>{};
+        throw Shader::RuntimeError(
+            "Native shader at {:#x}, instruction {:#x}: {} [op {:03x} {:08x} {:08x} {:08x} {:08x}]",
+            program_base, lowered.error_offset, lowered.error, words[0] & 0xfff, words[0],
+            words[1], words[2], words[3]);
+    }
+    std::shared_ptr<const LoweredNativeCode> result =
+        MakeLoweredNativeCode(native, sph, native_header_size, verified_traps, lowered);
+    const auto& lowered_code = result->code;
+    // EDEN_NX2_REJECT_HASH=<hash>,...: like EDEN_NX2_REJECT, but by native program key (shader
+    // dump file names) or shader hash (frame dump "shaders"), which stay the same between runs.
+    if (static const std::string reject_hashes = [] {
+            const char* text = std::getenv("EDEN_NX2_REJECT_HASH");
+            std::string list = text ? "," + std::string{text} + "," : std::string{};
+            std::ranges::transform(list, list.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return list;
+        }();
+        !reject_hashes.empty()) {
+        for (const u64 hash : {result->native_program_key, NativeShaderHash(lowered_code)}) {
+            if (reject_hashes.find(fmt::format(",{:016x},", hash)) != std::string::npos) {
+                throw Shader::RuntimeError("Native shader at {:#x} ({:016x}) rejected by EDEN_NX2_REJECT_HASH",
+                                           program_base, hash);
+            }
+        }
+    }
+    LOG_DEBUG(Shader, "Lowered native shader at {:#x}: {} source bytes, {} instructions",
+              program_base, result->source_size, lowered.instructions.size());
+    return result;
 }
 
 GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
                                          Tegra::MemoryManager& gpu_memory_,
                                          Maxwell::ShaderType program, GPUVAddr program_base_,
-                                         u32 start_address_)
+                                         u32 start_address_,
+                                         std::shared_ptr<const LoweredNativeCode> lowered_native_)
     : GenericEnvironment{gpu_memory_, program_base_, start_address_}, maxwell3d{&maxwell3d_} {
     gpu_memory->ReadBlock(program_base + start_address, &sph, sizeof(sph));
     initial_offset = sizeof(sph);
+    texture_bound = maxwell3d->regs.bindless_texture_const_buffer_slot;
+    const auto& regs{maxwell3d->regs};
+    const bool native{maxwell3d->GetNativeMacroEngine().native_turing};
+    static const bool geometry_enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_EXPERIMENTAL_GEOMETRY");
+        return !value || std::string_view{value} != "0";
+    }();
+    const bool geometry{native && program == Maxwell::ShaderType::Geometry && geometry_enabled};
+    // Task and mesh programs: the task in the vertex slot, its mesh program in the tessellation
+    // slot (without a task, the mesh program is in the vertex slot).
+    const bool mesh_slot{native && regs.IsMeshEnabled() &&
+                         (program == Maxwell::ShaderType::VertexB ||
+                          program == Maxwell::ShaderType::Tessellation)};
+    if (native) {
+        const bool tessellation =
+            (program == Maxwell::ShaderType::TessellationInit ||
+             program == Maxwell::ShaderType::Tessellation) &&
+            sph.common0.shader_type == static_cast<u32>(program);
+        if (program != Maxwell::ShaderType::VertexB && program != Maxwell::ShaderType::Pixel &&
+            !geometry && !mesh_slot && !tessellation) {
+            if (const char* directory = std::getenv("EDEN_NX2_SHADER_DUMP"); directory &&
+                gpu_memory->IsFullyMappedRange(program_base, 128)) {
+                constexpr u32 MaxCaptureInstructions = 4096;
+                std::array<u8, 128> header{};
+                gpu_memory->ReadBlock(program_base, header.data(), header.size());
+                std::vector<Shader::Ampere::Instruction> instructions;
+                Shader::Ampere::ProgramCaptureState capture;
+                auto status = Shader::Ampere::ProgramCaptureState::Result::Continue;
+                NativeInstructionReader reader{*gpu_memory};
+                for (u32 index = 0; index < MaxCaptureInstructions; ++index) {
+                    const GPUVAddr address = program_base + header.size() + index * 16;
+                    Shader::Ampere::Instruction instruction;
+                    if (!reader.TryRead(address, instruction)) {
+                        if (!gpu_memory->IsFullyMappedRange(address, sizeof(instruction))) {
+                            break;
+                        }
+                        gpu_memory->ReadBlock(address, &instruction, sizeof(instruction));
+                    }
+                    instructions.push_back(instruction);
+                    status = capture.Observe(instruction, index);
+                    if (status != Shader::Ampere::ProgramCaptureState::Result::Continue) {
+                        break;
+                    }
+                }
+                const auto folder = std::filesystem::path{directory};
+                std::error_code error;
+                std::filesystem::create_directories(folder, error);
+                if (error) {
+                    LOG_ERROR(Shader, "Cannot create rejected shader dump directory: {}",
+                              error.message());
+                } else {
+                    const auto path = folder / fmt::format("rejected-stage-{}-{:x}.bin",
+                                                          static_cast<u32>(program), program_base);
+                    std::ofstream dump(path, std::ios::binary);
+                    dump.write(reinterpret_cast<const char*>(header.data()), header.size());
+                    dump.write(reinterpret_cast<const char*>(instructions.data()),
+                               instructions.size() * sizeof(Shader::Ampere::Instruction));
+                    dump.close();
+                    if (dump) {
+                        LOG_INFO(Shader,
+                                 "Captured rejected native stage {} at {:#x}: {} header bytes, "
+                                 "{} instructions, complete={}, invalid_target={}, path={}",
+                                 static_cast<u32>(program), program_base, header.size(),
+                                 instructions.size(),
+                                 status == Shader::Ampere::ProgramCaptureState::Result::Complete,
+                                 status == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget,
+                                 path.string());
+                    } else {
+                        LOG_ERROR(Shader, "Cannot write rejected shader dump {}", path.string());
+                    }
+                }
+            }
+            throw Shader::RuntimeError("Unsupported native graphics shader stage {}", static_cast<u32>(program));
+        }
+        if (std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS")) {
+            const u32 native_stage = program == Maxwell::ShaderType::Pixel ? 4 :
+                                     program == Maxwell::ShaderType::Geometry ? 3 :
+                                     program == Maxwell::ShaderType::Tessellation ? 2 :
+                                     program == Maxwell::ShaderType::TessellationInit ? 1 : 0;
+            const auto& table = maxwell3d->state.shader_stages[native_stage].const_buffers[1];
+            if (table.enabled && table.size && table.size <= Tegra::Engines::Maxwell3D::Regs::MaxConstBufferSize) {
+                std::vector<u8> bytes(table.size);
+                gpu_memory->ReadBlock(table.address, bytes.data(), bytes.size());
+                std::ofstream dump(fmt::format("native-graphics-cbuf-{}-1.bin", static_cast<u32>(program)), std::ios::binary);
+                dump.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            }
+        }
+    }
     gp_passthrough_mask = maxwell3d->regs.post_vtg_shader_attrib_skip_mask;
     switch (program) {
     case Maxwell::ShaderType::VertexA:
@@ -328,11 +865,37 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
         ASSERT_MSG(false, "Invalid program={}", program);
         break;
     }
+    if (mesh_slot) {
+        const bool has_task{regs.IsShaderConfigEnabled(Maxwell::ShaderType::Tessellation)};
+        stage = program == Maxwell::ShaderType::VertexB && has_task ? Shader::Stage::Task
+                                                                    : Shader::Stage::Mesh;
+        mesh_registers = {regs.reg_array[Maxwell::MeshShaderA], regs.reg_array[Maxwell::MeshShaderB],
+                          regs.reg_array[Maxwell::MeshInitShader]};
+        if (stage == Shader::Stage::Mesh && regs.IsShaderConfigEnabled(Maxwell::ShaderType::Geometry)) {
+            const auto& geometry_pipeline{
+                regs.pipelines[static_cast<size_t>(Maxwell::ShaderType::Geometry)]};
+            const GPUVAddr address{(static_cast<u64>(geometry_pipeline.reserved[0] & 0xff) << 32) |
+                                   geometry_pipeline.reserved[1]};
+            gpu_memory->ReadBlock(address, &mesh_primitive_header, sizeof(mesh_primitive_header));
+        }
+    }
+    if (native) {
+        if (!lowered_native_ && std::getenv("EDEN_NX2_SHADER_DUMP") &&
+            (stage == Shader::Stage::TessellationControl || stage == Shader::Stage::TessellationEval)) {
+            LOG_INFO(Shader,
+                     "Native tessellation context at {:#x}: stage={} domain={} spacing={} output={} patch_vertices={}",
+                     program_base, static_cast<u32>(stage),
+                     static_cast<u32>(regs.tessellation.params.domain_type.Value()),
+                     static_cast<u32>(regs.tessellation.params.spacing.Value()),
+                     static_cast<u32>(regs.tessellation.params.output_primitives.Value()),
+                     regs.patch_vertices);
+        }
+        InitializeNativeCode(std::move(lowered_native_), 128, geometry);
+    }
     const u64 local_size{sph.LocalMemorySize()};
     ASSERT(local_size <= (std::numeric_limits<u32>::max)());
     local_memory_size = static_cast<u32>(local_size) + sph.common3.shader_local_memory_crs_size;
-    texture_bound = maxwell3d->regs.bindless_texture_const_buffer_slot;
-    is_proprietary_driver = texture_bound == 2;
+    is_proprietary_driver = maxwell3d->GetNativeMacroEngine().native_turing || texture_bound == 2;
     has_hle_engine_state =
         maxwell3d->engine_state == Tegra::Engines::Maxwell3D::EngineHint::OnHLEMacro;
 }
@@ -407,7 +970,8 @@ u32 GraphicsEnvironment::ReadViewportTransformState() {
 
 ComputeEnvironment::ComputeEnvironment(Tegra::Engines::KeplerCompute& kepler_compute_,
                                        Tegra::MemoryManager& gpu_memory_, GPUVAddr program_base_,
-                                       u32 start_address_)
+                                       u32 start_address_,
+                                       std::shared_ptr<const LoweredNativeCode> lowered_native_)
     : GenericEnvironment{gpu_memory_, program_base_, start_address_}, kepler_compute{
                                                                           &kepler_compute_} {
     const auto& qmd{kepler_compute->launch_description};
@@ -417,6 +981,32 @@ ComputeEnvironment::ComputeEnvironment(Tegra::Engines::KeplerCompute& kepler_com
     is_proprietary_driver = texture_bound == 2;
     shared_memory_size = qmd.shared_alloc;
     workgroup_size = {qmd.block_dim_x, qmd.block_dim_y, qmd.block_dim_z};
+    if (kepler_compute->IsNativeMode()) {
+        initial_offset = sizeof(sph);
+        is_proprietary_driver = true;
+        InitializeNativeCode(std::move(lowered_native_), 0, false);
+        start_address = sizeof(sph);
+    }
+}
+
+std::optional<u32> ReadNativeGuardConstant(Tegra::Engines::KeplerCompute& compute,
+                                         Tegra::MemoryManager& memory, u32 bank, u32 offset) {
+    const auto& qmd = compute.launch_description;
+    if (bank >= qmd.const_buffer_config.size() ||
+        !(qmd.const_buffer_enable_mask.Value() & (1U << bank)))
+        return std::nullopt;
+    const auto& buffer = qmd.const_buffer_config[bank];
+    const GPUVAddr address = buffer.Address() + offset;
+    if (offset % 4 || offset > buffer.size || buffer.size - offset < sizeof(u32) ||
+        address < buffer.Address() || !memory.IsFullyMappedRange(address, sizeof(u32)))
+        return std::nullopt;
+    u32 value{};
+    memory.ReadBlock(address, &value, sizeof(value));
+    return value;
+}
+
+std::optional<u32> ComputeEnvironment::ReadTrapGuardConstant(u32 bank, u32 offset) {
+    return ReadNativeGuardConstant(*kepler_compute, *gpu_memory, bank, offset);
 }
 
 u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
@@ -445,7 +1035,44 @@ Shader::TexturePixelFormat ComputeEnvironment::ReadTexturePixelFormat(u32 handle
     const auto& qmd{kepler_compute->launch_description};
     auto entry = ReadTextureInfo(regs.tic.Address(), regs.tic.limit, qmd.linked_tsc != 0, handle);
     const Shader::TexturePixelFormat result(ConvertTexturePixelFormat(entry));
-    texture_pixel_formats.emplace(handle, result);
+    const bool inserted{texture_pixel_formats.emplace(handle, result).second};
+    if (inserted && result == Shader::TexturePixelFormat::R16_FLOAT &&
+        kepler_compute->IsNativeMode() && std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS")) {
+        const auto pair{Tegra::Texture::TexturePair(handle, qmd.linked_tsc != 0)};
+        const u32 index{Tegra::Texture::TextureHeaderIndex(pair.first, regs.tic.limit,
+                                                        gpu_memory->UsesNativeTiling())};
+        const GPUVAddr tic_gpu{regs.tic.Address() + index * sizeof(entry)};
+        const auto tic_device{gpu_memory->GpuToCpuAddress(tic_gpu)};
+        const auto image_device{gpu_memory->GpuToCpuAddress(entry.Address())};
+        LOG_INFO(HW_GPU,
+                 "Native compute R16_FLOAT descriptor: program_base={:#x} raw_handle={:#010x} "
+                 "tic_pool={:#x} tic_limit={:#x} tic_low20={:#x} tic_candidate={:#x} tic_index={:#x} "
+                 "via_header_index={} native_tiling={} tic_gpu={:#x} tic_mapped={} "
+                 "tic_device={:#x} image_gpu={:#x} image_mapped={} image_device={:#x} "
+                 "tic64={:016x} {:016x} {:016x} {:016x} "
+                 "pixel_format={} texture_type={} tic_format={:#x} tic_type={} size={}x{}x{}",
+                 program_base, handle, regs.tic.Address(), regs.tic.limit, handle & 0xfffff,
+                 pair.first, index, qmd.linked_tsc != 0, gpu_memory->UsesNativeTiling(), tic_gpu,
+                 tic_device.has_value(), tic_device.value_or(0), entry.Address(),
+                 image_device.has_value(), image_device.value_or(0), entry.raw[0], entry.raw[1],
+                 entry.raw[2], entry.raw[3], result, ConvertTextureType(entry),
+                 static_cast<u32>(entry.format.Value()),
+                 static_cast<u32>(entry.texture_type.Value()), entry.Width(), entry.Height(),
+                 entry.Depth());
+        for (const auto& [key, value] : cbuf_values) {
+            if (value != handle) {
+                continue;
+            }
+            const u32 bank{static_cast<u32>(key >> 32)};
+            const u32 offset{static_cast<u32>(key)};
+            const auto& cbuf{qmd.const_buffer_config[bank]};
+            LOG_INFO(HW_GPU,
+                     "Native compute R16_FLOAT cached cbuf candidate: program_base={:#x} "
+                     "raw_handle={:#010x} bank={} offset={:#x} base={:#x} size={:#x} enabled={}",
+                     program_base, handle, bank, offset, cbuf.Address(), cbuf.size.Value(),
+                     ((qmd.const_buffer_enable_mask.Value() >> bank) & 1) != 0);
+        }
+    }
     return result;
 }
 
@@ -519,11 +1146,77 @@ void FileEnvironment::Deserialize(std::ifstream& file) {
             file.read(reinterpret_cast<char*>(&gp_passthrough_mask), sizeof(gp_passthrough_mask));
         }
     }
-    is_proprietary_driver = texture_bound == 2;
+    if (Settings::CurrentProgramIsSwitch2()) {
+        u64 num_storage_pointer_types{};
+        file.read(reinterpret_cast<char*>(&num_storage_pointer_types),
+                  sizeof(num_storage_pointer_types));
+        for (size_t i = 0; i < num_storage_pointer_types; ++i) {
+            u64 key;
+            u8 value;
+            file.read(reinterpret_cast<char*>(&key), sizeof(key))
+                .read(reinterpret_cast<char*>(&value), sizeof(value));
+            storage_pointer_types.emplace(key, value);
+        }
+        if (stage == Shader::Stage::Task || stage == Shader::Stage::Mesh) {
+            file.read(reinterpret_cast<char*>(&mesh_registers), sizeof(mesh_registers))
+                .read(reinterpret_cast<char*>(&mesh_primitive_header),
+                      sizeof(mesh_primitive_header));
+        }
+    }
+    const bool native = Shader::Ampere::HasNativeAddressMap(code);
+    if (stage == Shader::Stage::Compute && native) {
+        initial_offset = sizeof(sph);
+    }
+    is_proprietary_driver = texture_bound == 2 || native;
 }
+
 
 void FileEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
     DumpImpl(pipeline_hash, shader_hash, code, read_highest, read_lowest, initial_offset, stage);
+}
+
+u32 FileEnvironment::TranslateProgramAddress(u32 address) const {
+    if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) return *translated;
+    if (Shader::Ampere::HasNativeAddressMap(code))
+        throw Shader::RuntimeError("Invalid cached native indirect branch address {:#x}", address);
+    return address;
+}
+
+bool FileEnvironment::IsNativeProgram() const {
+    return Shader::Ampere::HasNativeAddressMap(code);
+}
+
+std::vector<std::pair<u32, u32>> FileEnvironment::NullStoragePointerSlots() const {
+    return VideoCommon::NullStoragePointerSlots(cbuf_values, storage_pointer_types);
+}
+
+std::vector<u64> FileEnvironment::MappedStoragePointerKeys() const {
+    return VideoCommon::MappedStoragePointerKeys(storage_pointer_types);
+}
+
+/// Recorded classification of the constant buffer word at `index`/`offset` as a storage buffer
+/// pointer. Without a record, throws.
+bool FileEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
+    if (!Shader::Ampere::HasNativeAddressMap(code)) {
+        return true;
+    }
+    const auto it = storage_pointer_types.find(MakeCbufKey(index, offset));
+    if (it == storage_pointer_types.end()) {
+        throw Shader::LogicError("Uncached storage pointer classification");
+    }
+    return it->second != 0;
+}
+
+/// Same as IsCbufStorageBufferPointer for a pointer read through an indirect table.
+bool FileEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) {
+    if (!Shader::Ampere::HasNativeAddressMap(code)) {
+        return true;
+    }
+    const auto it = storage_pointer_types.find(MakeIndirectCbufKey(index, offset, indirect));
+    if (it == storage_pointer_types.end()) {
+        throw Shader::LogicError("Uncached storage pointer table classification");
+    }
+    return it->second != 0;
 }
 
 u64 FileEnvironment::ReadInstruction(u32 address) {
@@ -533,6 +1226,7 @@ u64 FileEnvironment::ReadInstruction(u32 address) {
     return code[(address - read_lowest) / sizeof(u64)];
 }
 
+/// Recorded constant buffer value at `cbuf_index`/`cbuf_offset`. Without a record, throws.
 u32 FileEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     const auto it{cbuf_values.find(MakeCbufKey(cbuf_index, cbuf_offset))};
     if (it == cbuf_values.end()) {
@@ -541,6 +1235,7 @@ u32 FileEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     return it->second;
 }
 
+/// Recorded texture type of `handle`. Without a record, throws.
 Shader::TextureType FileEnvironment::ReadTextureType(u32 handle) {
     const auto it{texture_types.find(handle)};
     if (it == texture_types.end()) {
@@ -549,6 +1244,7 @@ Shader::TextureType FileEnvironment::ReadTextureType(u32 handle) {
     return it->second;
 }
 
+/// Recorded texture pixel format of `handle`. Without a record, throws.
 Shader::TexturePixelFormat FileEnvironment::ReadTexturePixelFormat(u32 handle) {
     const auto it{texture_pixel_formats.find(handle)};
     if (it == texture_pixel_formats.end()) {
@@ -592,8 +1288,19 @@ std::optional<Shader::ReplaceConstant> FileEnvironment::GetReplaceConstBuffer(u3
     return it->second;
 }
 
-void SerializePipeline(std::span<const char> key, std::span<const GenericEnvironment* const> envs,
-                       const std::filesystem::path& filename, u32 cache_version) try {
+std::string MakePipelineRecord(std::span<const char> key, std::span<const GenericEnvironment* const> envs) {
+    if (!std::ranges::all_of(envs, &GenericEnvironment::CanBeSerialized)) return {};
+    std::ostringstream record(std::ios::binary | std::ios::out);
+    record.exceptions(std::ios::failbit | std::ios::badbit);
+    const u32 count = static_cast<u32>(envs.size());
+    record.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    for (const GenericEnvironment* env : envs) env->Serialize(record);
+    record.write(key.data(), key.size_bytes());
+    return std::move(record).str();
+}
+
+void AppendPipelineRecord(const std::filesystem::path& filename, u32 cache_version, std::string_view record) try {
+    if (record.empty()) return;
     std::ofstream file(filename, std::ios::binary | std::ios::ate | std::ios::app);
     file.exceptions(std::ifstream::failbit);
     if (!file.is_open()) {
@@ -606,22 +1313,18 @@ void SerializePipeline(std::span<const char> key, std::span<const GenericEnviron
         file.write(MAGIC_NUMBER.data(), MAGIC_NUMBER.size())
             .write(reinterpret_cast<const char*>(&cache_version), sizeof(cache_version));
     }
-    if (!std::ranges::all_of(envs, &GenericEnvironment::CanBeSerialized)) {
-        return;
-    }
-    const u32 num_envs{static_cast<u32>(envs.size())};
-    file.write(reinterpret_cast<const char*>(&num_envs), sizeof(num_envs));
-    for (const GenericEnvironment* const env : envs) {
-        env->Serialize(file);
-    }
-    file.write(key.data(), key.size_bytes());
-
+    file.write(record.data(), record.size());
 } catch (const std::ios_base::failure& e) {
     LOG_ERROR(Common_Filesystem, "{}", e.what());
     if (!Common::FS::RemoveFile(filename)) {
         LOG_ERROR(Common_Filesystem, "Failed to delete pipeline cache file {}",
                   Common::FS::PathToUTF8String(filename));
     }
+}
+
+void SerializePipeline(std::span<const char> key, std::span<const GenericEnvironment* const> envs,
+                       const std::filesystem::path& filename, u32 cache_version) {
+    AppendPipelineRecord(filename, cache_version, MakePipelineRecord(key, envs));
 }
 
 void LoadPipelines(

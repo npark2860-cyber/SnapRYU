@@ -56,7 +56,7 @@ VkFormat VertexFormat(const Device& device, Maxwell::VertexAttribute::Type type,
 
 /// Depth test compare op. EDEN_DEPTH_EQUAL_RELAX=1 turns EQUAL into LESS_OR_EQUAL,
 /// =2 into GREATER_OR_EQUAL (diagnostic for depth pre-pass + EQUAL passes whose vertex shaders
-/// do not reproduce bit-identical depth on the host driver).
+/// do not reproduce bit-identical depth on the host driver). Diagnostic builds only.
 VkCompareOp DepthComparisonOp(Maxwell::ComparisonOp comparison);
 
 /// True with EDEN_DEPTH_EQUAL_RELAX=3 when EQUAL depth tests of pipelines whose fragment
@@ -64,6 +64,7 @@ VkCompareOp DepthComparisonOp(Maxwell::ComparisonOp comparison);
 /// screen tiles from such an EQUAL pass after a depth pre-pass; on Adreno the re-rasterized depth
 /// is not bit-identical, whole tiles fail and lose their sun light (dark screen-aligned squares).
 /// Opt-in only: the sky/fog pass also writes storage, so GEQUAL lets it cover the scene.
+/// Diagnostic builds only.
 bool RelaxDepthEqualForStorageWriters();
 
 VkCompareOp ComparisonOp(Maxwell::ComparisonOp comparison);

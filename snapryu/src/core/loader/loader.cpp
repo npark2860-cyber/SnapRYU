@@ -26,6 +26,7 @@
 #include "core/loader/nro.h"
 #include "core/loader/nso.h"
 #include "core/loader/nsp.h"
+#include "core/loader/nup.h"
 #include "core/loader/xci.h"
 
 namespace Loader {
@@ -91,6 +92,8 @@ FileType IdentifyFile(FileSys::VirtualFile file) {
         return *nsp_type;
     } else if (const auto xci_type = IdentifyFileLoader<AppLoader_XCI>(file)) {
         return *xci_type;
+    } else if (const auto nup_type = IdentifyFileLoader<AppLoader_NUP>(file)) {
+        return *nup_type;
     } else if (const auto nro_type = IdentifyFileLoader<AppLoader_NRO>(file)) {
         return *nro_type;
     } else if (const auto nca_type = IdentifyFileLoader<AppLoader_NCA>(file)) {
@@ -99,11 +102,13 @@ FileType IdentifyFile(FileSys::VirtualFile file) {
         return *nax_type;
     } else if (const auto kip_type = IdentifyFileLoader<AppLoader_KIP>(file)) {
         return *kip_type;
-    } else if (const auto nso_type = IdentifyFileLoader<AppLoader_NSO>(file)) {
-        return *nso_type;
     } else if (const auto romdir_type =
                    IdentifyFileLoader<AppLoader_DeconstructedRomDirectory>(file)) {
+        // A file in an ExeFS directory (exefs/main opened with Load File): the whole directory, as upstream yuzu / Eden order it
+        // (Fire Emblem Fortune's Weave's exefs/main would otherwise be taken as a single NSO with no process address space)
         return *romdir_type;
+    } else if (const auto nso_type = IdentifyFileLoader<AppLoader_NSO>(file)) {
+        return *nso_type;
     } else {
         return FileType::Unknown;
     }
@@ -121,6 +126,20 @@ bool IsBootableGameContainer(FileSys::VirtualFile file, FileType type, u64 progr
 
     if (type == FileType::Unknown) {
         type = IdentifyFile(file);
+    }
+
+    if (type == FileType::NUP) {
+        // A base package boots; a standalone update carries a complete patched tree.
+        FileSys::NupContainer nup{file};
+        if (nup.GetStatus() != ResultStatus::Success) {
+            return false;
+        }
+        if (const auto base = nup.FindBasePackage();
+            base.has_value() && nup.GetExeFSDir(*base) != nullptr) {
+            return true;
+        }
+        const auto update = nup.FindBestUpdatePackage();
+        return update.has_value() && nup.GetExeFSDir(*update) != nullptr;
     }
 
     if (!IsContainerType(type)) {
@@ -150,6 +169,8 @@ FileType GuessFromFilename(const std::string& name) {
         return FileType::NSP;
     else if (extension == "kip")
         return FileType::KIP;
+    else if (extension == "nup")
+        return FileType::NUP;
     return FileType::Unknown;
 }
 
@@ -171,6 +192,8 @@ std::string GetFileTypeString(FileType type) {
         return "KIP";
     case FileType::DeconstructedRomDirectory:
         return "Directory";
+    case FileType::NUP:
+        return "NUP";
     case FileType::Error:
     case FileType::Unknown:
         break;
@@ -179,7 +202,7 @@ std::string GetFileTypeString(FileType type) {
     return "unknown";
 }
 
-constexpr std::array<const char*, 68> RESULT_MESSAGES{
+constexpr std::array<const char*, 70> RESULT_MESSAGES{
     "The operation completed successfully.",
     "The loader requested to load is already loaded.",
     "The operation is not implemented.",
@@ -248,6 +271,8 @@ constexpr std::array<const char*, 68> RESULT_MESSAGES{
     "The INI file contains more than the maximum allowable number of KIP files.",
     "Integrity verification could not be performed for this file.",
     "Integrity verification failed.",
+    "The NUP container is malformed or its TOC hash does not match.",
+    "The NUP container does not contain a loadable base package.",
 };
 
 std::string GetResultStatusString(ResultStatus status) {
@@ -305,6 +330,10 @@ static std::unique_ptr<AppLoader> GetFileLoader(Core::System& system, FileSys::V
     // NX KIP (Kernel Internal Process) file format
     case FileType::KIP:
         return std::make_unique<AppLoader_KIP>(std::move(file));
+
+    // Switch 2 NUP (NX Package) container.
+    case FileType::NUP:
+        return std::make_unique<AppLoader_NUP>(std::move(file));
 
     // NX deconstructed ROM directory.
     case FileType::DeconstructedRomDirectory:

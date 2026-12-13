@@ -51,6 +51,7 @@
 #include "common/settings.h"
 #include "common/settings_input.h"
 #include "core/core.h"
+#include "hid_core/hid_core.h"
 #include "core/cpu_manager.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/frontend/graphics_context.h"
@@ -117,8 +118,8 @@ struct NullRenderWidget : public RenderWidget {
 GRenderWindow::GRenderWindow(MainWindow* parent,
                              std::shared_ptr<InputCommon::InputSubsystem> input_subsystem_)
     : QWidget(parent), input_subsystem{std::move(input_subsystem_)} {
-    setWindowTitle(QStringLiteral("SnapRYU %1 | %2-%3")
-                       .arg(QString::fromUtf8(Common::g_build_name),
+    setWindowTitle(QStringLiteral("%1 | %2-%3")   // v20: the full name ("SnapRYU 2.0"), was "SnapRYU " + g_build_name
+                       .arg(QString::fromUtf8(Common::g_build_fullname),
                             QString::fromUtf8(Common::g_scm_branch),
                             QString::fromUtf8(Common::g_scm_desc)));
     setAttribute(Qt::WA_AcceptTouchEvents);
@@ -522,6 +523,25 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
             QPoint{static_cast<int>(clamped_mouse_x), static_cast<int>(clamped_mouse_y)}));
     }
 
+    // Switch 2 mouse (Nmouse): the host mouse moves relative to the window's centre, where the
+    // cursor is put back, so there is no edge to stop at.
+    if (QtCommon::system && QtCommon::system->HIDCore().IsNmouseInUse() && isActiveWindow() &&
+        width() > 0 && height() > 0) {
+        if (nmouse_captured) {
+            const float dx = static_cast<float>(pos.x() - center_x) / static_cast<float>(width());
+            const float dy = static_cast<float>(pos.y() - center_y) / static_cast<float>(height());
+            if (dx != 0.0f || dy != 0.0f) {
+                QtCommon::system->HIDCore().AddNmouseMotion(dx, dy);
+            }
+        }
+        nmouse_captured = true;
+        if (pos.x() != center_x || pos.y() != center_y) {
+            QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
+        }
+    } else {
+        nmouse_captured = false;
+    }
+
     mouse_constrain_timer.stop();
     emit MouseActivity();
 }
@@ -878,6 +898,21 @@ bool GRenderWindow::InitializeVulkan() {
     return true;
 }
 
+void GRenderWindow::SetCursorHidden(bool hidden) {
+    if (hidden) {
+        setCursor(QCursor(Qt::BlankCursor));
+    } else {
+        unsetCursor();
+    }
+    if (child_widget != nullptr) {
+        if (hidden) {
+            child_widget->setCursor(QCursor(Qt::BlankCursor));
+        } else {
+            child_widget->unsetCursor();
+        }
+    }
+}
+
 void GRenderWindow::InitializeNull() {
     child_widget = new NullRenderWidget(this);
     main_context = std::make_unique<DummyContext>();
@@ -949,7 +984,8 @@ void GRenderWindow::showEvent(QShowEvent* event) {
 
 bool GRenderWindow::eventFilter(QObject* object, QEvent* event) {
     if (event->type() == QEvent::HoverMove) {
-        if (Settings::values.mouse_panning || Settings::values.mouse_enabled) {
+        if (Settings::values.mouse_panning || Settings::values.mouse_enabled ||
+            (QtCommon::system && QtCommon::system->HIDCore().IsNmouseInUse())) {
             auto* hover_event = static_cast<QMouseEvent*>(event);
             mouseMoveEvent(hover_event);
             return false;

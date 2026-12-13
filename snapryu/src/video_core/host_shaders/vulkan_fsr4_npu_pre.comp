@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: Copyright 2026 SnapRYU Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Desktop/PC Vulkan 1.3 full-FP32 FSR4 Pre-process + Pass-0 Strided Conv2x2 (NHWC INT8/UINT8).
+// Derived from AMD FidelityFX SDK 2.0 FSR4 v07 math and fsr4-hexagon (MIT).
+// Zero mobile/GLES mediump compromises: full IEEE-754 FP32 anti-aliased sampling, Gaussian 2x2
+// upscaling, 16-tap Catmull-Rom temporal history reprojection (with 3x3 variance-AABB clamping
+// when engine motion vectors are absent), and Pass-0 feature quantization.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_color;
+layout(set = 0, binding = 1) uniform sampler2D u_mv;
+layout(std430, set = 0, binding = 2) readonly buffer Weights { uint wb[]; };
+layout(std430, set = 0, binding = 3) readonly buffer RecPrev { uint recp[]; };
+layout(std430, set = 0, binding = 4) readonly buffer HistIn  { uint hst[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer ReprojOut { uint rpj[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer DistOut   { uint disto[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer OutQ      { uint outq[]; };
+
+layout(push_constant) uniform PushConstants {
+    vec2 crop_offset;   // +0
+    vec2 crop_scale;    // +8  (signed: preserves FlipV / FlipH)
+    vec2 jitter;        // +16 (in LR pixels)
+    vec2 mv_scale;      // +24 (converts raw u_mv.xy into normalized UV displacement)
+    vec2 sub_uv_off;    // +32 (quarter-LR-pixel UV offset for 4-tap supersampling when downscaling)
+    float exposure;     // +40
+    float reset;        // +44 (>0.5 resets temporal history & recurrent state)
+    float rcp_s_in;     // +48 (1.0 / pass0_scale)
+    uint lr_w;          // +52
+    uint lr_h;          // +56
+    uint os_w;          // +60
+    uint os_h;          // +64
+    uint has_mv;        // +68 (1 when u_mv holds valid engine motion vectors)
+    uint in_xor_mask;   // +72 (0x80808080u for UINT8 zp=128, 0u for INT8 zp=0)
+    uint skip_pass0;    // +76 (1 when NPU warmup/fallback skips pass0 conv)
+} pc;
+
+vec3 loadHistRaw(uint x, uint y) {
+    uint base = (y * pc.os_w + x) * 2u;
+    return vec3(unpackHalf2x16(hst[base]), unpackHalf2x16(hst[base + 1u]).x);
+}
+
+vec3 sampleColorLinear(vec2 uv) {
+    if (pc.sub_uv_off.x == 0.0 && pc.sub_uv_off.y == 0.0) {
+        return max(textureLod(u_color, uv, 0.0).rgb, vec3(0.0));
+    }
+    vec2 o = pc.sub_uv_off;
+    vec3 c0 = max(textureLod(u_color, uv + vec2(-o.x, -o.y), 0.0).rgb, vec3(0.0));
+    vec3 c1 = max(textureLod(u_color, uv + vec2( o.x, -o.y), 0.0).rgb, vec3(0.0));
+    vec3 c2 = max(textureLod(u_color, uv + vec2(-o.x,  o.y), 0.0).rgb, vec3(0.0));
+    vec3 c3 = max(textureLod(u_color, uv + vec2( o.x,  o.y), 0.0).rgb, vec3(0.0));
+    return 0.25 * (c0 + c1 + c2 + c3);
+}
+
+vec3 loadMulr(ivec2 p) {
+    p = clamp(p, ivec2(0), ivec2(int(pc.lr_w) - 1, int(pc.lr_h) - 1));
+    vec2 uv = pc.crop_offset +
+              ((vec2(p) + vec2(0.5)) / vec2(float(pc.lr_w), float(pc.lr_h))) * pc.crop_scale;
+    vec3 c = sampleColorLinear(uv) * pc.exposure;
+    return max(vec3(0.1174) * log(vec3(1.0) + 150.0 * c), vec3(0.0));
+}
+
+float catmull(float f, uint k) {
+    if (k == 0u) return f * (-0.5 + f * (1.0 - 0.5 * f));
+    if (k == 1u) return 1.0 + f * f * (-2.5 + 1.5 * f);
+    if (k == 2u) return f * (0.5 + f * (2.0 - 1.5 * f));
+    return f * f * (-0.5 + 0.5 * f);
+}
+
+vec4 upscaled_current(uvec2 tid) {
+    vec2 pos_f = vec2(-0.25) + vec2(tid) * 0.5 + pc.jitter;
+    ivec2 pos_i = ivec2(floor(pos_f));
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    float wmax = 0.0;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            ivec2 pi = pos_i + ivec2(dx, dy);
+            vec2 d = (vec2(pi) - pos_f) * 2.0;
+            float w = exp2((dot(d, d) * (-0.5 / (0.47 * 0.47))) * 1.4426950409);
+            vec3 c = loadMulr(pi);
+            acc += c * w;
+            wsum += w;
+            wmax = max(wmax, w);
+        }
+    }
+    return vec4(acc / max(wsum, 1e-12), wmax);
+}
+
+void gather_prep(float hx, float hy, out float wx[4], out float wy[4]) {
+    float sx = hx + 0.5;
+    float sy = hy + 0.5;
+    float tx0 = floor(sx - 0.5);
+    float ty0 = floor(sy - 0.5);
+    float fx = sx - (tx0 + 0.5);
+    float fy = sy - (ty0 + 0.5);
+    for (int j = 0; j < 4; ++j) wx[j] = catmull(fx, uint(j));
+    for (int k = 0; k < 4; ++k) wy[k] = catmull(fy, uint(k));
+}
+
+vec4 recAt(ivec2 p) {
+    uint w = recp[uint(p.y) * pc.os_w + uint(p.x)];
+    return vec4(float(w & 0xffu),
+                float((w >> 8u) & 0xffu),
+                float((w >> 16u) & 0xffu),
+                float(w >> 24u)) / 255.0;
+}
+
+vec4 recBilinear(float hx, float hy) {
+    float rx = clamp(hx, 0.0, float(pc.os_w - 1u));
+    float ry = clamp(hy, 0.0, float(pc.os_h - 1u));
+    int x0 = int(floor(rx));
+    int y0 = int(floor(ry));
+    float fx = rx - float(x0);
+    float fy = ry - float(y0);
+    int x1 = min(x0 + 1, int(pc.os_w) - 1);
+    int y1 = min(y0 + 1, int(pc.os_h) - 1);
+    vec4 c00 = recAt(ivec2(x0, y0));
+    vec4 c10 = recAt(ivec2(x1, y0));
+    vec4 c01 = recAt(ivec2(x0, y1));
+    vec4 c11 = recAt(ivec2(x1, y1));
+    vec4 top = mix(c00, c10, fx);
+    vec4 bot = mix(c01, c11, fx);
+    return mix(top, bot, fy);
+}
+
+void feat_px(uvec2 tid, vec2 vel, bool mv_ok, bool onscreen, vec3 history,
+             vec3 box_min, vec3 box_max, out vec2 feat[4]) {
+    vec4 upsc = upscaled_current(tid);
+    vec3 cur = upsc.rgb;
+    float center_w = upsc.a;
+
+    float hx = float(tid.x) + vel.x * float(pc.os_w);
+    float hy = float(tid.y) + vel.y * float(pc.os_h);
+
+    float yin = cur.r * 0.2126 + cur.g * 0.7152 + cur.b * 0.0722;
+    float raw_hist_diff = 0.0;
+
+    vec4 rec = vec4(0.0);
+    if (pc.reset > 0.5) {
+        history = cur;
+    } else if (onscreen) {
+        rec = recBilinear(hx, hy);
+        if (pc.has_mv == 0u) {
+            float y_raw = history.r * 0.2126 + history.g * 0.7152 + history.b * 0.0722;
+            raw_hist_diff = abs(yin - y_raw);
+            // Variance-AABB neighborhood clamp prevents ghosting on un-warped motion
+            history = clamp(history, box_min, box_max);
+            rec = mix(rec, vec4(0.5), smoothstep(0.04, 0.16, raw_hist_diff));
+        }
+    }
+
+    float tsw = 0.1 * center_w;
+    vec3 rect = (pc.reset > 0.5) ? cur
+              : (mv_ok ? (tsw * cur + (1.0 - tsw) * history) : vec3(0.0));
+
+    float yh    = rect.r * 0.2126 + rect.g * 0.7152 + rect.b * 0.0722;
+    float cb_in = (cur.b - yin) / 1.8556;
+    float cr_in = (cur.r - yin) / 1.5748;
+    float cb_h  = (rect.b - yh) / 1.8556;
+    float cr_h  = (rect.r - yh) / 1.5748;
+    float luma_term = (pc.has_mv == 0u) ? (0.5 * (yin - yh) * (yin - yh)) : 0.0;
+    float dist = sqrt((cb_in - cb_h) * (cb_in - cb_h) +
+                      (cr_in - cr_h) * (cr_in - cr_h) + luma_term + 1e-6);
+
+    float n0 = 2.0 * yin - 1.0;
+    float n1 = 2.0 * yh - 1.0;
+    vec4 rn = 2.0 * rec - 1.0;
+
+    // Match exact FP16 feature rounding expected by FSR4 pass-0 weights
+    feat[0] = unpackHalf2x16(packHalf2x16(vec2(n0, n1)));
+    feat[1] = unpackHalf2x16(packHalf2x16(vec2(dist, rn.x)));
+    feat[2] = unpackHalf2x16(packHalf2x16(vec2(rn.y, rn.z)));
+    feat[3] = unpackHalf2x16(packHalf2x16(vec2(rn.w, 0.0)));
+
+    uint rbase = (tid.y * pc.os_w + tid.x) * 2u;
+    rpj[rbase]      = packHalf2x16(rect.xy);
+    rpj[rbase + 1u] = packHalf2x16(vec2(rect.z, 1.0));
+    disto[tid.y * pc.os_w + tid.x] = packHalf2x16(vec2(dist, max(abs(yin - yh), raw_hist_diff)));
+}
+
+vec2 w2(uint f, uint ky, uint kx, uint c2) {
+    return unpackHalf2x16(wb[f * 16u + (ky * 2u + kx) * 4u + c2]);
+}
+
+float biasAt(uint f) {
+    vec2 v = unpackHalf2x16(wb[256u + (f >> 1u)]);
+    return (f & 1u) == 0u ? v.x : v.y;
+}
+
+uint pack4(int b0, int b1, int b2, int b3) {
+    return (uint(b0) & 0xffu)
+         | ((uint(b1) & 0xffu) << 8u)
+         | ((uint(b2) & 0xffu) << 16u)
+         | ((uint(b3) & 0xffu) << 24u);
+}
+
+int quant1(float acc, float bias) {
+    float v = (acc + bias) * pc.rcp_s_in;
+    return int(clamp(roundEven(v), -128.0, 127.0));
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.lr_w || p.y >= pc.lr_h) {
+        return;
+    }
+
+    uint x0 = 2u * p.x;
+    uint x1 = 2u * p.x + 1u;
+    uint y0 = 2u * p.y;
+    uint y1 = 2u * p.y + 1u;
+
+    vec2 vel = vec2(0.0);
+    bool mv_ok = true;
+    if (pc.has_mv != 0u) {
+        vec2 mv_uv = (vec2(p) + vec2(0.5)) / vec2(float(pc.lr_w), float(pc.lr_h));
+        vec2 raw_mv = textureLod(u_mv, mv_uv, 0.0).xy;
+        vel = raw_mv * pc.mv_scale;
+        mv_ok = !isnan(vel.x) && !isnan(vel.y) && !isinf(vel.x) && !isinf(vel.y) &&
+                abs(vel.x) < 1e6 && abs(vel.y) < 1e6;
+    }
+
+    vec3 box_min = vec3(0.0);
+    vec3 box_max = vec3(64.0);
+    if (pc.has_mv == 0u && pc.reset <= 0.5) {
+        vec3 m1 = vec3(0.0);
+        vec3 m2 = vec3(0.0);
+        vec3 cmin = vec3(1e9);
+        vec3 cmax = vec3(-1e9);
+        ivec2 ip = ivec2(p);
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec3 s = loadMulr(ip + ivec2(dx, dy));
+                m1 += s;
+                m2 += s * s;
+                cmin = min(cmin, s);
+                cmax = max(cmax, s);
+            }
+        }
+        m1 *= (1.0 / 9.0);
+        vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - m1 * m1, vec3(0.0)));
+        box_min = max(cmin, m1 - 1.25 * sigma);
+        box_max = min(cmax, m1 + 1.25 * sigma);
+    }
+
+    vec3 histA = vec3(0.0), histB = vec3(0.0), histC = vec3(0.0), histD = vec3(0.0);
+    bool onsA = false, onsB = false, onsC = false, onsD = false;
+    if (pc.reset <= 0.5 && mv_ok) {
+        if (pc.has_mv == 0u) {
+            onsA = true;
+            onsB = (x1 < pc.os_w);
+            onsC = (y1 < pc.os_h);
+            onsD = (x1 < pc.os_w) && (y1 < pc.os_h);
+            histA = max(loadHistRaw(x0, y0), vec3(0.0));
+            if (onsB) histB = max(loadHistRaw(x1, y0), vec3(0.0));
+            if (onsC) histC = max(loadHistRaw(x0, y1), vec3(0.0));
+            if (onsD) histD = max(loadHistRaw(x1, y1), vec3(0.0));
+        } else {
+            float vx = vel.x * float(pc.os_w);
+            float vy = vel.y * float(pc.os_h);
+            float hxA = float(x0) + vx, hyA = float(y0) + vy;
+            float hxB = float(x1) + vx, hyB = float(y0) + vy;
+            float hxC = float(x0) + vx, hyC = float(y1) + vy;
+            float hxD = float(x1) + vx, hyD = float(y1) + vy;
+            float max_x = float(pc.os_w - 1u);
+            float max_y = float(pc.os_h - 1u);
+            onsA = hxA >= 0.0 && hxA <= max_x && hyA >= 0.0 && hyA <= max_y;
+            onsB = hxB >= 0.0 && hxB <= max_x && hyB >= 0.0 && hyB <= max_y;
+            onsC = hxC >= 0.0 && hxC <= max_x && hyC >= 0.0 && hyC <= max_y;
+            onsD = hxD >= 0.0 && hxD <= max_x && hyD >= 0.0 && hyD <= max_y;
+            if (onsA || onsB || onsC || onsD) {
+                float wxA[4], wyA[4], wxB[4], wyB[4], wxC[4], wyC[4], wxD[4], wyD[4];
+                gather_prep(hxA, hyA, wxA, wyA);
+                gather_prep(hxB, hyB, wxB, wyB);
+                gather_prep(hxC, hyC, wxC, wyC);
+                gather_prep(hxD, hyD, wxD, wyD);
+                int bx = int(floor(hxA)) - 1;
+                int by = int(floor(hyA)) - 1;
+                vec3 hA = vec3(0.0), hB = vec3(0.0), hC = vec3(0.0), hD = vec3(0.0);
+                float tA = 0.0, tB = 0.0, tC = 0.0, tD = 0.0;
+                for (int r = 0; r < 5; ++r) {
+                    uint cy = uint(clamp(by + r, 0, int(pc.os_h) - 1));
+                    for (int c = 0; c < 5; ++c) {
+                        vec3 v = loadHistRaw(uint(clamp(bx + c, 0, int(pc.os_w) - 1)), cy);
+                        if (r < 4 && c < 4 && onsA) { float w = wyA[r] * wxA[c]; tA += w; hA += v * w; }
+                        if (r < 4 && c > 0 && onsB) { float w = wyB[r] * wxB[c - 1]; tB += w; hB += v * w; }
+                        if (r > 0 && c < 4 && onsC) { float w = wyC[r - 1] * wxC[c]; tC += w; hC += v * w; }
+                        if (r > 0 && c > 0 && onsD) { float w = wyD[r - 1] * wxD[c - 1]; tD += w; hD += v * w; }
+                    }
+                }
+                if (onsA) histA = max(hA / max(tA, 1e-12), vec3(0.0));
+                if (onsB) histB = max(hB / max(tB, 1e-12), vec3(0.0));
+                if (onsC) histC = max(hC / max(tC, 1e-12), vec3(0.0));
+                if (onsD) histD = max(hD / max(tD, 1e-12), vec3(0.0));
+            }
+        }
+    }
+
+    vec2 c00[4], c10[4], c01[4], c11[4];
+    feat_px(uvec2(x0, y0), vel, mv_ok, onsA, histA, box_min, box_max, c00);
+    feat_px(uvec2(x1, y0), vel, mv_ok, onsB, histB, box_min, box_max, c10);
+    feat_px(uvec2(x0, y1), vel, mv_ok, onsC, histC, box_min, box_max, c01);
+    feat_px(uvec2(x1, y1), vel, mv_ok, onsD, histD, box_min, box_max, c11);
+
+    if (pc.skip_pass0 != 0u) {
+        return;
+    }
+
+    int q[16];
+    for (uint f = 0u; f < 16u; ++f) {
+        vec2 acc = vec2(0.0);
+        acc += w2(f, 0u, 0u, 0u) * c00[0] + w2(f, 0u, 0u, 1u) * c00[1]
+             + w2(f, 0u, 0u, 2u) * c00[2] + w2(f, 0u, 0u, 3u) * c00[3];
+        acc += w2(f, 1u, 0u, 0u) * c10[0] + w2(f, 1u, 0u, 1u) * c10[1]
+             + w2(f, 1u, 0u, 2u) * c10[2] + w2(f, 1u, 0u, 3u) * c10[3];
+        acc += w2(f, 0u, 1u, 0u) * c01[0] + w2(f, 0u, 1u, 1u) * c01[1]
+             + w2(f, 0u, 1u, 2u) * c01[2] + w2(f, 0u, 1u, 3u) * c01[3];
+        acc += w2(f, 1u, 1u, 0u) * c11[0] + w2(f, 1u, 1u, 1u) * c11[1]
+             + w2(f, 1u, 1u, 2u) * c11[2] + w2(f, 1u, 1u, 3u) * c11[3];
+        q[f] = quant1(acc.x + acc.y, biasAt(f));
+    }
+
+    uint base = (p.y * pc.lr_w + p.x) * 4u;
+    outq[base + 0u] = pack4(q[0],  q[1],  q[2],  q[3])  ^ pc.in_xor_mask;
+    outq[base + 1u] = pack4(q[4],  q[5],  q[6],  q[7])  ^ pc.in_xor_mask;
+    outq[base + 2u] = pack4(q[8],  q[9],  q[10], q[11]) ^ pc.in_xor_mask;
+    outq[base + 3u] = pack4(q[12], q[13], q[14], q[15]) ^ pc.in_xor_mask;
+}

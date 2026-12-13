@@ -25,6 +25,7 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "common/steady_clock.h"
 #include "core/arm/nce/windows_nce_epoch_guard.h"
 
 namespace Core::NCE::R2a {
@@ -99,15 +100,7 @@ inline constexpr const char* EndName(std::size_t e) {
 }
 
 [[nodiscard]] inline u64 NowNs() noexcept {
-    static const u64 freq = [] {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        return static_cast<u64>(f.QuadPart);
-    }();
-    LARGE_INTEGER c{};
-    QueryPerformanceCounter(&c);
-    const u64 t = static_cast<u64>(c.QuadPart);
-    return (t / freq) * 1'000'000'000ULL + (t % freq) * 1'000'000'000ULL / freq;
+    return Common::SteadyClockNs();
 }
 
 inline void StorePhase(std::atomic<u8>& slot, Phase phase) noexcept {

@@ -135,9 +135,16 @@ HLERequestContext::HLERequestContext(Kernel::KernelCore& kernel_, Core::Memory::
     , memory{memory_}
 {
     cmd_buf[0] = 0;
+    if (thread != nullptr) {
+        thread->Open(kernel);
+    }
 }
 
-HLERequestContext::~HLERequestContext() = default;
+HLERequestContext::~HLERequestContext() {
+    if (thread != nullptr) {
+        thread->Close(kernel);
+    }
+}
 
 void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
     IPC::RequestParser rp(src_cmdbuf);
@@ -297,8 +304,8 @@ Result HLERequestContext::WriteToOutgoingCommandBuffer() {
         current_offset = domain_offset - static_cast<u32>(outgoing_domain_objects.size());
         for (auto& object : outgoing_domain_objects) {
             if (object) {
-                GetManager()->AppendDomainHandler(std::move(object));
-                cmd_buf[current_offset++] = static_cast<u32_le>(GetManager()->DomainHandlerCount());
+                cmd_buf[current_offset++] =
+                    static_cast<u32_le>(GetManager()->AppendDomainHandler(std::move(object)));
             } else {
                 cmd_buf[current_offset++] = 0;
             }

@@ -189,6 +189,20 @@ private:
     Result SendVibrationValueInBool(bool is_vibrating,
                                     Core::HID::VibrationDeviceHandle vibration_device_handle,
                                     ClientAppletResourceUserId aruid);
+    // Switch 2 sends vibration every frame with 214: pointer buffers of device handles and values
+    // like 206, but the aruid is raw data after an unknown u64 instead of a sent process id.
+    Result SendNx2VibrationValues(
+        u64 unknown, AppletResourceUserId aruid,
+        InArray<Core::HID::VibrationDeviceHandle, BufferAttr_HipcPointer> vibration_handles,
+        InArray<Core::HID::VibrationValue, BufferAttr_HipcPointer> vibration_values);
+    // 213: one handle and value with a mode, sent per controller every frame by Kirby Air Riders.
+    // Its layout is only known from guesses, so the raw bytes are decoded in the handler.
+    Result SendVibrationValueInMode(std::array<u8, 0x18> raw, ClientAppletResourceUserId aruid);
+    // 220: whether the Switch 2 vibration device behind a handle is mounted, as 211 answers it for
+    // Switch 1 devices.
+    Result IsOunceVibrationDeviceMounted(Out<bool> out_is_mounted,
+                                         Core::HID::VibrationDeviceHandle vibration_device_handle,
+                                         ClientAppletResourceUserId aruid);
     Result ActivateConsoleSixAxisSensor(ClientAppletResourceUserId aruid);
     Result StartConsoleSixAxisSensor(Core::HID::ConsoleSixAxisSensorHandle console_sixaxis_handle,
                                      ClientAppletResourceUserId aruid);
@@ -203,6 +217,13 @@ private:
                                         InCopyHandle<Kernel::KTransferMemory> t_mem_2);
     Result FinalizeSevenSixAxisSensor(ClientAppletResourceUserId aruid);
     Result ResetSevenSixAxisSensorTimestamp(ClientAppletResourceUserId aruid);
+    Result InitializeNmouse(u8 pointer_type, s32 width, s32 height, u32 unknown,
+                            ClientAppletResourceUserId aruid, u64 t_mem_size,
+                            InCopyHandle<Kernel::KTransferMemory> t_mem);
+    Result FinalizeNmouse(ClientAppletResourceUserId aruid);
+    Result InitializeJcms(ClientAppletResourceUserId aruid, u64 t_mem_size,
+                          InCopyHandle<Kernel::KTransferMemory> t_mem);
+    Result FinalizeJcms(ClientAppletResourceUserId aruid);
     Result IsUsbFullKeyControllerEnabled(Out<bool> out_is_enabled,
                                          ClientAppletResourceUserId aruid);
     Result GetPalmaConnectionHandle(Out<Palma::PalmaConnectionHandle> out_handle,

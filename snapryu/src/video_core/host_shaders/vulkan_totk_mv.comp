@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 SnapRYU Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// bak114 (TotK T1): camera motion vectors from the scene depth, for FSR4's temporal path (Fsr4Npu::RecordExternalDlss).
+// Method of TotK Recomp's runtime/shaders/dlaa_mv.comp (MIT, read for behaviour): each pixel's depth is taken back
+// through this frame's view-projection and forward through last frame's (here one matrix, m = prevVP * inverse(VP),
+// made on the CPU in double precision); the vector is last frame's position minus this frame's, without the jitter.
+// Window <-> NDC uses the guest's own viewport 0 transform (scale/translate, guest pixels) and the host's resolution
+// scale, so the image orientation and the depth range follow whatever the game set. Output: UV offsets (RG16F), which
+// RecordExternalDlss takes with mv_scale = the scene's size. Objects moving on their own get the camera's motion only.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D u_mv;
+
+layout(push_constant) uniform PushConstants {
+    mat4 m;          // prevVP * inverse(VP), column major
+    vec4 vp_st;      // guest viewport 0: scale_x, scale_y, translate_x, translate_y
+    vec4 vp_z;       // scale_z, translate_z, host pixels per guest pixel, valid (1: matrix usable)
+    vec4 jit_size;   // jitter this frame's scene draws took (host pixels, x right, y down), host size w, h
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec2 size = pc.jit_size.zw;
+    if (p.x >= int(size.x) || p.y >= int(size.y)) {
+        return;
+    }
+    vec2 mv = vec2(0.0);
+    if (pc.vp_z.w > 0.5) {
+        float d = texelFetch(u_depth, p, 0).r;
+        vec2 win = vec2(p) + 0.5 - pc.jit_size.xy;             // host pixels, without the jitter
+        vec2 g = win / pc.vp_z.z;                                // guest pixels
+        vec3 ndc = vec3((g - pc.vp_st.zw) / pc.vp_st.xy, (d - pc.vp_z.y) / pc.vp_z.x);
+        vec4 clip = pc.m * vec4(ndc, 1.0);
+        if (clip.w > 1e-6) {
+            vec2 pg = (clip.xy / clip.w) * pc.vp_st.xy + pc.vp_st.zw;   // last frame's guest pixels
+            mv = (pg * pc.vp_z.z - win) / size;                          // UV offset to last frame's position
+        }
+    }
+    imageStore(u_mv, p, vec4(mv, 0.0, 0.0));
+}

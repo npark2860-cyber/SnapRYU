@@ -47,6 +47,10 @@ public:
 
     void TickFrame();
 
+    /// Destroys every cached staging buffer the GPU is done with. Called when device memory runs
+    /// out, so an allocation can be retried. Returns the bytes freed.
+    VkDeviceSize TrimFree();
+
 private:
     /// FreeDeferred runs on the GPU fence-release thread while Request/TickFrame run on the GPU
     /// thread; the per-level entry vectors are reallocated/erased by the latter.
@@ -64,6 +68,8 @@ private:
         u32 log2_level;
         u64 index;
         u64 tick = 0;
+        VkDeviceSize size = 0;
+        u64 last_frame = 0;
         bool deferred{};
 
         StagingBufferRef Ref() const noexcept {
@@ -86,6 +92,12 @@ private:
     };
 
     static constexpr size_t NUM_LEVELS = sizeof(size_t) * CHAR_BIT;
+    /// Levels from 32 MiB up are released after LARGE_IDLE_FRAMES idle frames.
+    static constexpr size_t LARGE_LEVEL = 25;
+    static constexpr u64 LARGE_IDLE_FRAMES = 8;
+    /// 128 MiB and up: one-off texture uploads while loading, released after 2 idle frames.
+    static constexpr size_t HUGE_LEVEL = 27;
+    static constexpr u64 HUGE_IDLE_FRAMES = 2;
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
     StagingBufferRef GetStreamBuffer(size_t size);
@@ -128,6 +140,7 @@ private:
     StagingBuffersCache download_cache;
 
     size_t current_delete_level = 0;
+    u64 frame_count = 0;
     u64 buffer_index = 0;
     u64 unique_ids{};
 };

@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <utility>
+
 #include "common/assert.h"
 #include "hid_core/frontend/emulated_console.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -36,32 +38,7 @@ HIDCore::~HIDCore() = default;
 SnapGoInputBridge& HIDCore::GoInput() { return *go_input; }
 
 EmulatedController* HIDCore::GetEmulatedController(NpadIdType npad_id_type) {
-    switch (npad_id_type) {
-    case NpadIdType::Player1:
-        return player_1.get();
-    case NpadIdType::Player2:
-        return player_2.get();
-    case NpadIdType::Player3:
-        return player_3.get();
-    case NpadIdType::Player4:
-        return player_4.get();
-    case NpadIdType::Player5:
-        return player_5.get();
-    case NpadIdType::Player6:
-        return player_6.get();
-    case NpadIdType::Player7:
-        return player_7.get();
-    case NpadIdType::Player8:
-        return player_8.get();
-    case NpadIdType::Other:
-        return other.get();
-    case NpadIdType::Handheld:
-        return handheld.get();
-    case NpadIdType::Invalid:
-    default:
-        ASSERT_MSG(false, "Invalid NpadIdType={}", npad_id_type);
-        return nullptr;
-    }
+    return const_cast<EmulatedController*>(std::as_const(*this).GetEmulatedController(npad_id_type));
 }
 
 const EmulatedController* HIDCore::GetEmulatedController(NpadIdType npad_id_type) const {
@@ -171,6 +148,28 @@ void HIDCore::SetLastActiveController(NpadIdType npad_id) {
 
 NpadIdType HIDCore::GetLastActiveController() const {
     return last_active_controller;
+}
+
+void HIDCore::SetNmouseInUse(bool in_use) {
+    nmouse_in_use = in_use;
+}
+
+bool HIDCore::IsNmouseInUse() const {
+    return nmouse_in_use;
+}
+
+void HIDCore::AddNmouseMotion(float dx, float dy) {
+    std::scoped_lock lock{nmouse_motion_mutex};
+    nmouse_motion_x += dx;
+    nmouse_motion_y += dy;
+}
+
+std::pair<float, float> HIDCore::TakeNmouseMotion() {
+    std::scoped_lock lock{nmouse_motion_mutex};
+    const std::pair<float, float> motion{nmouse_motion_x, nmouse_motion_y};
+    nmouse_motion_x = 0.0f;
+    nmouse_motion_y = 0.0f;
+    return motion;
 }
 
 void HIDCore::EnableAllControllerConfiguration() {

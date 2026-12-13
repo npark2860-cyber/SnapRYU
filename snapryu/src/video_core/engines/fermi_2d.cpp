@@ -4,11 +4,15 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <mutex>
+#include <set>
+#include <cstdlib>
 #include "common/assert.h"
 #include "common/logging.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_perf.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/surface.h"
 #include "video_core/textures/decoders.h"
@@ -59,6 +63,24 @@ void Fermi2D::ConsumeSinkImpl(Core::System& system) {
 }
 
 void Fermi2D::Blit() {
+    if (const u64 trace_destination = VideoCommon::Nx2Perf::TraceDst();
+        trace_destination != 0 && regs.dst.Address() >= trace_destination &&
+        regs.dst.Address() < trace_destination + (32ULL << 20)) {
+        static u32 traced_destination{};
+        if (traced_destination++ < 40) {
+            LOG_INFO(HW_GPU, "nx2 2D blit to traced dst: {:#x} {}x{} -> {:#x} {}x{}",
+                     regs.src.Address(), regs.src.width, regs.src.height, regs.dst.Address(),
+                     regs.dst.width, regs.dst.height);
+        }
+    }
+    if (VideoCommon::Nx2Perf::RtTrace()) {
+        static u32 traced{};
+        if (traced++ < 64) {
+            LOG_INFO(HW_GPU, "nx2 2D blit {:#x} {}x{} -> {:#x} {}x{}", regs.src.Address(),
+                     regs.src.width, regs.src.height, regs.dst.Address(), regs.dst.width,
+                     regs.dst.height);
+        }
+    }
     LOG_DEBUG(HW_GPU, "called. source address={:#x}, destination address={:#x}", regs.src.Address(), regs.dst.Address());
 
     UNIMPLEMENTED_IF_MSG(regs.operation != Operation::SrcCopy, "Operation is not copy");
@@ -70,7 +92,28 @@ void Fermi2D::Blit() {
     const auto& args = regs.pixels_from_memory;
     constexpr s64 null_derivative = 1ULL << 32;
     Surface src = regs.src;
-    const auto bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(src.format));
+    // The byte size below drives both the delegation decision and the pitch alignment arithmetic,
+    // and the software blitter copies rows using it. Guessing four bytes for an undecodable
+    // format makes a pitch linear copy read past the end of the source, so refuse the blit
+    // instead of guessing.
+    const auto src_pixel_format = VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(src.format);
+    if (!src_pixel_format) {
+        static std::mutex mutex;
+        static std::set<u32> logged;
+        bool should_log = false;
+        {
+            const std::scoped_lock lock{mutex};
+            should_log = logged.size() < 8 && logged.emplace(static_cast<u32>(src.format)).second;
+        }
+        if (should_log) {
+            LOG_CRITICAL(HW_GPU,
+                         "Fermi2D: undecodable source format {:#x}, skipping the blit instead of "
+                         "guessing a pixel size",
+                         static_cast<u32>(src.format));
+        }
+        return;
+    }
+    const auto bytes_per_pixel = BytesPerBlock(*src_pixel_format);
     const bool delegate_to_gpu = src.width > 512 && src.height > 512 && bytes_per_pixel <= 8 &&
                                  src.format != regs.dst.format;
 

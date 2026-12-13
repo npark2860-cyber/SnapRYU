@@ -10,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <source_location>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -84,7 +85,8 @@ public:
      * in the Host Memory counterpart. Note: This functions cause Host GPU Memory
      * Flushes and Invalidations, respectively to each operation.
      */
-    void ReadBlock(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size, VideoCommon::CacheType which = VideoCommon::CacheType::All) const;
+    void ReadBlock(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size, VideoCommon::CacheType which = VideoCommon::CacheType::All,
+                   std::source_location caller = std::source_location::current()) const;
     void WriteBlock(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which = VideoCommon::CacheType::All);
     void CopyBlock(GPUVAddr gpu_dest_addr, GPUVAddr gpu_src_addr, std::size_t size, VideoCommon::CacheType which = VideoCommon::CacheType::All);
 
@@ -98,9 +100,52 @@ public:
      * WriteBlockUnsafe instead of WriteBlock since it shouldn't invalidate the texture
      * being flushed.
      */
-    void ReadBlockUnsafe(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size) const;
+    void ReadBlockUnsafe(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size,
+                         std::source_location caller = std::source_location::current()) const;
     void WriteBlockUnsafe(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
     void WriteBlockCached(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size);
+
+    // ---- Switch 2 (SnapRYU2). Switch 1 never sets the shim or native tiling, and the helpers
+    // below do what the Switch 1 paths did before them.
+
+    /// GPU address of the read-only syncpoint shim (u32 per syncpoint); 0 = none.
+    void SetNativeSyncpointShim(GPUVAddr address);
+    static constexpr u32 NumShimSyncpoints = 192; // Tegra::Host1x::SyncpointManager
+
+    /// Switch 2 lays out block-linear surfaces with the console's GOB swizzle.
+    void EnableNativeTiling() {
+        native_tiling = true;
+    }
+    bool UsesNativeTiling() const {
+        return native_tiling;
+    }
+    bool IsShuttingDown() const;
+
+    /// `count` consecutive words as Read<u32> reads them (syncpoint shim included).
+    void ReadWordsUnsafe(GPUVAddr gpu_src_addr, u32* dest, std::size_t count,
+                         std::source_location caller = std::source_location::current()) const;
+    /// WriteBlockCached of `count` consecutive words.
+    void WriteWordsCached(GPUVAddr gpu_dest_addr, const u32* words, std::size_t count);
+    /// Constant buffer data to device memory the caller translated. FlushCaching hands the
+    /// written ranges to the rasterizer's InvalidateConstantBufferData.
+    void WriteConstantBufferData(DAddr device_addr, const void* data, std::size_t size);
+    /// The device ranges [gpu_addr, gpu_addr + size) maps to (contiguous pages merged).
+    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> GetSubmappedDeviceRange(
+        GPUVAddr gpu_addr, std::size_t size) const;
+
+    /// Bumped after each page table change.
+    [[nodiscard]] u64 MapSerial() const {
+        return map_serial.load(std::memory_order_acquire);
+    }
+    /// Changes whenever this address space or the device memory behind it is (un)mapped: a host
+    /// pointer GetPointer returned is only good while it stays the same.
+    [[nodiscard]] u64 HostPointerSerial() const {
+        return MapSerial() + memory.TranslationGeneration();
+    }
+    /// Leaves the caches' invalidation of a range already written for the next FlushCaching.
+    void AccumulateInvalidation(GPUVAddr gpu_addr, std::size_t size) {
+        accumulator.Add(gpu_addr, size);
+    }
 
     /**
      * Checks if a gpu region can be simply read with a pointer.
@@ -140,6 +185,10 @@ public:
                        VideoCommon::CacheType which = VideoCommon::CacheType::All) const;
 
     size_t MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const;
+    /// Same as MaxContinuousRange (SnapRYU keeps no cached runs).
+    size_t MaxContinuousRangeUncached(GPUVAddr gpu_addr, size_t size) const {
+        return MaxContinuousRange(gpu_addr, size);
+    }
 
     bool IsWithinGPUAddressRange(GPUVAddr gpu_addr) const {
         return gpu_addr < address_space_size;
@@ -149,6 +198,9 @@ public:
 
     size_t GetMemoryLayoutSize(GPUVAddr gpu_addr,
                                size_t max_size = (std::numeric_limits<size_t>::max)()) const;
+    size_t GetMemoryLayoutSizeUncached(GPUVAddr gpu_addr) const {
+        return GetMemoryLayoutSize(gpu_addr);
+    }
 
     void FlushCaching();
 
@@ -159,7 +211,8 @@ private:
     template <typename FuncMapped, typename FuncReserved, typename FuncUnmapped>
     inline void MemoryOperation(GPUVAddr gpu_src_addr, std::size_t size, bool is_big_page, FuncMapped&& func_mapped, FuncReserved&& func_reserved, FuncUnmapped&& func_unmapped) const;
 
-    void ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe) const;
+    void ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe,
+                       std::source_location caller) const;
     void WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, VideoCommon::CacheType which, bool unsafe);
 
     [[nodiscard]] std::size_t PageEntryIndex(GPUVAddr gpu_addr, bool is_big_page) const {
@@ -230,6 +283,11 @@ private:
     static std::atomic<size_t> unique_identifier_generator;
 
     Common::ScratchBuffer<u8> tmp_buffer;
+
+    std::atomic<GPUVAddr> native_syncpoint_shim{};
+    bool native_tiling{};
+    std::atomic<u64> map_serial{};
+    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> constant_buffer_writes;
 };
 
 } // namespace Tegra

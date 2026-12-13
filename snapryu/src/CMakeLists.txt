@@ -264,6 +264,12 @@ if (YUZU_STATIC_ROOM)
     return()
 endif()
 
+# Modular NVN host backends (modules/nvn_sw1/dm & modules/nvn_sw2/dm): Switch 1 / Switch 2 physically isolated DLLs + nvn_host loader, Windows ARM64 NCE only
+if (HAS_NCE AND WIN32 AND ARCHITECTURE_arm64
+    AND EXISTS "${PROJECT_SOURCE_DIR}/../modules/nvn_sw1/dm/gfx/nvn/hle_nvn.c"
+    AND EXISTS "${PROJECT_SOURCE_DIR}/../modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c")
+    add_subdirectory(nvn_host)
+endif()
 add_subdirectory(core)
 add_subdirectory(audio_core)
 add_subdirectory(video_core)

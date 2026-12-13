@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <span>
 #include <utility>
@@ -104,9 +106,34 @@ namespace Vulkan {
 
         MemoryAllocator(const MemoryAllocator &) = delete;
 
-        vk::Image CreateImage(const VkImageCreateInfo &ci) const;
+        /// dedicated: its own VkDeviceMemory (VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT), logged
+        vk::Image CreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
 
-        vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
+        /// CreateImage for a caller that can do without the image (the texture cache, Switch 2
+        /// titles; Lichii 5358d3db/25a28bb4): a null image instead of an exception when it does
+        /// not fit, and also when it would leave less than `reserve` bytes of the device-local
+        /// budget (an integrated GPU's share of RAM, which staging buffers and the driver's
+        /// command streams need too). Never allocates past the budget.
+        vk::Image TryCreateImage(const VkImageCreateInfo &ci, VkDeviceSize reserve) const;
+
+        /// Images TryCreateImage could not make so far: the texture cache collects when it moves.
+        u32 FailedImages() const noexcept {
+            return failed_images.load(std::memory_order_relaxed);
+        }
+
+        /// A sparse image with no memory bound (reads give zero): sparse-resident, or only
+        /// sparse-binding when `residency` is false. Empty on failure.
+        vk::Image CreateUnbackedImage(const VkImageCreateInfo &ci, bool residency = true) const;
+
+        /// Device-local memory for sparse binds: returns its allocation (null on failure) and
+        /// where it lives.
+        VmaAllocation AllocateSparseMemory(const VkMemoryRequirements &requirements,
+                                           VkDeviceMemory &memory, VkDeviceSize &offset) const;
+
+        void FreeSparseMemory(VmaAllocation allocation) const;
+
+        vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
+                                bool dedicated = false) const;
 
         /**
          * Commits a memory with the specified requirements.
@@ -123,6 +150,12 @@ namespace Vulkan {
 
         /// Logs VMA per-heap usage/budget (diagnostic for memory growth).
         void LogBudget() const;
+
+        /// Called when an allocation fails: frees memory the caller can give back at once (idle
+        /// staging buffers) and returns the bytes freed; the allocation is retried when nonzero.
+        void SetOutOfMemoryHandler(std::function<VkDeviceSize()> handler) {
+            out_of_memory_handler = std::move(handler);
+        }
 
         /// Driver-estimated device-local usage and current budget, not physical capacity.
         std::pair<VkDeviceSize, VkDeviceSize> GetDeviceLocalBudget() const;
@@ -144,6 +177,11 @@ namespace Vulkan {
         const VkPhysicalDeviceMemoryProperties properties; ///< Physical device memory properties.
         VkDeviceSize buffer_image_granularity;            ///< Adjacent buffer/image granularity
         u32 valid_memory_types{~0u};
+        std::function<VkDeviceSize()> out_of_memory_handler;
+        mutable std::atomic<u32> failed_images{0};
+
+        /// Runs out_of_memory_handler once (not re-entrantly); returns the bytes it freed.
+        VkDeviceSize ReleaseForRetry(VkDeviceSize wanted) const;
     };
 
 } // namespace Vulkan

@@ -13,6 +13,7 @@
 
 #include "common/common_types.h"
 #include "common/hang_diag.h"
+#include "common/steady_clock.h"
 
 // Stall diagnostics. Threads mark where they block, the GPU thread summarizes what each
 // submission recorded, and the MasterSemaphore watch thread reports both when the GPU timeline
@@ -22,9 +23,7 @@
 namespace Vulkan::HangWatch {
 
 [[nodiscard]] inline s64 NowNs() noexcept {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return Common::SteadyClockSignedNs();
 }
 
 struct WaitSlot {

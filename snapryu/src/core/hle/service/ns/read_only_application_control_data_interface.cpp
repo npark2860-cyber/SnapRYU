@@ -26,6 +26,7 @@
 #include "core/hle/service/ns/read_only_application_control_data_interface.h"
 #include "core/hle/service/set/settings_server.h"
 #include "core/hle/service/kernel_helpers.h"
+#include "core/loader/nup.h"   // NupBootControl
 
 namespace Service::NS {
 
@@ -165,7 +166,10 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData(
 
     const FileSys::PatchManager pm{application_id, system.GetFileSystemController(),
                                    system.GetContentProvider()};
-    const auto control = pm.GetControlMetadata();
+    auto control = pm.GetControlMetadata();
+    if (control.first == nullptr) {
+        control.first = Loader::NupBootControl(application_id);   // a NUP boot: the loader's own control data (null otherwise)
+    }
     const auto size = out_buffer.size();
 
     const auto icon_size = control.second ? control.second->GetSize() : 0;
@@ -253,7 +257,10 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData2(
 
     const FileSys::PatchManager pm{application_id, system.GetFileSystemController(),
                                    system.GetContentProvider()};
-    const auto control = pm.GetControlMetadata();
+    auto control = pm.GetControlMetadata();
+    if (control.first == nullptr) {
+        control.first = Loader::NupBootControl(application_id);   // a NUP boot: the loader's own control data (null otherwise)
+    }
     const auto size = out_buffer.size();
 
     const auto nacp_size = sizeof(FileSys::RawNACP);
@@ -373,7 +380,10 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData3(
 
     const FileSys::PatchManager pm{application_id, system.GetFileSystemController(),
                                    system.GetContentProvider()};
-    const auto control = pm.GetControlMetadata();
+    auto control = pm.GetControlMetadata();
+    if (control.first == nullptr) {
+        control.first = Loader::NupBootControl(application_id);   // a NUP boot: the loader's own control data (null otherwise)
+    }
     const auto size = out_buffer.size();
 
     const auto nacp_size = sizeof(FileSys::RawNACP);

@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#if defined(SNAPRYU_NVN_HOST)
+#include "nvnh_memory_guard.h"
+#endif
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -21,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_adreno_profiler.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/s67_timing.h"   // s67
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
@@ -55,6 +59,17 @@ using VideoCore::Surface::PixelFormatFromRenderTargetFormat;
 
 constexpr size_t NUM_STAGES = Maxwell::MaxShaderStage;
 
+// Switch 2 task and mesh programs sit in the vertex and tessellation slots (Lichii 02504aeb).
+VkShaderStageFlagBits StageFlag(const Shader::Info& info, VkShaderStageFlagBits slot_stage) {
+    if (info.is_task) {
+        return VK_SHADER_STAGE_TASK_BIT_EXT;
+    }
+    if (info.is_mesh) {
+        return VK_SHADER_STAGE_MESH_BIT_EXT;
+    }
+    return slot_stage;
+}
+
 DescriptorLayoutBuilder MakeBuilder(const Device& device, std::span<const Shader::Info> infos) {
     DescriptorLayoutBuilder builder{device};
     for (size_t index = 0; index < infos.size(); ++index) {
@@ -65,7 +80,7 @@ DescriptorLayoutBuilder MakeBuilder(const Device& device, std::span<const Shader
             VK_SHADER_STAGE_GEOMETRY_BIT,
             VK_SHADER_STAGE_FRAGMENT_BIT,
         };
-        builder.Add(infos[index], stages.at(index));
+        builder.Add(infos[index], StageFlag(infos[index], stages.at(index)));
     }
     return builder;
 }
@@ -264,6 +279,8 @@ GraphicsPipeline::GraphicsPipeline(
       pipeline_cache(pipeline_cache_), scheduler{scheduler_},
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, spv_modules{std::move(stages)} {
+    render_pass_cache_ptr = &render_pass_cache;
+    const S67::Front s67f = S67::Take();   // s67: CreateGraphicsPipeline's front-end times on this thread
     if (shader_notify) {
         shader_notify->MarkShaderBuilding();
     }
@@ -315,14 +332,28 @@ GraphicsPipeline::GraphicsPipeline(
 
     configure_func = ConfigureFunc(spv_modules, stage_infos);
 
-    auto func{[this, shader_notify, &render_pass_cache, pipeline_statistics] {
+    const int64_t s67_enq = S67::Now();   // s67
+    auto func{[this, shader_notify, &render_pass_cache, pipeline_statistics, s67f, s67_enq] {
+        const int64_t s67_run = S67::Now(); S67::g_driver_ns = -1;   // s67: the build starts on its thread
+#if defined(SNAPRYU_NVN_HOST)
+        if(nvnh_guard_enabled() && nvnh_memory_stopped()) {
+            NvnReleaseModules();
+            std::scoped_lock lock{build_mutex}; is_built=true; build_condvar.notify_all();
+            if(shader_notify) shader_notify->MarkShaderComplete();
+            return;
+        }
+#endif
         auto& profiler = AdrenoProfiler::Get();
         const auto build_start = profiler.Enabled() ? AdrenoProfiler::Now() : AdrenoProfiler::TimePoint{};
-        const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
-        Validate();
         try {
+            const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
+            Validate();
             MakePipeline(render_pass);
         } catch (const vk::Exception& exception) {
+#if defined(SNAPRYU_NVN_HOST)
+            if(exception.GetResult()==VK_ERROR_OUT_OF_HOST_MEMORY || exception.GetResult()==VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                nvnh_memory_latch(NVNH_STOP_DRIVER,exception.GetResult(),"graphics pipeline",0);
+#endif
             if (profiler.Enabled()) {
                 profiler.RecordGraphicsPipelineBuild(AdrenoProfiler::ElapsedNs(build_start), false);
             }
@@ -332,12 +363,11 @@ GraphicsPipeline::GraphicsPipeline(
                          exception.what(), key.Hash(), key.unique_hashes[0], key.unique_hashes[1],
                          key.unique_hashes[2], key.unique_hashes[3], key.unique_hashes[4],
                          key.unique_hashes[5], static_cast<u32>(key.state.topology.Value()));
-            for (auto& module : spv_modules) {
-                module.reset();
-            }
+            S67::Report(key.Hash(), key.unique_hashes, static_cast<u32>(key.state.topology.Value()), s67f, s67_enq, s67_run, false);   // s67
+            NvnReleaseModules();
             std::scoped_lock lock{build_mutex};
             is_built = true;
-            build_condvar.notify_one();
+            build_condvar.notify_all();
             if (shader_notify) {
                 shader_notify->MarkShaderComplete();
             }
@@ -346,19 +376,18 @@ GraphicsPipeline::GraphicsPipeline(
         if (profiler.Enabled()) {
             profiler.RecordGraphicsPipelineBuild(AdrenoProfiler::ElapsedNs(build_start), true);
         }
+        S67::Report(key.Hash(), key.unique_hashes, static_cast<u32>(key.state.topology.Value()), s67f, s67_enq, s67_run, true);   // s67
         if (pipeline_statistics) {
             pipeline_statistics->Collect(device, *pipeline);
         }
         // The modules are only needed to create the pipeline. Keeping ~15k of them alive fills
         // a size class of the Adreno driver's small-object pool (32768 entries); its allocator
         // never unlocks a full class, which eventually deadlocks a pipeline worker (TotK freeze).
-        for (auto& module : spv_modules) {
-            module.reset();
-        }
+        NvnReleaseModules();
 
         std::scoped_lock lock{build_mutex};
         is_built = true;
-        build_condvar.notify_one();
+        build_condvar.notify_all();
         if (shader_notify) {
             shader_notify->MarkShaderComplete();
         }
@@ -702,7 +731,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         });
     }
     const bool is_rescaling{texture_cache.IsRescaling()};
-    const bool update_rescaling{scheduler.UpdateRescaling(is_rescaling)};
+    const bool update_rescaling{scheduler.UpdateRescaling(is_rescaling, IsMeshPipeline())};
     const bool bind_pipeline{scheduler.UpdateGraphicsPipeline(this)};
     const bool bind_descriptor_buffer{
         descriptor_set_layout && uses_descriptor_buffer &&
@@ -742,20 +771,23 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         if (bind_pipeline) {
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline);
         }
-        cmdbuf.PushConstants(*pipeline_layout, VK_SHADER_STAGE_ALL_GRAPHICS,
-                             RESCALING_LAYOUT_WORDS_OFFSET, sizeof(rescaling_data),
-                             rescaling_data.data());
+        // The push constant range of a task/mesh layout also covers those stages.
+        const VkShaderStageFlags push_stages =
+            IsMeshPipeline() ? VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT |
+                                   VK_SHADER_STAGE_MESH_BIT_EXT
+                             : VK_SHADER_STAGE_ALL_GRAPHICS;
+        cmdbuf.PushConstants(*pipeline_layout, push_stages, RESCALING_LAYOUT_WORDS_OFFSET,
+                             sizeof(rescaling_data), rescaling_data.data());
         if (update_rescaling) {
             const f32 config_down_factor{Settings::values.resolution_info.down_factor};
             const f32 scale_down_factor{is_rescaling ? config_down_factor : 1.0f};
-            cmdbuf.PushConstants(*pipeline_layout, VK_SHADER_STAGE_ALL_GRAPHICS,
+            cmdbuf.PushConstants(*pipeline_layout, push_stages,
                                  RESCALING_LAYOUT_DOWN_FACTOR_OFFSET, sizeof(scale_down_factor),
                                  &scale_down_factor);
         }
         if (uses_render_area) {
-            cmdbuf.PushConstants(*pipeline_layout, VK_SHADER_STAGE_ALL_GRAPHICS,
-                                 RENDERAREA_LAYOUT_OFFSET, sizeof(render_area_data),
-                                 &render_area_data);
+            cmdbuf.PushConstants(*pipeline_layout, push_stages, RENDERAREA_LAYOUT_OFFSET,
+                                 sizeof(render_area_data), &render_area_data);
         }
         if (!descriptor_set_layout) {
             return;
@@ -778,7 +810,36 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     return true;
 }
 
-void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+void GraphicsPipeline::NvnReleaseModules() {
+    std::scoped_lock lock{quick_mutex};
+    for (auto& module : spv_modules) {
+        module.reset();
+    }
+    modules_gone = true;
+}
+
+VkPipeline GraphicsPipeline::NvnQuickPipeline() {
+    if (IsBuilt()) {
+        return *pipeline;
+    }
+    std::scoped_lock lock{quick_mutex};
+    if (quick_pipeline) {
+        return *quick_pipeline;
+    }
+    if (modules_gone || quick_failed) {
+        return VK_NULL_HANDLE;
+    }
+    try {
+        MakePipeline(render_pass_cache_ptr->Get(MakeRenderPassKey(key.state, device)), true);
+    } catch (const vk::Exception& exception) {
+        quick_failed = true;
+        LOG_WARNING(Render_Vulkan, "quickpipe: the quick pipeline failed ({}): its draw waits for the full one", exception.what());
+        return VK_NULL_HANDLE;
+    }
+    return *quick_pipeline;
+}
+
+void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool quick) {
     FixedPipelineState::DynamicState dynamic{};
     if (!key.state.extended_dynamic_state) {
         dynamic = key.state.dynamic_state;
@@ -840,7 +901,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
     if (!vertex_binding_divisors.empty()) {
         vertex_input_ci.pNext = &input_divisor_ci;
     }
-    const bool has_tess_stages = spv_modules[1] || spv_modules[2];
+    // A task/mesh pipeline (mesh program in the tessellation slot) has no input assembly.
+    const bool has_tess_stages = (spv_modules[1] || spv_modules[2]) && !IsMeshPipeline();
     auto input_assembly_topology = MaxwellToVK::PrimitiveTopology(device, key.state.topology);
     if (input_assembly_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
         if (!has_tess_stages) {
@@ -1143,6 +1205,19 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         }
     }
 
+    const bool is_mesh{IsMeshPipeline()};
+    if (is_mesh) {
+        // Mesh pipelines have no vertex input or input assembly.
+        dynamic_states.erase(std::remove_if(dynamic_states.begin(), dynamic_states.end(),
+                                            [](VkDynamicState state) {
+                                                return state == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT ||
+                                                       state == VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT ||
+                                                       state == VK_DYNAMIC_STATE_VERTEX_INPUT_EXT ||
+                                                       state == VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT ||
+                                                       state == VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT;
+                                            }),
+                             dynamic_states.end());
+    }
     const VkPipelineDynamicStateCreateInfo dynamic_state_ci{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .pNext = nullptr,
@@ -1165,7 +1240,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 .pNext = nullptr,
                 .flags = 0,
-                .stage = MaxwellToVK::ShaderStage(Shader::StageFromIndex(stage)),
+                .stage = StageFlag(stage_infos[stage],
+                                   MaxwellToVK::ShaderStage(Shader::StageFromIndex(stage))),
                 .module = *spv_modules[stage],
                 .pName = "main",
                 .pSpecializationInfo = nullptr,
@@ -1178,16 +1254,20 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
     if (uses_descriptor_buffer) {
         flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     }
+    if (quick) {
+        flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    }
 
-    pipeline = device.GetLogical().CreateGraphicsPipeline({
+    const int64_t s67_d0 = S67::Now();   // s67: the driver call alone
+    (quick ? quick_pipeline : pipeline) = device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
         .flags = flags,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
-        .pVertexInputState = &vertex_input_ci,
-        .pInputAssemblyState = &input_assembly_ci,
-        .pTessellationState = &tessellation_ci,
+        .pVertexInputState = is_mesh ? nullptr : &vertex_input_ci,
+        .pInputAssemblyState = is_mesh ? nullptr : &input_assembly_ci,
+        .pTessellationState = is_mesh ? nullptr : &tessellation_ci,
         .pViewportState = &viewport_ci,
         .pRasterizationState = &rasterization_ci,
         .pMultisampleState = &multisample_ci,
@@ -1199,7 +1279,10 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         .subpass = 0,
         .basePipelineHandle = nullptr,
         .basePipelineIndex = 0,
-    }, *pipeline_cache);
+    }, quick ? VK_NULL_HANDLE : *pipeline_cache);
+    if (!quick) {
+        S67::g_driver_ns = S67::Now() - s67_d0;   // s67
+    }
 
     // Log graphics pipeline creation
     if (GPU::Logging::IsActive()) {

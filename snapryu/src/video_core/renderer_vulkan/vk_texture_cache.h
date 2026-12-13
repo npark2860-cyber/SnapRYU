@@ -66,6 +66,13 @@ public:
 
     u64 GetDeviceMemoryUsage() const;
 
+    u64 GetDeviceMemoryBudget() const;
+
+    /// Texture cache images that did not fit so far (MemoryAllocator::TryCreateImage).
+    u32 FailedImages() const noexcept {
+        return memory_allocator.FailedImages();
+    }
+
     bool CanReportMemoryUsage() const;
 
     bool CanDownloadMsaa(const VideoCommon::ImageInfo& info) const;
@@ -339,6 +346,11 @@ public:
     Image(Image&&) = default;
     Image& operator=(Image&&) = default;
 
+    /// No memory was left to make it (Switch 2 titles): the texture cache drops it.
+    [[nodiscard]] bool OutOfMemory() const noexcept {
+        return !original_image && info.type != VideoCommon::ImageType::Buffer;
+    }
+
     void UploadMemory(VkBuffer buffer, VkDeviceSize offset,
                       std::span<const VideoCommon::BufferImageCopy> copies);
 
@@ -381,6 +393,41 @@ public:
 
     bool ScaleDown(bool ignore = false);
 
+    /// SparseLayers images: gives `layers` device memory where they have none yet. Returns the
+    /// layers of `layers` that have memory (the rest stay unbound: over the cap or out of memory).
+    std::vector<u32> BindLayers(std::span<const u32> layers);
+
+    /// SparseTiles images: gives the host sparse blocks under `rects` (and the mip tail, for
+    /// levels in it) device memory where they have none yet. False if that failed.
+    bool BindTiles(std::span<const VideoCommon::LevelRect> rects);
+
+    /// SparseTiles images: the host sparse block, in texels, and the first level of the mip tail.
+    u32 SparseTileWidth() const noexcept {
+        return sparse_layers ? sparse_layers->tile_width : 0;
+    }
+    u32 SparseTileHeight() const noexcept {
+        return sparse_layers ? sparse_layers->tile_height : 0;
+    }
+    s32 SparseTailLevel() const noexcept {
+        return sparse_layers ? static_cast<s32>(sparse_layers->tail_level) : 0;
+    }
+
+    /// False for a view format the image wasn't made for (a sparse tiled image that kept only
+    /// the view formats of its own layout).
+    bool AllowsViewFormat(VkFormat format) const noexcept {
+        return kept_view_formats.empty() ||
+               std::find(kept_view_formats.begin(), kept_view_formats.end(), format) !=
+                   kept_view_formats.end();
+    }
+    std::span<const VkFormat> KeptViewFormats() const noexcept {
+        return kept_view_formats;
+    }
+
+    /// Device memory BindLayers has bound to the image's layers (an unbacked image has no other).
+    u64 SparseBoundBytes() const noexcept {
+        return sparse_layers ? sparse_layers->bound_bytes : 0;
+    }
+
     u64 allocation_tick;
 
     friend class BlockLinearUnswizzle3DPass;
@@ -392,6 +439,53 @@ private:
 
     Scheduler* scheduler{};
     TextureCacheRuntime* runtime{};
+
+    bool InitSparseLayers();
+
+    /// Reads the image's sparse requirements; false when it can't be bound by sparse block.
+    bool InitSparseTiles();
+
+    /// Memory bound to the layers of a SparseLayers image (Lichii). Declared before the images,
+    /// so it is released after them.
+    struct SparseLayerMemory {
+        SparseLayerMemory() = default;
+        SparseLayerMemory(const SparseLayerMemory&) = delete;
+        SparseLayerMemory& operator=(const SparseLayerMemory&) = delete;
+        ~SparseLayerMemory() {
+            for (const VmaAllocation allocation : layer_memory) {
+                allocator->FreeSparseMemory(allocation);
+            }
+            for (const auto& tiles : level_tiles) {
+                for (const VmaAllocation allocation : tiles) {
+                    allocator->FreeSparseMemory(allocation);
+                }
+            }
+            allocator->FreeSparseMemory(tail_memory);
+        }
+
+        const MemoryAllocator* allocator{};
+        VkMemoryRequirements requirements{};
+        VkSparseImageMemoryRequirements sparse{};
+        u32 width{};       ///< Level 0
+        u32 height{};
+        u32 levels{};
+        u32 tile_width{};  ///< Sparse block, in texels
+        u32 tile_height{};
+        VkDeviceSize layer_bytes{}; ///< One layer's levels before the mip tail, and its own tail
+        std::vector<VmaAllocation> layer_memory; ///< Per layer, null until bound
+        /// SparseTiles: per level before the mip tail, per sparse block (rows), null until bound
+        std::vector<std::vector<VmaAllocation>> level_tiles;
+        u32 tail_level{}; ///< SparseTiles: first level of the mip tail
+        VmaAllocation tail_memory{}; ///< The shared mip tail (SINGLE_MIPTAIL formats)
+        u64 bound_bytes{};
+        bool warned{};
+        bool opaque_layers{}; ///< Sparse binding only: each layer is one opaque range
+    };
+    std::unique_ptr<SparseLayerMemory> sparse_layers;
+
+    /// View formats the image was made with when not all of its class (MakeImage), its own
+    /// first; empty for the full list. Declared before the images, which MakeImage fills it for.
+    std::vector<VkFormat> kept_view_formats;
 
     vk::Image original_image;
     vk::Image scaled_image;

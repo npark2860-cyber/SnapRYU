@@ -575,6 +575,82 @@ Options lower than 1X can cause artifacts.</source>
         <translation>FSR 선명도:</translation>
     </message>
     <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>FSR/FSR4 Sharpness:</source>
+        <translation>FSR/FSR4 선명도:</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>Determines how sharpened the image will look using FSR, FSR 4 (Snapdragon NPU), or SGSR dynamic contrast.</source>
+        <translation>FSR, FSR 4(Snapdragon NPU) 또는 SGSR의 동적 대비를 사용하여 이미지가 얼마나 선명하게 보일지 결정합니다.</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>FSR4 Quality:</source>
+        <translation>FSR4 품질:</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>The FSR 4 model tier (input -&gt; output): 720p (640x360 -&gt; 1280x720), 1080p (960x540 -&gt; 1920x1080), 1440p (1280x720 -&gt; 2560x1440).
+Auto picks it from the window and game resolution. Higher tiers look sharper and cost more NPU time.</source>
+        <translation>FSR 4 모델 단계(입력 -&gt; 출력): 720p (640x360 -&gt; 1280x720), 1080p (960x540 -&gt; 1920x1080), 1440p (1280x720 -&gt; 2560x1440).
+자동은 창과 게임 해상도에 맞춰 고릅니다. 높은 단계일수록 더 선명하지만 NPU 시간을 더 씁니다.</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>FSR4: Use NPU</source>
+        <translation>FSR4: NPU 사용</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>On: the FSR 4 model runs on the Snapdragon Hexagon NPU.
+Off: spatial upscale only (no NPU run), lighter and softer. Applies immediately.</source>
+        <translation>켜기: FSR 4 모델을 Snapdragon Hexagon NPU에서 실행합니다.
+끄기: 공간 업스케일만 사용(NPU 실행 없음), 더 가볍고 부드럽습니다. 즉시 적용됩니다.</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>FSR4 NPU Performance:</source>
+        <translation>FSR4 NPU 성능:</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>The Hexagon NPU performance mode used by FSR 4.
+Burst is the fastest; Balanced and Sustained use less power and run cooler.</source>
+        <translation>FSR 4가 사용하는 Hexagon NPU 성능 모드입니다.
+버스트가 가장 빠르고, 균형과 지속 모드는 전력을 덜 쓰고 열이 적습니다.</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>720p</source>
+        <translation>720p</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>1080p</source>
+        <translation>1080p</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>1440p</source>
+        <translation>1440p</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>Burst</source>
+        <translation>버스트</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>High performance</source>
+        <translation>고성능</translation>
+    </message>
+    <message>
+        <location filename="../../src/qt_common/config/shared_translation.cpp" line="162"/>
+        <source>Sustained high performance</source>
+        <translation>지속 고성능</translation>
+    </message>
+    <message>
         <location filename="../../src/qt_common/config/shared_translation.cpp" line="149"/>
         <source>Determines how sharpened the image will look using FSR&apos;s or SGSR&apos;s dynamic contrast.</source>
         <translation>FSR 또는 SGSR의 동적 대비를 사용하여 이미지가 얼마나 선명하게 보일지 결정합니다.</translation>

@@ -19,10 +19,13 @@
 
 #include <fmt/ranges.h>
 
+#include "common/env.h"
 #include "common/logging.h"
+#include "common/lsfg_runtime.h"
 #include <ranges>
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/steady_clock.h"
 #include "common/npu_fg_settings.h"
 #include "common/snapryu_go.h"
 #include "video_core/renderer_vulkan/vk_snap_go_capture.h"
@@ -47,6 +50,12 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_surface.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+#ifdef SNAPRYU_NVN_HOST
+#include "core/nvn/nvn_layer.h"
+#include "video_core/renderer_vulkan/nvn_bridge_device.h"
+#include "video_core/renderer_vulkan/nvn_display.h"
+#include "nvnh_memory_guard.h"
+#endif
 #if SNAPRYU_DIAGNOSTICS
 #include <string_view>
 #include "common/fs/fs_util.h"
@@ -111,10 +120,14 @@ constexpr VkExtent3D CaptureImageExtent{
 
 constexpr VkFormat CaptureFormat = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
 
-// b93 frame stall log (release and diagnostic): the gap between the starts of two Composite calls, i.e. two guest
+// b93 frame stall log (gated behind DM_VK_PERF_LOG=1): the gap between the starts of two Composite calls, i.e. two guest
 // frames handed to presentation. Gaps of 50 ms or more are logged with their time (first 300, then every 50th);
 // every 10 s a summary gives the frame count and the gaps over 33/50/100 ms. Logging only; nothing else changes.
 void NoteFrameStart() {
+    static const bool on = Common::EnvBool("DM_VK_PERF_LOG", false);
+    if (!on) {
+        return;
+    }
     using Clock = std::chrono::steady_clock;
     static Clock::time_point previous{};
     static Clock::time_point window{};
@@ -278,31 +291,104 @@ try
                                             present_manager, swapchain);
 #endif
     Report();
+#ifdef SNAPRYU_NVN_HOST
+    // Last: nothing below can throw, so Detach in the destructor always matches (NVN_HOST_BRIDGE.md 4.3)
+    NvnBridge::Attach(*instance, dld.vkGetInstanceProcAddr, device, memory_allocator, scheduler,
+                      rasterizer.GetPipelineCache());
+#endif
 } catch (const vk::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
 }
 
 RendererVulkan::~RendererVulkan() {
+    present_manager.NotifyShutdown();
+    present_manager.StopThread();
+#ifdef SNAPRYU_NVN_HOST
+    if (nvn_composite_failed) {
+        // A failed composite may have recorded a copy without flushing it.
+        // Drain it while all source/output images are still alive. Never mark
+        // its tick complete or recycle an unsignalled presentation frame.
+        scheduler.RegisterOnSubmit([] {});
+        scheduler.Shutdown();
+        std::scoped_lock lock{scheduler.submit_mutex};
+        void(device.GetLogical().WaitIdle());
+    }
+    NvnDisplay::Shutdown(); // the NVN layer's presents still held go back to the game
+    NvnBridge::Detach();
+#endif
     if (go_capture) go_capture->Stop();
 #ifdef HAS_SNAPRYU_LSFG_ARM64
     arm64_lsfg.reset();
 #endif
     scheduler.RegisterOnSubmit([] {});
     // Exits used to end in an uncaught vk::Exception (abort) from a failed teardown submission.
-    scheduler.Shutdown();
-    void(device.GetLogical().WaitIdle());
+#ifdef SNAPRYU_NVN_HOST
+    if (!nvn_composite_failed)
+#endif
+        scheduler.Shutdown();
+    VkResult idle_result = VK_SUCCESS;
+    {
+        std::scoped_lock lock{scheduler.submit_mutex};
+        idle_result = device.GetLogical().WaitIdle();
+    }
+#ifdef SNAPRYU_NVN_HOST
+    NvnBridge::FinishShutdown(idle_result);
+#else
+    (void)idle_result;
+#endif
     go_capture.reset();
 }
 
 VideoCore::RendererPerformanceStats RendererVulkan::GetPerformanceStats() const {
-    const auto [used, budget] = memory_allocator.GetDeviceLocalBudget();
+    // VmaAllocator is created with VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT, so never
+    // call vmaGetHeapBudgets from the Qt UI thread (avoids both a VMA data race and 500 ms
+    // Turnip WDDM memory-budget queries on the UI timer). Return the GPU-thread cached sample.
+    vram_budget_requested.store(true, std::memory_order_relaxed);
+    const u64 used = cached_vram_used.load(std::memory_order_relaxed);
+    const u64 budget = cached_vram_budget.load(std::memory_order_relaxed);
     return {present_manager.GetPresentationCounts(), used, budget, budget != 0};
 }
 
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
+#ifdef SNAPRYU_NVN_HOST
+    if (nvnh_guard_enabled()) {
+        try {
+            if (!nvnh_memory_stopped()) CompositeImpl(framebuffers);
+            if (!nvnh_memory_stopped()) {
+                NvnDisplay::Finish(framebuffers);
+                return;
+            }
+        } catch (const vk::Exception& error) {
+            const auto result = error.GetResult();
+            if (result != VK_ERROR_OUT_OF_HOST_MEMORY && result != VK_ERROR_OUT_OF_DEVICE_MEMORY) throw;
+            // The allocator already records local policy versus raw Vulkan
+            // failure. Retain that first reason; an unclassified OOM is not
+            // evidence that vkAllocateMemory itself returned it.
+            nvnh_memory_latch(NVNH_STOP_INTERNAL, result, "Vulkan compositor allocation", 0);
+        } catch (const std::bad_alloc&) {
+            nvnh_memory_latch(NVNH_STOP_INTERNAL, 0, "Vulkan compositor host allocation", 0);
+        }
+        nvn_composite_failed = true;
+        present_manager.StopForMemoryPressure();
+        // Keep recorded-copy tickets and borrowed frames owned until shutdown.
+        // Finish/Present would incorrectly publish partially composed work.
+        nvnh_guard_notify();
+        return;
+    }
+    SCOPE_EXIT { NvnDisplay::Finish(framebuffers); };
+#endif
+    CompositeImpl(framebuffers);
+}
+
+void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> framebuffers) {
     if (present_manager.HasFailed())
         return;
+#ifdef SNAPRYU_NVN_HOST
+    if (!framebuffers.empty()) {
+        Core::NvnLayer::OnFrame(); // a game that draws before calling nvnBootstrapLoader goes to Emulation (NVN_HOST_BRIDGE.md 4.6)
+    }
+#endif
     NoteFrameStart();
 #if SNAPRYU_DIAGNOSTICS
     const auto perf_begin = std::chrono::steady_clock::now();
@@ -315,10 +401,35 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 
     RenderAppletCaptureLayer(framebuffers);
 
-    // Periodic GPU memory report (every ~1200 presented frames) to track memory growth.
-    static u64 composite_count = 0;
-    if (++composite_count % 1200 == 0) {
-        memory_allocator.LogBudget();
+    // Refresh VRAM budget for the performance overlay on the owning GPU thread at most once every
+    // 5 seconds during active LSFG (2 seconds otherwise), keeping VMA single-threaded and avoiding
+    // periodic WDDM driver stalls.
+    if (vram_budget_requested.load(std::memory_order_relaxed)) {
+        const s64 now_ns = Common::SteadyClockSignedNs();
+        const bool lsfg_live = Settings::LsfgRuntime::active.load(std::memory_order_relaxed) &&
+                               !Settings::LsfgRuntime::paused.load(std::memory_order_relaxed);
+        const s64 min_interval_ns = lsfg_live ? 5'000'000'000LL : 2'000'000'000LL;
+        if (last_vram_budget_ns == 0 || now_ns - last_vram_budget_ns >= min_interval_ns) {
+            const auto [used, budget] = memory_allocator.GetDeviceLocalBudget();
+            const s64 elapsed_ns = Common::SteadyClockSignedNs() - now_ns;
+            if (elapsed_ns >= 5'000'000) {
+                LOG_WARNING(Render_Vulkan, "GetDeviceLocalBudget took {:.2f} ms",
+                            double(elapsed_ns) / 1e6);
+            }
+            cached_vram_used.store(used, std::memory_order_relaxed);
+            cached_vram_budget.store(budget, std::memory_order_relaxed);
+            last_vram_budget_ns = now_ns;
+            vram_budget_requested.store(false, std::memory_order_relaxed);
+        }
+    }
+
+    // Periodic GPU memory report (every ~1200 presented frames) when SNAPRYU_MEM_DIAG=1.
+    static const bool mem_diag = Common::EnvBool("SNAPRYU_MEM_DIAG", false);
+    if (mem_diag) {
+        static u64 composite_count = 0;
+        if (++composite_count % 1200 == 0) {
+            memory_allocator.LogBudget();
+        }
     }
 
     const bool compact = SnapGo::IsCompactActive();
@@ -423,6 +534,11 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 #endif
 
     if (go_capture) go_capture->Single(frame, swapchain.GetImageFormat(), output_layout);
+#ifdef SNAPRYU_NVN_HOST
+    // Optional capture catches its own failures; an allocator policy stop is
+    // still terminal and must be observed before publishing this composite.
+    if (nvnh_memory_stopped()) return;
+#endif
     scheduler.Flush(*frame->render_ready);
 
     if (compact) present_manager.DiscardRenderedFrame(frame);

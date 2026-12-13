@@ -34,6 +34,9 @@
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_thread.h"
+#include "video_core/gpu_timestamp.h"
+#include "video_core/nx2.h"
+#include "video_core/pending_maps.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_manager.h"
@@ -214,7 +217,10 @@ struct GPU::Impl {
 
     void WaitForSyncOperation(const u64 fence) {
         std::unique_lock lck{sync_request_mutex};
-        sync_request_cv.wait(lck, [this, fence] { return CurrentSyncRequestFence() >= fence; });
+        sync_request_cv.wait(lck, [this, fence] {
+            return shutting_down.load(std::memory_order_relaxed) ||
+                   CurrentSyncRequestFence() >= fence;
+        });
     }
 
     /// Tick pending requests within the GPU.
@@ -232,12 +238,45 @@ struct GPU::Impl {
     }
 
     [[nodiscard]] u64 GetTicks() const {
+        if (g_nx2_ampere.load(std::memory_order_relaxed)) [[unlikely]] {
+            // Switch 2: report timestamps are nanoseconds (gpu_timestamp.h).
+            return ReadGpuTimestamp(system.CoreTiming(), true,
+                                    Settings::values.gpu_clock.GetValue(),
+                                    ampere_anchor.load(std::memory_order_relaxed));
+        }
         const u64 gpu_tick = system.CoreTiming().GetGPUTicks();
         return gpu_tick / GpuClockMultiplier(Settings::values.gpu_clock.GetValue());
     }
 
     void RendererFrameEndNotify() {
+        if (g_nx2_ampere.load(std::memory_order_relaxed)) [[unlikely]] {
+            ampere_anchor.store(
+                AmpereAnchor::At(static_cast<u64>(system.CoreTiming().GetGlobalTimeNs().count()),
+                                 Settings::values.gpu_clock.GetValue()),
+                std::memory_order_relaxed);
+        }
         system.GetPerfStats().EndGameFrame();
+    }
+
+    // Switch 2 (nx2 services, nvhost_as_gpu): queued without waiting, also with synchronous GPU.
+    // Callers hold locks the GPU thread may take when earlier work writes into a lazily backed
+    // sparse region.
+    void RunInOrder(std::function<void()>&& func) {
+        gpu_thread.Run(std::move(func), true);
+    }
+
+    void MapInOrder(GPUVAddr gpu_addr, u64 size, std::function<void()>&& func) {
+        const u64 id = pending_maps.Add(gpu_addr, size);
+        gpu_thread.Run(
+            [this, id, func = std::move(func)] {
+                func();
+                pending_maps.Remove(id);
+            },
+            true, true);
+    }
+
+    bool IsMapPending(GPUVAddr gpu_addr, u64 size) const {
+        return pending_maps.Overlaps(gpu_addr, size);
     }
 
     /// Performs any additional setup necessary in order to begin GPU emulation.
@@ -250,9 +289,15 @@ struct GPU::Impl {
     }
 
     void NotifyShutdown() {
-        std::unique_lock lk{sync_mutex};
-        shutting_down.store(true, std::memory_order::relaxed);
+        {
+            std::unique_lock lk{sync_mutex};
+            shutting_down.store(true, std::memory_order::relaxed);
+        }
         sync_cv.notify_all();
+        sync_request_cv.notify_all();
+        if (renderer) {
+            renderer->NotifyShutdown();
+        }
     }
 
     /// Obtain the CPU Context
@@ -485,6 +530,8 @@ struct GPU::Impl {
 
     std::list<std::function<void()>> sync_requests;
     std::atomic<u64> current_sync_fence{};
+    std::atomic<AmpereAnchor> ampere_anchor{};
+    VideoCommon::PendingMaps pending_maps;
     u64 last_sync_fence{};
     std::mutex sync_request_mutex;
     std::condition_variable sync_request_cv;
@@ -634,6 +681,26 @@ bool GPU::IsAsync() const {
     return impl->is_async;
 }
 
+bool GPU::HasSuspendedChannels() const {
+    return impl->scheduler.HasPendingChannelsAnyThread();
+}
+
+u64 GPU::RunOnGpuThread(std::function<void()>&& action) {
+    return impl->RequestSyncOperation(std::move(action));
+}
+
+void GPU::RunInOrder(std::function<void()>&& func) {
+    impl->RunInOrder(std::move(func));
+}
+
+void GPU::MapInOrder(GPUVAddr gpu_addr, u64 size, std::function<void()>&& func) {
+    impl->MapInOrder(gpu_addr, size, std::move(func));
+}
+
+bool GPU::IsMapPending(GPUVAddr gpu_addr, u64 size) const {
+    return impl->IsMapPending(gpu_addr, size);
+}
+
 bool GPU::UseNvdec() const {
     return impl->use_nvdec;
 }
@@ -683,3 +750,12 @@ void GPU::FlushAndInvalidateRegion(DAddr addr, u64 size) {
 }
 
 } // namespace Tegra
+
+namespace VideoCore {
+
+bool MayHoldGpuWrites(DAddr addr, u64 size) {
+    return !Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
+           Tegra::Nx2MayBeGpuWritten(addr, size);
+}
+
+} // namespace VideoCore

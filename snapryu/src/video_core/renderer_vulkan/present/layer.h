@@ -13,6 +13,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
+#include "video_core/renderer_vulkan/present/fsr4_npu.h"
 #include "video_core/renderer_vulkan/present/sgsr.h"
 #include "video_core/renderer_vulkan/present/fxaa.h"
 #include "video_core/renderer_vulkan/present/smaa.h"
@@ -49,7 +50,7 @@ public:
     explicit Layer(const Device& device, MemoryAllocator& memory_allocator, Scheduler& scheduler,
                    Tegra::MaxwellDeviceMemoryManager& device_memory, size_t image_count,
                    VkExtent2D output_size, VkDescriptorSetLayout layout,
-                   const PresentFilters& filters);
+                   const PresentFilters& filters, std::shared_ptr<Fsr4Npu>& fsr4_state);
     ~Layer();
 
     void ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
@@ -58,13 +59,18 @@ public:
                        const Tegra::FramebufferConfig& framebuffer,
                        const Layout::FramebufferLayout& layout);
 
+    // bak103: FSR4 runs on the game's base layer only (BlitScreen::DrawToFrame picks it). FSR4's output
+    // is opaque (RCAS writes alpha 1), so on an overlay it covered the whole screen with black.
+    void SetFsr4Allowed(bool allowed) noexcept { fsr4_allowed = allowed; }
+
 private:
     void CreateDescriptorPool(const Device& device);
     void CreateDescriptorSets(const Device& device, VkDescriptorSetLayout layout);
     void CreateStagingBuffer(const Device& device, const Tegra::FramebufferConfig& framebuffer);
     void CreateRawImages(const Device& device, const Tegra::FramebufferConfig& framebuffer);
 
-    void RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer);
+    void RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer,
+                          bool need_raw_images);
     void SetAntiAliasPass(const Device& device);
     void ReleaseRawImages();
 
@@ -90,11 +96,18 @@ private:
     std::vector<vk::ImageView> raw_image_views{};
     u32 raw_width{};
     u32 raw_height{};
+    bool raw_size_known{};
     Service::android::PixelFormat pixel_format{};
 
     Settings::AntiAliasing anti_alias_setting{};
     std::variant<std::monostate, FXAA, SMAA> anti_alias{};
     std::variant<std::monostate, SGSR, FSR> sr_filter{};
+    // FSR4: the owning BlitScreen's single state (null when this layer does not run FSR4).
+    std::shared_ptr<Fsr4Npu>* fsr4_state{};
+    bool fsr4_allowed{true};
+    // bak115: FSR1 for frames whose source is larger than FSR4's model input (FSR4 would have to shrink it first)
+    std::optional<FSR> fsr4_fallback{};
+    int fsr4_fallback_state{-1};   // bak116: the last frame's choice, logged on change: bit 0 FSR1 used, bit 1 the setting on
     std::vector<u64> resource_ticks{};
 };
 

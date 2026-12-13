@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -59,6 +58,12 @@ public:
      * @return Result code.
      */
     Result SetInManager(BufferEventFunc buffer_func);
+
+    /**
+     * Unregister a manager before it is destroyed. Waits for any callback to it in progress, so the
+     * thread never calls into a destroyed manager (services shut down before the audio core).
+     */
+    void ClearManager(Event::Type type);
 
     /**
      * Set an event to signalled, and signal the thread.

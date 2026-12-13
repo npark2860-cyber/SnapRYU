@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <type_traits>
@@ -98,6 +99,11 @@ public:
     bool UsesExtendedDynamicState() const noexcept {
         return key.state.extended_dynamic_state != 0;
     }
+
+    /// Switch 2 task/mesh pipeline: drawn with vkCmdDrawMeshTasksEXT.
+    [[nodiscard]] bool IsMeshPipeline() const noexcept {
+        return stage_infos[0].is_task || stage_infos[0].is_mesh;
+    }
     GraphicsPipeline& operator=(GraphicsPipeline&&) noexcept = delete;
     GraphicsPipeline(GraphicsPipeline&&) noexcept = delete;
 
@@ -117,6 +123,11 @@ public:
         const auto it{std::find(transition_keys.begin(), transition_keys.end(), current_key)};
         return it != transition_keys.end() ? transitions[std::distance(transition_keys.begin(), it)]
                                            : nullptr;
+    }
+
+    bool NvnWaitForBuild() {
+        std::unique_lock lock{build_mutex};
+        return build_condvar.wait_for(lock, std::chrono::seconds{10}, [this] { return IsBuilt(); });
     }
 
     [[nodiscard]] bool IsBuilt() const noexcept {
@@ -146,9 +157,46 @@ private:
                        const RenderAreaPushConstant& render_are,
                        std::span<const VideoCommon::ImageViewInOut> fragment_barrier_views);
 
-    void MakePipeline(VkRenderPass render_pass);
+    void MakePipeline(VkRenderPass render_pass, bool quick = false);
+    void NvnReleaseModules();
 
 public:
+    // NVN path (video_core/nvn, SnapRYU_UT docs/lane_b/SHADER_EDEN_B.md B4b): the replay binds
+    // this pipeline on its own command buffer and fills set 0 in this layout's order
+    // (DescriptorLayoutBuilder: per stage uniform, storage, texture buffers, image buffers,
+    // textures, images). It never calls Configure. The pipeline handle is null until IsBuilt().
+    VkPipeline NvnQuickPipeline();
+    [[nodiscard]] VkPipeline NvnPipeline() const noexcept {
+        return *pipeline;
+    }
+    [[nodiscard]] VkPipelineLayout NvnPipelineLayout() const noexcept {
+        return *pipeline_layout;
+    }
+    [[nodiscard]] VkDescriptorSetLayout NvnSetLayout() const noexcept {
+        return *descriptor_set_layout;
+    }
+    [[nodiscard]] VkDescriptorUpdateTemplate NvnUpdateTemplate() const noexcept {
+        return *descriptor_update_template;
+    }
+    [[nodiscard]] bool NvnUsesPushDescriptor() const noexcept {
+        return uses_push_descriptor;
+    }
+    [[nodiscard]] bool NvnUsesDescriptorBuffer() const noexcept {
+        return uses_descriptor_buffer;
+    }
+    [[nodiscard]] const DescriptorBufferLayout& NvnDescriptorBufferLayout() const noexcept {
+        return descriptor_buffer_layout;
+    }
+    [[nodiscard]] const std::array<Shader::Info, NUM_STAGES>& NvnStageInfos() const noexcept {
+        return stage_infos;
+    }
+    [[nodiscard]] u32 NvnNumDescriptorEntries() const noexcept {
+        return num_descriptor_entries;
+    }
+    [[nodiscard]] const GraphicsPipelineCacheKey& NvnKey() const noexcept {
+        return key;
+    }
+
     /// Guest shader hashes (VA, VB, TC, TE, GS, FS) for diagnostics.
     [[nodiscard]] const std::array<u64, 6>& ShaderHashes() const noexcept {
         return key.unique_hashes;
@@ -205,6 +253,11 @@ private:
     vk::PipelineLayout pipeline_layout;
     vk::DescriptorUpdateTemplate descriptor_update_template;
     vk::Pipeline pipeline;
+    vk::Pipeline quick_pipeline;
+    std::mutex quick_mutex;
+    bool quick_failed{};
+    bool modules_gone{};
+    RenderPassCache* render_pass_cache_ptr{};
 
     DescriptorBufferLayout descriptor_buffer_layout;
     std::vector<DescriptorUpdateEntry> last_descriptor_payload;

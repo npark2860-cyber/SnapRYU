@@ -4,7 +4,13 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -446,6 +452,17 @@ void BSD::Read(HLERequestContext& ctx) {
     IPC::RequestParser rp{ctx};
     const s32 fd = rp.Pop<s32>();
 
+    if (fd >= 0 && fd < static_cast<s32>(MAX_FD) && file_descriptors[fd] && file_descriptors[fd]->event && !file_descriptors[fd]->socket) {
+        std::vector<u8> out(ctx.GetWriteBufferSize());
+        const auto [ret, err] = EventFdRead(*file_descriptors[fd]->event, file_descriptors[fd]->flags, out);
+        if (ret > 0) ctx.WriteBuffer(out.data(), static_cast<size_t>(ret));
+        IPC::ResponseBuilder rb{ctx, 4};
+        rb.Push(ResultSuccess);
+        rb.Push<s32>(ret);
+        rb.PushEnum(err);
+        return;
+    }
+
     LOG_WARNING(Service, "(STUBBED) called. fd={} len={}", fd, ctx.GetWriteBufferSize());
 
     IPC::ResponseBuilder rb{ctx, 4};
@@ -510,9 +527,151 @@ void BSD::EventFd(HLERequestContext& ctx) {
     const u64 initval = rp.Pop<u64>();
     const u32 flags = rp.Pop<u32>();
 
-    LOG_WARNING(Service, "(STUBBED) called. initval={}, flags={}", initval, flags);
+    // Real EventFd descriptor so nn.npln.GrpcDispatcher does not spin-poll on invalid fd 0 (SNAPRYU_EVENTFD=0 restores old stub).
+    static const bool on = [] {
+        const char* e = std::getenv("SNAPRYU_EVENTFD");
+        const bool v = !(e && *e == '0');
+        LOG_INFO(Service, "eventfd: {} (SNAPRYU_EVENTFD=0 is the old stub)", v ? "real descriptors" : "stub");
+        return v;
+    }();
+    if (!on) {
+        LOG_WARNING(Service, "(STUBBED) called. initval={}, flags={}", initval, flags);
+        BuildErrnoResponse(ctx, Errno::SUCCESS);
+        return;
+    }
+    const s32 fd = FindFreeFileDescriptorHandle();
+    if (fd < 0) {
+        LOG_ERROR(Service, "eventfd: no free descriptor");
+        IPC::ResponseBuilder rb{ctx, 4};
+        rb.Push(ResultSuccess);
+        rb.Push<s32>(-1);
+        rb.PushEnum(Errno::MFILE);
+        return;
+    }
+    auto e = std::make_shared<EventFdState>();
+    e->counter = initval;
+    e->semaphore = (flags & 1) != 0;   // EFD_SEMAPHORE
+    e->nonblock = (flags & 4) != 0;    // EFD_NONBLOCK (libnx)
+    file_descriptors[fd] = FileDescriptor{.socket = nullptr, .flags = 0, .is_connection_based = false, .event = e};
+    LOG_INFO(Service, "eventfd: fd={} initval={} flags={:#x}", fd, initval, flags);
+    IPC::ResponseBuilder rb{ctx, 4};
+    rb.Push(ResultSuccess);
+    rb.Push<s32>(fd);
+    rb.PushEnum(Errno::SUCCESS);
+}
 
-    BuildErrnoResponse(ctx, Errno::SUCCESS);
+std::pair<s32, Errno> BSD::EventFdRead(EventFdState& e, s32 fd_flags, std::vector<u8>& out) {
+    if (out.size() < sizeof(u64)) {
+        return {-1, Errno::INVAL};
+    }
+    std::lock_guard lk{e.m};
+    if (e.counter == 0) {
+        (void)fd_flags;
+        return {-1, Errno::AGAIN};
+    }
+    const u64 v = e.semaphore ? 1 : e.counter;
+    e.counter -= v;
+    std::memcpy(out.data(), &v, sizeof v);
+    return {static_cast<s32>(sizeof v), Errno::SUCCESS};
+}
+
+std::pair<s32, Errno> BSD::EventFdWrite(EventFdState& e, std::span<const u8> in) {
+    if (in.size() < sizeof(u64)) {
+        return {-1, Errno::INVAL};
+    }
+    u64 v;
+    std::memcpy(&v, in.data(), sizeof v);
+    {
+        std::lock_guard lk{e.m};
+        e.counter += v;
+    }
+    e.cv.notify_all();
+    return {static_cast<s32>(sizeof v), Errno::SUCCESS};
+}
+
+std::pair<s32, Errno> BSD::EventFdPoll(std::vector<u8>& write_buffer, std::vector<PollFD>& fds, s32 timeout) {
+    static std::atomic<u64> polls{0}, waits{0}, ready_now{0};
+    const auto start = std::chrono::steady_clock::now();
+    std::shared_ptr<EventFdState> first;
+    for (const PollFD& p : fds) {
+        if (p.fd >= 0 && p.fd < static_cast<s32>(MAX_FD) && file_descriptors[p.fd] && file_descriptors[p.fd]->event) {
+            first = file_descriptors[p.fd]->event;
+            break;
+        }
+    }
+    s32 count = 0;
+    bool waited = false;
+    for (;;) {
+        count = 0;
+        std::vector<Network::PollFD> host;
+        std::vector<size_t> host_at;
+        for (size_t i = 0; i < fds.size(); ++i) {
+            PollFD& p = fds[i];
+            p.revents = PollEvents{};
+            if (p.fd < 0 || p.fd >= static_cast<s32>(MAX_FD) || !file_descriptors[p.fd]) {
+                p.revents = PollEvents::Nval;
+                ++count;
+                continue;
+            }
+            const FileDescriptor& d = *file_descriptors[p.fd];
+            if (d.event) {
+                std::lock_guard lk{d.event->m};
+                if (d.event->counter != 0 && True(p.events & (PollEvents::In | PollEvents::RdNorm))) {
+                    p.revents |= p.events & (PollEvents::In | PollEvents::RdNorm);
+                }
+                if (True(p.events & PollEvents::Out)) {
+                    p.revents |= PollEvents::Out;
+                }
+                if (True(p.revents)) {
+                    ++count;
+                }
+                continue;
+            }
+            if (!d.socket) {
+                p.revents = PollEvents::Nval;
+                ++count;
+                continue;
+            }
+            Network::PollFD h;
+            h.socket = d.socket.get();
+            h.events = Translate(p.events);
+            h.revents = Network::PollEvents{};
+            host.push_back(h);
+            host_at.push_back(i);
+        }
+        if (!host.empty()) {
+            (void)Network::Poll(host, 0);
+            for (size_t j = 0; j < host.size(); ++j) {
+                fds[host_at[j]].revents = Translate(host[j].revents);
+                if (True(fds[host_at[j]].revents)) {
+                    ++count;
+                }
+            }
+        }
+        if (count > 0 || timeout == 0) {
+            break;
+        }
+        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (timeout > 0 && spent >= timeout) {
+            break;
+        }
+        const auto slice = std::chrono::milliseconds(timeout > 0 ? std::min<s64>(2, timeout - spent) : 2);
+        waited = true;
+        if (first) {
+            std::unique_lock lk{first->m};
+            first->cv.wait_for(lk, slice, [&] { return first->counter != 0; });
+        } else {
+            std::this_thread::sleep_for(slice);
+        }
+    }
+    std::memcpy(write_buffer.data(), fds.data(), fds.size() * sizeof(PollFD));
+    const u64 n = ++polls;
+    if (waited) ++waits;
+    if (count > 0 && !waited) ++ready_now;
+    if (n <= 2 || n % 2000 == 0) {
+        LOG_INFO(Service, "eventfd: {} polls with an eventfd, {} waited (timeout {} ms this one), {} ready at once", n, waits.load(), timeout, ready_now.load());
+    }
+    return {count, Errno::SUCCESS};
 }
 
 template <typename Work>
@@ -580,6 +739,12 @@ std::pair<s32, Errno> BSD::PollImpl(std::vector<u8>& write_buffer, std::span<con
 
     std::vector<PollFD> fds(nfds);
     std::memcpy(fds.data(), read_buffer.data(), nfds * sizeof(PollFD));
+    for (const PollFD& p : fds) {
+        if (p.fd >= 0 && p.fd < static_cast<s32>(MAX_FD) && file_descriptors[p.fd] && file_descriptors[p.fd]->event) {
+            if (timeout < -1) return {-1, Errno::INVAL};
+            return EventFdPoll(write_buffer, fds, timeout);
+        }
+    }
 
     if (timeout >= 0) {
         const s64 seconds = timeout / 1000;
@@ -757,6 +922,11 @@ std::pair<s32, Errno> BSD::FcntlImpl(s32 fd, FcntlCmd cmd, s32 arg) {
     if (!IsFileDescriptorValid(fd)) {
         return {-1, Errno::BADF};
     }
+    if (file_descriptors[fd]->event && !file_descriptors[fd]->socket) {
+        if (cmd == FcntlCmd::GETFL) return {file_descriptors[fd]->flags, Errno::SUCCESS};
+        if (cmd == FcntlCmd::SETFL) { file_descriptors[fd]->flags = arg; return {0, Errno::SUCCESS}; }
+        return {-1, Errno::INVAL};
+    }
     if (!file_descriptors[fd]->socket) {
         LOG_WARNING(Service, "Uninitialized socket");
         return {-1, Errno::BADF};
@@ -888,6 +1058,12 @@ std::pair<s32, Errno> BSD::RecvImpl(s32 fd, u32 flags, std::vector<u8>& message)
     if (!IsFileDescriptorValid(fd)) {
         return {-1, Errno::BADF};
     }
+    if (file_descriptors[fd]->event && !file_descriptors[fd]->socket) {
+        return EventFdRead(*file_descriptors[fd]->event, file_descriptors[fd]->flags, message);
+    }
+    if (!file_descriptors[fd]->socket) {
+        return {-1, Errno::BADF};
+    }
 
     FileDescriptor& descriptor = *file_descriptors[fd];
 
@@ -962,6 +1138,9 @@ std::pair<s32, Errno> BSD::SendImpl(s32 fd, u32 flags, std::span<const u8> messa
     if (!IsFileDescriptorValid(fd)) {
         return {-1, Errno::BADF};
     }
+    if (file_descriptors[fd]->event && !file_descriptors[fd]->socket) {
+        return EventFdWrite(*file_descriptors[fd]->event, message);
+    }
     if (!file_descriptors[fd]->socket) {
         LOG_WARNING(Service, "Uninitialized socket");
         return {-1, Errno::BADF};
@@ -995,6 +1174,11 @@ Errno BSD::CloseImpl(s32 fd) {
     if (!IsFileDescriptorValid(fd)) {
         return Errno::BADF;
     }
+    if (file_descriptors[fd]->event && !file_descriptors[fd]->socket) {
+        LOG_INFO(Service, "eventfd: close fd={}", fd);
+        file_descriptors[fd].reset();
+        return Errno::SUCCESS;
+    }
     if (!file_descriptors[fd]->socket) {
         LOG_WARNING(Service, "Uninitialized socket");
         return Errno::BADF;
@@ -1026,6 +1210,7 @@ std::variant<s32, Errno> BSD::DuplicateSocketImpl(s32 fd) {
         .socket = file_descriptors[fd]->socket,
         .flags = file_descriptors[fd]->flags,
         .is_connection_based = file_descriptors[fd]->is_connection_based,
+        .event = file_descriptors[fd]->event,
     };
     return new_fd;
 }
@@ -1076,7 +1261,9 @@ void BSD::OnProxyPacketReceived(const Network::ProxyPacket& packet) {
             continue;
         }
         FileDescriptor& descriptor = *optional_descriptor;
-        descriptor.socket.get()->HandleProxyPacket(packet);
+        if (descriptor.socket) {
+            descriptor.socket->HandleProxyPacket(packet);
+        }
     }
 }
 

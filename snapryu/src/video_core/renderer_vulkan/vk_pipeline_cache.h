@@ -8,9 +8,12 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <type_traits>
 #include <ankerl/unordered_dense.h>
 #include <vector>
@@ -101,6 +104,16 @@ struct ShaderPools {
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_block{32};
 };
 
+// bak86: a store a compute shader made on its dispatch's first invocation only, moved to the host (vk_pipeline_cache.cpp FirstStorePass): before each dispatch the
+// host writes value at the 64-bit address in constant buffer cbuf_index at cbuf_offset, plus byte_offset
+struct NvnFirstStore {
+    u32 cbuf_index;
+    u32 cbuf_offset;
+    u32 byte_offset;
+    u32 value;
+};
+[[nodiscard]] std::vector<NvnFirstStore> NvnFirstStoresOf(const ComputePipeline* pipeline);
+
 class PipelineCache : public VideoCommon::ShaderCache {
 public:
     explicit PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_, const Device& device,
@@ -109,14 +122,36 @@ public:
                            DescriptorBufferRing& descriptor_buffer_ring,
                            RenderPassCache& render_pass_cache, BufferCache& buffer_cache,
                            TextureCache& texture_cache, VideoCore::ShaderNotify& shader_notify_);
+    void TickNvnDriverCache();
     ~PipelineCache();
 
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipeline();
+    [[nodiscard]] const std::array<u64, 6>& CurrentGraphicsShaderHashes() const noexcept {
+        return graphics_key.unique_hashes;
+    }
 
     [[nodiscard]] ComputePipeline* CurrentComputePipeline();
 
     void LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                            const VideoCore::DiskResourceLoadCallback& callback);
+
+    // NVN path (video_core/nvn, SnapRYU_UT docs/lane_b/SHADER_EDEN_B.md): the Eden pipeline for
+    // NVN shader environments, made by the same translation from the same key as on the Maxwell
+    // path and recorded in the same vulkan.bin. envs: the present stages in program order (as
+    // CreateGraphicsPipeline consumes them), each already sized (GenericEnvironment::Analyze).
+    // Called from the NVN replay thread; a game never runs the NVN and Maxwell paths together.
+    [[nodiscard]] GraphicsPipeline* NvnGraphicsPipeline(
+        const GraphicsPipelineCacheKey& key, std::span<VideoCommon::GenericEnvironment* const> envs);
+    // bak85: the translation settings the NVN path's pipelines are made with (nvn_shader_bridge.cpp nvn_eden_dump_ir)
+    [[nodiscard]] const Shader::HostTranslateInfo& NvnHostInfo() const noexcept { return host_info; }
+    [[nodiscard]] ComputePipeline* NvnComputePipeline(const ComputePipelineCacheKey& key,
+                                                      VideoCommon::GenericEnvironment& env);
+    [[nodiscard]] const Shader::Profile& NvnProfile() const noexcept {
+        return profile;
+    }
+    [[nodiscard]] const DynamicFeatures& NvnDynamicFeatures() const noexcept {
+        return dynamic_features;
+    }
 
 private:
     void ReportCacheUsage(const char* phase) const;
@@ -141,7 +176,8 @@ private:
                                                            PipelineStatistics* statistics,
                                                            bool build_in_parallel);
 
-    void SerializeVulkanPipelineCache(const std::filesystem::path& filename,
+    void QueueNvnRecipe(std::span<const char> key, std::span<const VideoCommon::GenericEnvironment* const> envs);
+    bool SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                       const vk::PipelineCache& pipeline_cache, u32 cache_version);
 
     vk::PipelineCache LoadVulkanPipelineCache(const std::filesystem::path& filename,
@@ -166,6 +202,8 @@ private:
     ankerl::unordered_dense::map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
 
     ShaderPools main_pools;
+    ShaderPools nvn_pools;          // NVN path: its translations, under nvn_mutex
+    std::mutex nvn_mutex;
 
     Shader::Profile profile;
     Shader::HostTranslateInfo host_info;
@@ -182,6 +220,13 @@ private:
     std::atomic<u64> disk_shader_environments{};
     std::atomic<u64> runtime_graphics_requests{};
     std::atomic<u64> runtime_compute_requests{};
+    std::atomic<u64> nvn_graphics_requests{};
+    std::atomic<u64> nvn_compute_requests{};
+    std::atomic<u64> nvn_unserializable_recipes{};
+    u64 observed_nvn_builds{};
+    std::atomic<u64> checkpoint_nvn_builds{};
+    std::chrono::steady_clock::time_point last_nvn_build{}, last_checkpoint{};
+    std::atomic_bool checkpoint_pending{};
     u64 driver_cache_bytes_supplied{};
 
     Common::ThreadWorker workers;

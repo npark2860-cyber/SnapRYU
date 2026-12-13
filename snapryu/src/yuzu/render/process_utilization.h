@@ -18,6 +18,9 @@ struct ProcessUtilizationSnapshot {
     std::int64_t ram_bytes = -1;
 };
 
+// Installed physical memory, or -1 when unknown.
+[[nodiscard]] std::int64_t TotalPhysicalMemoryBytes();
+
 // Process-lifetime worker: closing/hiding an overlay never joins a PDH call on the UI thread.
 // Sampling sleeps while there are no visible overlays. All OS counters belong to the worker.
 class ProcessUtilization {

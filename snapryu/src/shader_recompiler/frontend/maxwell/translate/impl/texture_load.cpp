@@ -1,91 +1,33 @@
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "shader_recompiler/frontend/ir/modifiers.h"
-#include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
+#include "shader_recompiler/frontend/maxwell/translate/impl/texture_operand.h"
 
 namespace Shader::Maxwell {
 namespace {
 
-enum class TextureType : u64 {
-    _1D,
-    ARRAY_1D,
-    _2D,
-    ARRAY_2D,
-    _3D,
-    ARRAY_3D,
-    CUBE,
-    ARRAY_CUBE,
-};
-
-Shader::TextureType GetType(TextureType type) {
-    switch (type) {
-    case TextureType::_1D:
-        return Shader::TextureType::Color1D;
-    case TextureType::ARRAY_1D:
-        return Shader::TextureType::ColorArray1D;
-    case TextureType::_2D:
-        return Shader::TextureType::Color2D;
-    case TextureType::ARRAY_2D:
-        return Shader::TextureType::ColorArray2D;
-    case TextureType::_3D:
-        return Shader::TextureType::Color3D;
-    case TextureType::ARRAY_3D:
-        throw NotImplementedException("3D array texture type");
-    case TextureType::CUBE:
-        return Shader::TextureType::ColorCube;
-    case TextureType::ARRAY_CUBE:
-        return Shader::TextureType::ColorArrayCube;
-    }
-    throw NotImplementedException("Invalid texture type {}", type);
-}
-
-IR::Value MakeCoords(TranslatorVisitor& v, IR::Reg reg, TextureType type) {
+IR::Value MakeCoords(TranslatorVisitor& v, IR::Reg reg, TextureDim type) {
     const auto read_array{
         [&]() -> IR::U32 { return v.ir.BitFieldExtract(v.X(reg), v.ir.Imm32(0), v.ir.Imm32(16)); }};
     switch (type) {
-    case TextureType::_1D:
+    case TextureDim::D1:
         return v.X(reg);
-    case TextureType::ARRAY_1D:
+    case TextureDim::D1Array:
         return v.ir.CompositeConstruct(v.X(reg + 1), read_array());
-    case TextureType::_2D:
+    case TextureDim::D2:
         return v.ir.CompositeConstruct(v.X(reg), v.X(reg + 1));
-    case TextureType::ARRAY_2D:
+    case TextureDim::D2Array:
         return v.ir.CompositeConstruct(v.X(reg + 1), v.X(reg + 2), read_array());
-    case TextureType::_3D:
+    case TextureDim::D3:
         return v.ir.CompositeConstruct(v.X(reg), v.X(reg + 1), v.X(reg + 2));
-    case TextureType::ARRAY_3D:
+    case TextureDim::D3Array:
         throw NotImplementedException("3D array texture type");
-    case TextureType::CUBE:
+    case TextureDim::Cube:
         return v.ir.CompositeConstruct(v.X(reg), v.X(reg + 1), v.X(reg + 2));
-    case TextureType::ARRAY_CUBE:
+    case TextureDim::CubeArray:
         return v.ir.CompositeConstruct(v.X(reg + 1), v.X(reg + 2), v.X(reg + 3), read_array());
-    }
-    throw NotImplementedException("Invalid texture type {}", type);
-}
-
-IR::Value MakeOffset(TranslatorVisitor& v, IR::Reg& reg, TextureType type) {
-    const IR::U32 value{v.X(reg++)};
-    switch (type) {
-    case TextureType::_1D:
-    case TextureType::ARRAY_1D:
-        return v.ir.BitFieldExtract(value, v.ir.Imm32(0), v.ir.Imm32(4), true);
-    case TextureType::_2D:
-    case TextureType::ARRAY_2D:
-        return v.ir.CompositeConstruct(
-            v.ir.BitFieldExtract(value, v.ir.Imm32(0), v.ir.Imm32(4), true),
-            v.ir.BitFieldExtract(value, v.ir.Imm32(4), v.ir.Imm32(4), true));
-    case TextureType::_3D:
-    case TextureType::ARRAY_3D:
-        return v.ir.CompositeConstruct(
-            v.ir.BitFieldExtract(value, v.ir.Imm32(0), v.ir.Imm32(4), true),
-            v.ir.BitFieldExtract(value, v.ir.Imm32(4), v.ir.Imm32(4), true),
-            v.ir.BitFieldExtract(value, v.ir.Imm32(8), v.ir.Imm32(4), true));
-    case TextureType::CUBE:
-    case TextureType::ARRAY_CUBE:
-        throw NotImplementedException("Illegal offset on CUBE sample");
     }
     throw NotImplementedException("Invalid texture type {}", type);
 }
@@ -102,7 +44,7 @@ void Impl(TranslatorVisitor& v, u64 insn, bool is_bindless) {
         BitField<0, 8, IR::Reg> dest_reg;
         BitField<8, 8, IR::Reg> coord_reg;
         BitField<20, 8, IR::Reg> meta_reg;
-        BitField<28, 3, TextureType> type;
+        BitField<28, 3, TextureDim> type;
         BitField<31, 4, u64> mask;
         BitField<36, 13, u64> cbuf_offset;
     } const tld{insn};
@@ -125,7 +67,7 @@ void Impl(TranslatorVisitor& v, u64 insn, bool is_bindless) {
         lod = v.ir.Imm32(0U);
     }
     if (tld.aoffi != 0) {
-        offset = MakeOffset(v, meta_reg, tld.type);
+        offset = ReadPackedTextureOffset(v, meta_reg, tld.type);
     }
     if (tld.multisample != 0) {
         multisample = v.X(meta_reg++);
@@ -134,7 +76,7 @@ void Impl(TranslatorVisitor& v, u64 insn, bool is_bindless) {
         throw NotImplementedException("TLD.CL - CLAMP is not implemented");
     }
     IR::TextureInstInfo info{};
-    info.type.Assign(GetType(tld.type));
+    info.type.Assign(DecodeTextureType(tld.type));
     const IR::Value sample{v.ir.ImageFetch(handle, coords, offset, lod, multisample, info)};
 
     IR::Reg dest_reg{tld.dest_reg};

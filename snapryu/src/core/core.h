@@ -6,11 +6,14 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -115,6 +118,17 @@ class RenderdocAPI;
 
 namespace Core {
 
+/// Frames the guest has presented (Switch 2 vi2 present calls).
+extern std::atomic<u64> g_nx2_present_count;
+/// bak129 (12-07, log only): the nx2:vi2 vsync timer (nx2_gsv.h StartVsyncTimer). [0] fires, [1] fires that found the game's
+/// vsync event still signaled (the game had not taken the one before: two vsyncs became one), [2] fires more than 4 ms late,
+/// [3] lateness summed in microseconds. Read by nvn_display.cpp's bak126 freeze lines.
+extern std::array<std::atomic<u64>, 4> g_b129_vsync;
+/// Steady-clock time of each guest present, by present count; written only while
+/// g_nx2_present_time_services is nonzero (no such service in SnapRYU).
+extern std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns;
+extern std::atomic<u32> g_nx2_present_time_services;
+
 class CpuManager;
 class Debugger;
 class DeviceMemory;
@@ -128,6 +142,10 @@ struct PerfStatsResults;
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
                                          const std::string& path);
+
+/// The id of the Switch 2 program in a game file, or nothing for any other program.
+std::optional<u64> FindSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
+                                      std::size_t program_index);
 
 /// Enumeration representing the return values of the System Initialize and Load process.
 enum class SystemResultStatus : u32 {

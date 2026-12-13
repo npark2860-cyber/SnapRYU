@@ -7,10 +7,12 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "core/arm/arm_interface.h"
 
@@ -51,7 +53,7 @@ public:
     void LogBacktrace(KernelCore& kernel);
 
     // Wait for an interrupt.
-    void Idle();
+    void Idle(KernelCore& kernel);
 
     // Interrupt this core.
     void Interrupt();
@@ -79,6 +81,15 @@ private:
     std::atomic<u64> m_interrupt_requested{};
     std::atomic<u64> m_interrupt_accepted{};
     bool m_is_single_core{};
+
+    std::chrono::nanoseconds m_idle_poll{};
+    // EDEN_NX2_IDLE_STATS: when Interrupt last ran, and this core's idle periods since m_stats_start.
+    std::atomic<std::chrono::steady_clock::rep> m_interrupt_time{};
+    std::chrono::steady_clock::time_point m_stats_start{};
+    u64 m_stats_idles{};
+    u64 m_stats_polled{};
+    std::chrono::nanoseconds m_stats_poll_sum{};
+    std::vector<std::chrono::nanoseconds> m_stats_blocked_wakes;
 };
 
 } // namespace Kernel

@@ -37,6 +37,7 @@
 #include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/logging.h"
 
 namespace VideoCommon::DrawPop {
@@ -94,15 +95,10 @@ struct State {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 };
 
-inline bool EnvOn(const char* name) {
-    const char* const value = std::getenv(name);
-    return value != nullptr && value[0] == '1' && value[1] == '\0';
-}
-
 inline State& Get() {
     static State state;
     [[maybe_unused]] static const bool ready = [](State& s) {
-        s.record = EnvOn("EDEN_DRAW_POP");
+        s.record = Common::EnvBool("EDEN_DRAW_POP", false);
         LOG_WARNING(Render_Vulkan,
                     "DRAW_POP ready b78 record={} ring={} max_keys={} short={} steady={} "
                     "steady_permille={}",

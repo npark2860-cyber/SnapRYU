@@ -7,6 +7,7 @@
 #include "core/file_sys/errors.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/fsp/fs_i_file.h"
+#include "core/s49_probe.h"
 
 namespace Service::FileSystem {
 
@@ -34,8 +35,12 @@ Result IFile::Read(
               size);
 
     // Read the data from the Storage backend
-    R_RETURN(
-        backend->Read(reinterpret_cast<size_t*>(out_size.Get()), offset, out_buffer.data(), size));
+    const uint64_t s49_t0 = S49::On() ? S49::Now() : 0;   // s49: fs read time and size
+    const Result s49_r =
+        backend->Read(reinterpret_cast<size_t*>(out_size.Get()), offset, out_buffer.data(), size);
+    if (s49_t0)
+        S49::FsDone(true, static_cast<uint64_t>(size), s49_t0);
+    R_RETURN(s49_r);
 }
 
 Result IFile::Write(

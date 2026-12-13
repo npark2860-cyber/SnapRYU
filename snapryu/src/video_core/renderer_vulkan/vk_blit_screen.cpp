@@ -7,7 +7,10 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdint>
+#include <string>
 #include <vulkan/vulkan_core.h>
+#include "common/logging.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/present.h"
 #include "video_core/renderer_vulkan/present/filters.h"
@@ -34,12 +37,17 @@ BlitScreen::~BlitScreen() = default;
 void BlitScreen::WaitIdle(const Device& device) {
     present_manager.WaitPresent();
     scheduler.Finish();
+    // The imported NVN queue may still be submitting after the compositor has drained.
+    std::scoped_lock queue_lock{scheduler.submit_mutex};
     device.GetLogical().WaitIdle();
 }
 
 void BlitScreen::SetWindowAdaptPass(const Device& device) {
     layers.clear();
     scaling_filter = filters.get_scaling_filter();
+    if (scaling_filter != Settings::ScalingFilter::Fsr4Npu) {
+        fsr4_state.reset(); // both callers waited for the device first
+    }
 
     switch (scaling_filter) {
     case Settings::ScalingFilter::NearestNeighbor:
@@ -76,6 +84,7 @@ void BlitScreen::SetWindowAdaptPass(const Device& device) {
         window_adapt = MakeMmpx(device, swapchain_view_format);
         break;
     case Settings::ScalingFilter::Fsr:
+    case Settings::ScalingFilter::Fsr4Npu:
     case Settings::ScalingFilter::Sgsr:
     case Settings::ScalingFilter::SgsrEdge:
     case Settings::ScalingFilter::Bilinear:
@@ -141,7 +150,44 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
         layers.clear();
         for (size_t i = 0; i < framebuffers.size(); ++i) {
             layers.emplace_back(device, memory_allocator, scheduler, device_memory, image_count,
-                                window_size, window_adapt->GetDescriptorSetLayout(), filters);
+                                window_size, window_adapt->GetDescriptorSetLayout(), filters,
+                                fsr4_state);
+        }
+    }
+
+    // bak103: FSR4 only on the game's base layer: the NVN host layer's present when there is one,
+    // else the bottom layer (framebuffers are sorted back to front). Logged when the stack changes.
+    {
+        size_t fsr4_layer = 0;
+        u64 nvn_mask = 0;
+        for (size_t i = 0; i < framebuffers.size(); ++i) {
+            if (framebuffers[i].nvn_image != 0) {
+                if (nvn_mask == 0) {
+                    fsr4_layer = i;
+                }
+                if (i < 64) {
+                    nvn_mask |= u64{1} << i;
+                }
+            }
+        }
+        size_t i = 0;
+        for (auto& layer : layers) {
+            layer.SetFsr4Allowed(i == fsr4_layer);
+            ++i;
+        }
+        static size_t logged_count = SIZE_MAX;
+        static size_t logged_layer = SIZE_MAX;
+        static u64 logged_mask = ~u64{0};
+        if (framebuffers.size() != logged_count || fsr4_layer != logged_layer || nvn_mask != logged_mask) {
+            logged_count = framebuffers.size();
+            logged_layer = fsr4_layer;
+            logged_mask = nvn_mask;
+            std::string blend;
+            for (const auto& fb : framebuffers) {
+                blend += std::to_string(static_cast<u32>(fb.blending));
+            }
+            LOG_INFO(Render_Vulkan, "BlitScreen layers: {} (NVN mask 0x{:x}, blending {}), FSR4 on layer {} only (if FSR4 is the filter)",
+                     framebuffers.size(), nvn_mask, blend, fsr4_layer);
         }
     }
 

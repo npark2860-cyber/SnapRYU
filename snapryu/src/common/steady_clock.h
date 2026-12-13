@@ -20,6 +20,14 @@ struct SteadyClock {
     [[nodiscard]] static time_point Now() noexcept;
 };
 
+[[nodiscard]] inline s64 SteadyClockSignedNs() noexcept {
+    return SteadyClock::Now().time_since_epoch().count();
+}
+
+[[nodiscard]] inline u64 SteadyClockNs() noexcept {
+    return static_cast<u64>(SteadyClockSignedNs());
+}
+
 struct RealTimeClock {
     using rep = s64;
     using period = std::nano;

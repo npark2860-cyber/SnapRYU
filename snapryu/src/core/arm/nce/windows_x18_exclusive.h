@@ -28,9 +28,7 @@ struct WindowsX18ExclusivePlan {
 // LSE atomic. Keep it outside the classic load-exclusive/store-exclusive production seam; bounded
 // CASP handling remains a later IMP-007 step.
 [[nodiscard]] constexpr bool IsClassicExclusiveForWindowsX18(Exclusive exclusive) noexcept {
-    constexpr u32 CaspMask = 0xBFA07C00U;
-    constexpr u32 CaspPattern = 0x08207C00U;
-    return exclusive.Verify() && (exclusive.raw & CaspMask) != CaspPattern;
+    return exclusive.Verify() && !IsCaspInstruction(exclusive.raw);
 }
 
 // Build the bounded native-execution plan for one classic exclusive instruction touching guest

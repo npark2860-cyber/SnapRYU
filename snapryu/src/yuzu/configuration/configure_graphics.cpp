@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: 2016 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <functional>
 #include <vector>
 #include <QBoxLayout>
@@ -244,20 +246,28 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
                 api_restore_global_button->connect(api_restore_global_button,
                                                    &QAbstractButton::clicked,
                                                    [this](bool) { UpdateAPILayout(); });
-                // Detach API's restore button and place it where we want
-                // Lets us put it on the side, and it will automatically scale if there's a
-                // second combobox (vulkan_device)
-                widget->layout()->removeWidget(api_restore_global_button);
-                api_layout->addWidget(api_restore_global_button);
             }
         } else if (setting->Id() == Settings::values.vulkan_backend_mode.Id()) {
             hold_api.push_back(widget);
             vulkan_backend_widget = widget;
+#ifdef _WIN32
+        } else if (setting->Id() == Settings::values.vulkan_driver.Id()) {
+            // Driver choice sits with the API rows, just above the device it decides
+            hold_api.insert(std::find(hold_api.begin(), hold_api.end(), vulkan_device_widget),
+                            widget);
+            vulkan_driver_widget = widget;
+#endif
         } else if (setting->Id() == Settings::values.vulkan_device.Id()) {
             // Keep track of vulkan_device's combobox so we can populate it
             hold_api.push_back(widget);
             vulkan_device_combobox = widget->combobox;
             vulkan_device_widget = widget;
+            if (!Settings::IsConfiguringGlobal()) {
+                // The device follows the API's restore button and has none of its own; a hidden
+                // one keeps the same width so the device combobox lines up with the rows above
+                widget->layout()->addWidget(
+                    ConfigurationShared::Widget::CreateRestoreGlobalButton(true, widget));
+            }
         } else if (setting->Id() == Settings::values.vsync_mode.Id()) {
             // Keep track of vsync_mode's combobox so we can populate it
             vsync_mode_combobox = widget->combobox;
@@ -305,6 +315,41 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 
     for (const auto& [id, widget] : hold_graphics) {
         graphics_layout.addWidget(widget);
+    }
+
+    // bak113: the FSR4 rows are shown only while the window adapting filter is AMD FSR 4
+    {
+        auto find = [&](u32 id) -> QWidget* {
+            const auto it = hold_graphics.find(id);
+            return it != hold_graphics.end() ? it->second : nullptr;
+        };
+        auto* filter_widget =
+            static_cast<ConfigurationShared::Widget*>(find(Settings::values.scaling_filter.Id()));
+        const std::array<QWidget*, 4> fsr4_rows{find(Settings::values.fsr4_quality.Id()),
+                                                find(Settings::values.fsr4_use_npu.Id()),
+                                                find(Settings::values.fsr4_npu_perf.Id()),
+                                                find(Settings::values.fsr4_fallback_fsr1.Id())};   // bak116
+        if (filter_widget != nullptr && filter_widget->combobox != nullptr) {
+            QComboBox* const combo = filter_widget->combobox;
+            const u32 enum_index = Settings::EnumMetadata<Settings::ScalingFilter>::Index();
+            auto update = [this, combo, fsr4_rows, enum_index]() {
+                bool fsr4 = false;
+                const int i = combo->currentIndex();
+                const auto it = combobox_translations.find(enum_index);
+                if (it != combobox_translations.end() && i >= 0 &&
+                    static_cast<size_t>(i) < it->second.size()) {
+                    fsr4 = it->second[i].first == static_cast<u32>(Settings::ScalingFilter::Fsr4Npu);
+                }
+                for (QWidget* row : fsr4_rows) {
+                    if (row != nullptr) {
+                        row->setVisible(fsr4);
+                    }
+                }
+            };
+            connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                    [update](int) { update(); });
+            update();
+        }
     }
 
     for (auto widget : hold_api) {
@@ -456,6 +501,9 @@ void ConfigureGraphics::UpdateAPILayout() {
         runtime_lock &&
         (!Settings::IsConfiguringGlobal() || Settings::values.vulkan_backend_mode.UsingGlobal()));
     vulkan_device_widget->setVisible(is_vulkan);
+    if (vulkan_driver_widget != nullptr) {
+        vulkan_driver_widget->setVisible(is_vulkan);
+    }
     if (is_vulkan && int(vulkan_device) < vulkan_device_combobox->count()) {
         vulkan_device_combobox->setCurrentIndex(vulkan_device);
     }

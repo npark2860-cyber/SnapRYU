@@ -7,6 +7,7 @@
 #include "core/file_sys/errors.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/fsp/fs_i_storage.h"
+#include "core/s49_probe.h"
 
 namespace Service::FileSystem {
 
@@ -32,7 +33,10 @@ Result IStorage::Read(
     R_UNLESS(offset >= 0, FileSys::ResultInvalidOffset);
 
     // Read the data from the Storage backend
+    const uint64_t s49_t0 = S49::On() ? S49::Now() : 0;   // s49: fs read time and size
     backend->Read(out_bytes.data(), length, offset);
+    if (s49_t0)
+        S49::FsDone(false, static_cast<uint64_t>(length), s49_t0);
 
     R_SUCCEED();
 }

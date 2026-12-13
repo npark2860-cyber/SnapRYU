@@ -51,6 +51,8 @@ extern "C" {
 #define COMPILED_HAS_SSE41 0
 #endif
 
+extern "C" __attribute__((weak)) void nvnh_vic_output_written(void);   // host dm/windows/gfx_vk_tex.c
+
 namespace Tegra::Host1x {
 namespace {
 
@@ -166,6 +168,9 @@ void Vic::Execute() noexcept {
     default:
         UNIMPLEMENTED_MSG("Unknown video pixel format {}", format.Value());
         break;
+    }
+    if (nvnh_vic_output_written) {
+        nvnh_vic_output_written();
     }
 }
 

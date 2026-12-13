@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include "common/bit_field.h"
@@ -210,6 +211,18 @@ public:
     [[nodiscard]] u64 GetTicks() const;
 
     [[nodiscard]] bool IsAsync() const;
+
+    // ---- Switch 2 (nx2 services, nvdrv): unused by Switch 1 paths.
+    /// Whether a channel is suspended on a semaphore acquire (callable from any thread).
+    [[nodiscard]] bool HasSuspendedChannels() const;
+    /// Runs an action on the GPU thread between command lists (returns its sync fence).
+    u64 RunOnGpuThread(std::function<void()>&& action);
+    /// Runs func on the GPU thread after the command lists submitted so far.
+    void RunInOrder(std::function<void()>&& func);
+    /// RunInOrder for GPU memory maps over [gpu_addr, gpu_addr + size).
+    void MapInOrder(GPUVAddr gpu_addr, u64 size, std::function<void()>&& func);
+    /// Whether a MapInOrder over part of the range is queued and not done yet.
+    [[nodiscard]] bool IsMapPending(GPUVAddr gpu_addr, u64 size) const;
 
     [[nodiscard]] bool UseNvdec() const;
 

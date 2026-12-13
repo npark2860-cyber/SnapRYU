@@ -15,6 +15,7 @@
 #include "core/hle/service/glue/glue_manager.h"
 #include "core/hle/service/os/process.h"
 #include "core/loader/loader.h"
+#include "core/loader/nup.h"   // AppLoader_NUP::RunningVersion
 
 namespace Service::AM {
 
@@ -101,6 +102,10 @@ std::unique_ptr<Process> CreateApplicationProcess(std::vector<u8>& out_control, 
 
         FileSys::PatchManager pm{launch.title_id, system.GetFileSystemController(), storage};
         launch.version = pm.GetGameVersion().value_or(0);
+        if (!pm.GetGameVersion() && out_loader->GetFileType() == Loader::FileType::NUP) {
+            // a NUP is not in the ContentProvider: the version of its package that runs (the newest update, else the program's)
+            launch.version = static_cast<const Loader::AppLoader_NUP&>(*out_loader).RunningVersion();
+        }
 
         // TODO(DarkLordZach): When FSController/Game Card Support is added, if
         // current_process_game_card use correct StorageId

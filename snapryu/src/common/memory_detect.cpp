@@ -4,6 +4,7 @@
 #ifdef _WIN32
 // clang-format off
 #include <windows.h>
+#include <psapi.h>
 #include <sysinfoapi.h>
 // clang-format on
 #else
@@ -17,6 +18,11 @@
 #endif
 #endif
 
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+
+#include "common/literals.h"
 #include "common/memory_detect.h"
 
 namespace Common {
@@ -67,6 +73,94 @@ static MemoryInfo Detect() {
 const MemoryInfo& GetMemInfo() {
     static MemoryInfo mem_info = Detect();
     return mem_info;
+}
+
+HostRam GetHostRam() {
+#ifdef _WIN32
+    ULONGLONG kilobytes{};
+    if (GetPhysicallyInstalledSystemMemory(&kilobytes) && kilobytes != 0) {
+        return {kilobytes * 1024, true};
+    }
+#endif
+#ifdef __APPLE__
+    return {GetMemInfo().TotalPhysicalMemory, true};
+#else
+    return {GetMemInfo().TotalPhysicalMemory, false};
+#endif
+}
+
+bool IsBelowSwitch2RamMinimum(HostRam ram) {
+    using namespace Common::Literals;
+    return ram.bytes != 0 && ram.bytes < (ram.installed ? 16_GiB : 12_GiB);
+}
+
+u64 GetAvailablePhysicalMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX memorystatus;
+    memorystatus.dwLength = sizeof(memorystatus);
+    if (!GlobalMemoryStatusEx(&memorystatus)) {
+        return 0;
+    }
+    return memorystatus.ullAvailPhys;
+#elif defined(__linux__)
+    // MemAvailable counts the page cache the kernel can drop, which sysinfo's freeram doesn't.
+    std::FILE* const file = std::fopen("/proc/meminfo", "r");
+    if (file == nullptr) {
+        return 0;
+    }
+    u64 available_kib = 0;
+    char line[128];
+    while (std::fgets(line, sizeof(line), file) != nullptr) {
+        unsigned long long value = 0;
+        if (std::sscanf(line, "MemAvailable: %llu kB", &value) == 1) {
+            available_kib = value;
+            break;
+        }
+    }
+    std::fclose(file);
+    return available_kib * 1024;
+#else
+    return 0;
+#endif
+}
+
+bool IsHostLowOnMemory() {
+    using Clock = std::chrono::steady_clock;
+    static std::atomic<Clock::rep> checked_at{};
+    static std::atomic<bool> low{};
+    const Clock::rep now = Clock::now().time_since_epoch().count();
+    const Clock::rep last = checked_at.load(std::memory_order_relaxed);
+    if (last == 0 || now - last >= Clock::duration{std::chrono::seconds{1}}.count()) {
+        checked_at.store(now, std::memory_order_relaxed);
+        low.store(IsLowOnMemory(GetAvailablePhysicalMemory(), GetMemInfo().TotalPhysicalMemory),
+                  std::memory_order_relaxed);
+    }
+    return low.load(std::memory_order_relaxed);
+}
+
+HostMemorySnapshot QueryHostMemorySnapshot() noexcept {
+    HostMemorySnapshot snap{};
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                                sizeof(counters))) {
+        snap.process_private_bytes = static_cast<u64>(counters.PrivateUsage);
+        snap.working_set_bytes = static_cast<u64>(counters.WorkingSetSize);
+        snap.page_fault_count = static_cast<u64>(counters.PageFaultCount);
+        snap.valid = true;
+    }
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        snap.sys_avail_phys_bytes = static_cast<u64>(status.ullAvailPhys);
+        snap.sys_commit_limit_bytes = static_cast<u64>(status.ullTotalPageFile);
+        snap.sys_commit_used_bytes =
+            static_cast<u64>(status.ullTotalPageFile - status.ullAvailPageFile);
+    }
+#endif
+    return snap;
 }
 
 } // namespace Common

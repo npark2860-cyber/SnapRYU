@@ -17,11 +17,13 @@
 #include "common/logging.h"
 #include "common/lsfg_runtime.h"
 #include "common/settings.h"
+#include "common/steady_clock.h"
 #include "video_core/frame_gen/lsfg_cemu.h"
 #include "video_core/frame_gen/lossless_dll.h"
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include <cstdlib>  // bak123: std::getenv (DM_LSFG_WAIT)
 #if SNAPRYU_DIAGNOSTICS
 #include <cstdlib>
 #include <string_view>
@@ -29,12 +31,21 @@
 #endif
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/vulkan_common/vulkan_device.h"
+#ifdef SNAPRYU_NVN_HOST
+#include "nvnh_memory_guard.h"
+#endif
 
 namespace Vulkan {
 namespace {
 s64 Now() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return Common::SteadyClockSignedNs();
+}
+bool BakDiagEnabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DM_VK_BAK_DIAG");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
 }
 std::filesystem::path ExecutableDirectory() {
     std::array<wchar_t, 32768> path{};
@@ -103,10 +114,9 @@ vk::Image Image(MemoryAllocator& allocator, VkExtent2D extent, VkFormat format) 
     ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     return allocator.CreateImage(ci);
 }
-void Transfer(Scheduler& scheduler, VkImage src, VkImage dst, VkExtent2D extent,
-              bool initialized, bool copy) {
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([=](vk::CommandBuffer cmd) {
+// bak131: the commands of Transfer, also recorded into the LSFG queue's own command buffers.
+void RecordTransfer(vk::CommandBuffer cmd, VkImage src, VkImage dst, VkExtent2D extent,
+                    bool initialized, bool copy) {
         const std::array before{
             Barrier(src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
@@ -134,7 +144,11 @@ void Transfer(Scheduler& scheduler, VkImage src, VkImage dst, VkExtent2D extent,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)};
         cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                             0, {}, {}, after);
-    });
+}
+void Transfer(Scheduler& scheduler, VkImage src, VkImage dst, VkExtent2D extent,
+              bool initialized, bool copy) {
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([=](vk::CommandBuffer cmd) { RecordTransfer(cmd, src, dst, extent, initialized, copy); });
 }
 // Same rule as Eden's own frame generation (present/frame_gen.cpp ConfiguredFlowScale):
 // auto follows the rendered/presented width in 5% steps, manual is the percent setting.
@@ -165,7 +179,27 @@ struct Arm64Lsfg::Impl {
     HMODULE library{};
     LsfgCemu* module{};
     LsfgCemuContext* context{};
-    std::array<vk::Image, 2> history;
+    // bak131: 3 in LSFG-queue mode (the main queue writes frame id's slot while the LSFG queue may still read the
+    // previous two), 2 otherwise.
+    std::array<vk::Image, 3> history;
+    u64 HistorySlots() const { return q1_on ? 3 : 2; }
+    // bak131 (12-07): LSFG generation and the generated frame's copies run on a second graphics queue
+    // (Device::GetLsfgQueue, its own GPU context), so the game and the compositor on queue 0 never wait for them.
+    // That queue waits on the GPU for the main queue's tick of the frame (timeline); queue 0 never waits for it on
+    // the GPU: the present thread waits on the CPU (vk_present_manager.cpp Bak131LsfgFrame) and drops a late
+    // generated frame. DM_LSFG_QUEUE2=0, or no second queue, keeps everything on queue 0 as before.
+    VkQueue q1{};
+    bool q1_on{};
+    vk::Semaphore q1_sem;            ///< timeline, value v = generation v done on the LSFG queue
+    u64 q1_planned{};                ///< GPU thread: last value handed to the worker
+    std::array<u64, 8> gen_value{};  ///< GPU thread: q1 value of generation id (id % 8)
+    vk::CommandPool q1_pool;
+    vk::CommandBuffers q1_cmds;      ///< 8 pairs (before generation, after generation)
+    std::array<u64, 8> ring_val{};   ///< worker: q1 value each pair was last submitted with
+    u64 ring_n{};                    ///< worker
+    u64 reset_floor{};               ///< GPU thread: q1_planned at the last history reset
+    u64 b131_slot_waits{}, b131_ring_waits{}, b131_fallbacks{}, b131_gens{};
+    s64 b131_time{};
     vk::Image encoded_input, encoded_output, output;
     VkExtent2D extent{}, peak_guest{};
     VkFormat format{};
@@ -176,6 +210,37 @@ struct Arm64Lsfg::Impl {
     // Also set by the scheduler worker when a queued generation or reset fails.
     std::atomic<bool> failed{};
     bool allocated{};
+    // bak123: encoded_output holds a generated frame (GENERAL layout). Was id > 2, wrong once a
+    // generated frame can be skipped.
+    bool encoded_output_ready{};
+    // bak123: the generated frame takes a free presentation frame only if one is ready now
+    // (TryGetRenderFrame); otherwise that generation is not shown and the original goes out at
+    // once, so LSFG never holds the original frame, the GPU thread or the game. DM_LSFG_WAIT=1
+    // restores the wait (GetRenderFrame). Host (GPU) thread only.
+    int no_wait{-1};
+    u64 b123_shown{}, b123_skipped{};
+    s64 b123_time{};
+    bool NoWait() {
+        if (no_wait < 0) {
+            const char* e = std::getenv("DM_LSFG_WAIT");
+            no_wait = (e && std::atoi(e) != 0) ? 0 : 1;
+            LOG_INFO(Render_Vulkan, "bak123: LSFG generated frame {}", no_wait
+                     ? "only when a presentation frame is free now; otherwise skipped and the original shown at once (DM_LSFG_WAIT=1 restores the wait)"
+                     : "waits for a presentation frame (DM_LSFG_WAIT=1, as before bak123)");
+        }
+        return no_wait != 0;
+    }
+    void Note123(bool shown) {
+        if (!BakDiagEnabled()) return;
+        ++(shown ? b123_shown : b123_skipped);
+        const s64 now = Now();
+        if (!b123_time) { b123_time = now; return; }
+        if (now - b123_time < 10'000'000'000) return;
+        LOG_INFO(Render_Vulkan, "bak123 ({:.1f} s): generated frames shown {}, skipped {} (no free presentation frame)",
+                 double(now - b123_time) / 1e9, b123_shown, b123_skipped);
+        b123_shown = b123_skipped = 0;
+        b123_time = now;
+    }
     bool logged{};     ///< Scheduler worker only.
     s64 stats_time{};  ///< Scheduler worker only.
 #if SNAPRYU_DIAGNOSTICS
@@ -215,6 +280,30 @@ struct Arm64Lsfg::Impl {
         ci.device = *device.GetLogical();
         ci.queue_family_index = device.GetGraphicsFamily();
         dispatch.vkGetDeviceQueue(ci.device, ci.queue_family_index, 0, &ci.queue);
+        // bak131: the library gets the LSFG queue when there is one (it submits only to the queue it is given)
+        q1 = device.GetLsfgQueue();
+        const VkSemaphore master_timeline = scheduler.GetMasterSemaphore().TimelineHandle();
+        q1_on = q1 != VK_NULL_HANDLE && master_timeline != VK_NULL_HANDLE && device.IsTimelineSemaphoreEnabled();
+#if SNAPRYU_DIAGNOSTICS
+        if (BisectMode() != LsfgBisect::Off) q1_on = false;
+#endif
+        if (q1_on) {
+            ci.queue = q1;
+            VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE; type.initialValue = 0;
+            VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            sci.pNext = &type;
+            q1_sem = device.GetLogical().CreateSemaphore(sci);
+            VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+            pci.queueFamilyIndex = device.GetGraphicsFamily();
+            q1_pool = device.GetLogical().CreateCommandPool(pci);
+            q1_cmds = q1_pool.Allocate(16);
+        }
+        LOG_INFO(Render_Vulkan, "bak131: LSFG generation {}", q1_on
+                 ? "on its own graphics queue (queue 1): it waits on the GPU for the main queue's frame; the main queue never waits for it; a generated frame not done half an interval after it is due is dropped (DM_LSFG_QUEUE2=0: one queue)"
+                 : (q1 ? "on the main queue: no timeline semaphore (or LSFG_BISECT), as before bak131"
+                       : "on the main queue as before bak131 (no second queue, or DM_LSFG_QUEUE2=0)"));
         ci.get_instance_proc_addr = dispatch.vkGetInstanceProcAddr;
         ci.get_device_proc_addr = dispatch.vkGetDeviceProcAddr;
         ci.lossless_dll_path = lossless.empty() ? nullptr : lossless.c_str();
@@ -246,6 +335,8 @@ struct Arm64Lsfg::Impl {
     }
     void ResetHost() {
         sequence = 0; last_time = 0; interval = 0;
+        encoded_output_ready = false;  // bak123: next use starts from UNDEFINED (always valid)
+        reset_floor = q1_planned;      // bak131: generations before the reset may still read the history slots
         Settings::LsfgRuntime::active.store(false);
     }
     void Reset() {
@@ -279,6 +370,7 @@ struct Arm64Lsfg::Impl {
         // Queued generations and resets use the context and images replaced below.
         scheduler.Finish();
         scheduler.WaitWorker();
+        WaitLsfgQueue("Ensure");  // bak131
         if (context) {
 #if SNAPRYU_DIAGNOSTICS
             QueueLockTrace::Scope queue_trace{QueueLockTrace::Owner::LsfgDestroyContext};
@@ -288,6 +380,7 @@ struct Arm64Lsfg::Impl {
             queue_trace.Acquired();
 #endif
             LsfgCemuError error{};
+            if (q1_on) Check(drain(context, 5'000'000'000ULL, &error), error);  // bak131
             Check(destroy_context(&context, &error), error);
         }
         if (next_format != VK_FORMAT_R8G8B8A8_UNORM && next_format != VK_FORMAT_B8G8R8A8_UNORM)
@@ -334,15 +427,30 @@ struct Arm64Lsfg::Impl {
         Ensure(frame->width, frame->height, FlowScale(peak_guest, frame->width));
         const s64 now = Now();
         if (last_time && now - last_time > 1'000'000'000) Reset();
-        if (last_time) interval = interval ? interval * .8 + double(now - last_time) * .2 : double(now - last_time);
+        if (last_time) {
+            const double dt = std::clamp(double(now - last_time), 8'000'000., 66'666'667.);
+            interval = interval > 0.0 ? interval * .8 + dt * .2 : dt;
+        }
         last_time = now;
         const u64 id = ++sequence;
+        const u64 hn = HistorySlots();  // bak131
+        // bak131: slot id % 3 was last read by generation id - 2 (as its previous frame) on the LSFG queue.
+        if (q1_on && (id > 3 || reset_floor)) {
+            const u64 need = id > 3 ? gen_value[(id - 2) % 8] : reset_floor;
+            if (id > 3) reset_floor = 0;
+            if (q1_sem.GetCounter() < need) {
+                ++b131_slot_waits;
+                if (!q1_sem.Wait(need, 5'000'000'000ULL))
+                    throw std::runtime_error("bak131: LSFG queue generation not done in 5 s");
+            }
+        }
         // Copy into UNORM first to preserve encoded RGB bytes on an SRGB swapchain.
         // Only the subsequent UNORM-to-UNORM blit swaps BGRA/RGBA channels.
         Transfer(scheduler, *frame->image, *encoded_input, extent, id > 1, true);
-        Transfer(scheduler, *encoded_input, *history[id % 2], extent, id > 2,
+        Transfer(scheduler, *encoded_input, *history[id % hn], extent, id > hn,
                  format == VK_FORMAT_R8G8B8A8_UNORM);
         if (id == 1) return false;
+        if (q1_on) return ProcessQ1(frame, layout, blit, id, remote_only);  // bak131
 #if SNAPRYU_DIAGNOSTICS
         if (BisectMode() == LsfgBisect::Single) {
             scheduler.Flush();
@@ -356,15 +464,30 @@ struct Arm64Lsfg::Impl {
         // graphics queue: this frame's work, then the generation, then the generated
         // frame's copies recorded below.
         scheduler.Flush();
-        const LsfgCemuGenerateInfo gi{sizeof(LsfgCemuGenerateInfo), *history[(id - 1) % 2],
-                                      *history[id % 2], *output, id - 1, id, VK_NULL_HANDLE};
+        const LsfgCemuGenerateInfo gi{sizeof(LsfgCemuGenerateInfo), *history[(id - 1) % hn],
+                                      *history[id % hn], *output, id - 1, id, VK_NULL_HANDLE};
         scheduler.Record([this, gi](vk::CommandBuffer cmd) { Generate(gi, cmd); });
-        Frame* generated = present.GetRenderFrame();
-        if (!generated)
+        // bak123: the generation above always runs (the library needs continuous frame IDs);
+        // only showing it depends on a free presentation frame.
+        const bool try_only = NoWait();
+        Frame* generated = try_only ? present.TryGetRenderFrame(frame->width, frame->height)
+                                   : present.GetRenderFrame();
+        if (!generated) {
+            if (!try_only)
+                return true;
+            Note123(false);
+            scheduler.Flush(*frame->render_ready);
+            if (remote_only) present.DiscardRenderedFrame(frame);
+            else present.Present(frame);
+            scheduler.DispatchWork();
+            Settings::LsfgRuntime::active.store(true);
             return true;
+        }
+        if (try_only) Note123(true);
         blit.PrepareFrame(device, generated, layout);
-        Transfer(scheduler, *output, *encoded_output, extent, id > 2,
+        Transfer(scheduler, *output, *encoded_output, extent, encoded_output_ready,
                  format == VK_FORMAT_R8G8B8A8_UNORM);
+        encoded_output_ready = true;
         Transfer(scheduler, *encoded_output, *generated->image, extent, false, true);
         if (capture) {
             const s64 capture_half = s64(std::clamp(interval > 0 ? interval * .5 : 16'666'667.,
@@ -390,6 +513,155 @@ struct Arm64Lsfg::Impl {
         scheduler.DispatchWork();
         Settings::LsfgRuntime::active.store(true);
         return true;
+    }
+    // bak131: GPU thread. This frame's main-queue work (compositing, the copy into history) is submitted with
+    // tick t; the worker then submits the generation and the generated frame's copies on the LSFG queue, waiting
+    // there for t. The generated frame is presented with the LSFG queue's value; the present thread shows it only
+    // once that value is reached (or drops it), and the original goes out as before.
+    bool ProcessQ1(Frame* frame, const Layout::FramebufferLayout& layout, BlitScreen& blit, u64 id,
+                   bool remote_only) {
+        const u64 hn = HistorySlots();
+        const u64 t = scheduler.Flush();
+        const u64 v = ++q1_planned;
+        gen_value[id % 8] = v;
+        const LsfgCemuGenerateInfo gi{sizeof(LsfgCemuGenerateInfo), *history[(id - 1) % hn],
+                                      *history[id % hn], *output, id - 1, id, VK_NULL_HANDLE};
+        const bool try_only = NoWait();
+        Frame* generated = try_only ? present.TryGetRenderFrame(frame->width, frame->height)
+                                    : present.GetRenderFrame();
+        if (try_only) Note123(generated != nullptr);
+        if (generated) blit.PrepareFrame(device, generated, layout);
+        const VkImage target = generated ? *generated->image : VK_NULL_HANDLE;
+        const VkSemaphore ready = generated ? *generated->render_ready : VK_NULL_HANDLE;
+        const bool out_init = encoded_output_ready;
+        if (generated) encoded_output_ready = true;
+        const bool rgba = format == VK_FORMAT_R8G8B8A8_UNORM;
+        scheduler.Record([this, gi, t, v, target, ready, out_init, rgba](vk::CommandBuffer) {
+            Q1Generate(gi, t, v, target, ready, out_init, rgba);
+        });
+        const s64 display_time = Now();
+        const s64 half_interval = s64(std::clamp(interval > 0 ? interval * .5 : 16'666'667.,
+                                                4'166'667., 50'000'000.));
+        if (generated) {
+            generated->wait_timeline = *q1_sem;
+            generated->wait_value = v;
+            if (remote_only) present.DiscardRenderedFrame(generated);
+            else present.Present(generated, display_time, true, half_interval);
+        }
+        scheduler.Flush(*frame->render_ready);
+        if (remote_only) present.DiscardRenderedFrame(frame);
+        else if (generated) present.Present(frame, display_time + half_interval, false);
+        else present.Present(frame);
+        scheduler.DispatchWork();
+        Settings::LsfgRuntime::active.store(true);
+        return true;
+    }
+    // bak131: scheduler worker. Everything submitted here goes to the LSFG queue under submit_mutex
+    // (shared with Bak131LsfgFrame so SubmitSignal always precedes any retire wait on render_ready);
+    // whatever fails, value v and render_ready are still signaled so present/GPU threads never hang.
+    void Q1Generate(const LsfgCemuGenerateInfo& gi, u64 t, u64 v, VkImage target, VkSemaphore ready,
+                    bool out_init, bool rgba) noexcept {
+        const auto& dld = device.GetDispatchLoader();
+        const VkSemaphore master = scheduler.GetMasterSemaphore().TimelineHandle();
+        bool submitted = false;
+        try {
+            const u64 r = ring_n++ % 8;
+            if (ring_val[r] && q1_sem.GetCounter() < ring_val[r]) {
+                ++b131_ring_waits;
+                if (!q1_sem.Wait(ring_val[r], 5'000'000'000ULL))
+                    throw std::runtime_error("bak131: LSFG queue command buffer still in use after 5 s");
+            }
+            ring_val[r] = v;
+            const vk::CommandBuffer before{q1_cmds[r * 2], dld};
+            const vk::CommandBuffer after{q1_cmds[r * 2 + 1], dld};
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            std::scoped_lock lock{scheduler.submit_mutex};
+            // 1) wait for the main queue's tick t (this frame's copy into history), then a full barrier
+            before.Begin(bi);
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            before.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, mb);
+            before.End();
+            {
+                const VkCommandBuffer cb = *before;
+                const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+                ti.waitSemaphoreValueCount = 1; ti.pWaitSemaphoreValues = &t;
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.pNext = &ti;
+                si.waitSemaphoreCount = 1; si.pWaitSemaphores = &master; si.pWaitDstStageMask = &stage;
+                si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+                vk::Check(dld.vkQueueSubmit(q1, 1, &si, VK_NULL_HANDLE));
+            }
+            // 2) the generation, submitted by the library on the same queue
+            bool generated_ok = false;
+            if (!failed.load()) {
+                try {
+                    LsfgCemuError error{};
+                    Check(generate_async(context, &gi, &error), error);
+                    LogStats();
+                    generated_ok = true;
+                } catch (const std::exception& e) {
+                    Fail(e.what());
+                }
+            }
+            // 3) the generated frame's copies (or the current frame when the generation failed), then signal
+            after.Begin(bi);
+            if (!generated_ok) {
+                ++b131_fallbacks;
+                RecordTransfer(after, gi.current_image, gi.output_image, extent, true, true);
+            }
+            if (target) {
+                RecordTransfer(after, *output, *encoded_output, extent, out_init, rgba);
+                RecordTransfer(after, *encoded_output, target, extent, false, true);
+            }
+            after.End();
+            SubmitSignal(*after, v, ready);
+            submitted = true;
+            ++b131_gens;
+            Log131();
+        } catch (const std::exception& e) {
+            Fail(e.what());
+        }
+        if (!submitted) {
+            try {
+                std::scoped_lock lock{scheduler.submit_mutex};
+                SubmitSignal(VK_NULL_HANDLE, v, ready);
+            } catch (...) {
+            }
+        }
+    }
+    // bak131: under submit_mutex. Signals the LSFG timeline with v and the generated frame's render_ready.
+    void SubmitSignal(VkCommandBuffer cb, u64 v, VkSemaphore ready) {
+        const VkSemaphore done = *q1_sem;
+        const std::array<VkSemaphore, 2> sems{done, ready};
+        const std::array<u64, 2> values{v, 0};
+        VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ti.signalSemaphoreValueCount = ready ? 2 : 1; ti.pSignalSemaphoreValues = values.data();
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.pNext = &ti;
+        si.commandBufferCount = cb ? 1 : 0; si.pCommandBuffers = cb ? &cb : nullptr;
+        si.signalSemaphoreCount = ready ? 2 : 1; si.pSignalSemaphores = sems.data();
+        vk::Check(device.GetDispatchLoader().vkQueueSubmit(q1, 1, &si, VK_NULL_HANDLE));
+    }
+    // bak131: worker; one line every 10 s (DM_VK_BAK_DIAG=1).
+    void Log131() {
+        if (!BakDiagEnabled()) return;
+        const s64 now = Now();
+        if (!b131_time) { b131_time = now; return; }
+        if (now - b131_time < 10'000'000'000) return;
+        LOG_INFO(Render_Vulkan, "bak131 ({:.1f} s): LSFG queue generations {}, GPU thread waits for a history slot {}, worker waits for a command buffer {}, failed generations shown as the current frame {}",
+                 double(now - b131_time) / 1e9, b131_gens, b131_slot_waits, b131_ring_waits, b131_fallbacks);
+        b131_gens = b131_slot_waits = b131_ring_waits = b131_fallbacks = 0;
+        b131_time = now;
+    }
+    // bak131: GPU thread, after the worker is idle: everything handed to the LSFG queue is finished.
+    void WaitLsfgQueue(const char* where) {
+        if (!q1_on || !q1_planned) return;
+        if (!q1_sem.Wait(q1_planned, 5'000'000'000ULL))
+            LOG_ERROR(Render_Vulkan, "bak131: LSFG queue value {} not reached in 5 s ({})", q1_planned, where);
     }
     // Scheduler worker, between this frame's submit and the generated frame's copies,
     // which are recorded into cmd after this returns.
@@ -446,6 +718,7 @@ struct Arm64Lsfg::Impl {
     }
     // Scheduler worker, under submit_mutex.
     void LogStats() {
+        if (logged && !BakDiagEnabled()) return;
         const s64 now = Now();
         if (logged && now - stats_time < 10'000'000'000) return;
         LsfgCemuStats stats{}; stats.struct_size = sizeof(stats);
@@ -469,6 +742,7 @@ struct Arm64Lsfg::Impl {
         if (allocated) {
             scheduler.Finish();
             scheduler.WaitWorker();
+            WaitLsfgQueue("Shutdown");  // bak131
         }
 #if SNAPRYU_DIAGNOSTICS
         QueueLockTrace::Scope queue_trace{QueueLockTrace::Owner::LsfgShutdown};
@@ -504,7 +778,25 @@ Arm64Lsfg::~Arm64Lsfg() {
 bool Arm64Lsfg::Process(Frame* frame, const Layout::FramebufferLayout& layout, BlitScreen& blit,
                         VkExtent2D guest, SnapGoCapture* capture, bool remote_only) {
     try { return impl->Process(frame, layout, blit, guest, capture, remote_only); }
+    catch (const vk::Exception& e) {
+#ifdef SNAPRYU_NVN_HOST
+        if (nvnh_guard_enabled() && (e.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                                    e.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY)) throw;
+#endif
+        impl->Fail(e.what());
+        return false;
+    }
+    catch (const std::bad_alloc& e) {
+#ifdef SNAPRYU_NVN_HOST
+        if (nvnh_guard_enabled()) throw;
+#endif
+        impl->Fail(e.what());
+        return false;
+    }
     catch (const std::exception& e) {
+#ifdef SNAPRYU_NVN_HOST
+        if (nvnh_memory_stopped()) throw;
+#endif
         impl->Fail(e.what());
         return false;
     }

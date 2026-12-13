@@ -1,0 +1,33 @@
+// fgrecon (gfx_vk_fg_recon.inc): DLSS-G's depth and motion from Xenoblade Chronicles 3's own temporal reconstruction inputs.
+// The motion decode follows xc3-recomp (github.com/jmars125/xc3-recomp, MIT) runtime/shaders/tup_prep.comp: the game packs a motion
+// vector into an RGB10A2 G-buffer target, R and G holding sqrt(|v|) per axis and B * 3 the signs (bit 0: x positive, bit 1: y positive);
+// its reconstruction reads the previous frame at uv.x - v.x, uv.y + v.y. Written here as UV offsets to the previous frame (RG16F),
+// and the depth plane as R32F (0 near, 1 far).
+// signsrc (push constant, NXN1X_FG_SIGNSRC): where the two sign bits are read: 1 the 2-bit alpha (the default: right in play), 0 blue (xc3-recomp), 2 blue with the bits
+// swapped (bit 0 y), 3 alpha swapped. One direction of each axis judders while the other is smooth when the signs come out constant
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depth_in;
+layout(set = 0, binding = 1) uniform sampler2D motion_in;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D depth_out;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D motion_out;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    int signsrc;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+    imageStore(depth_out, p, vec4(texelFetch(depth_in, p, 0).r));
+    vec4 m = texelFetch(motion_in, p, 0);
+    float bits = (pc.signsrc & 1) != 0 ? m.a : m.b;
+    int s = int(bits * 3.01);
+    int sx = (pc.signsrc & 2) != 0 ? (s & 2) : (s & 1);
+    int sy = (pc.signsrc & 2) != 0 ? (s & 1) : (s & 2);
+    vec2 v = m.rg * m.rg * vec2(sx != 0 ? 1.0 : -1.0, sy != 0 ? 1.0 : -1.0);
+    imageStore(motion_out, p, vec4(-v.x, v.y, 0.0, 0.0));
+}

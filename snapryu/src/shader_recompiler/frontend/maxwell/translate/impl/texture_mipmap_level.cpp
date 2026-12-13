@@ -1,66 +1,32 @@
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "shader_recompiler/frontend/ir/modifiers.h"
-#include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
+#include "shader_recompiler/frontend/maxwell/translate/impl/texture_operand.h"
 
 namespace Shader::Maxwell {
 namespace {
 
-enum class TextureType : u64 {
-    _1D,
-    ARRAY_1D,
-    _2D,
-    ARRAY_2D,
-    _3D,
-    ARRAY_3D,
-    CUBE,
-    ARRAY_CUBE,
-};
-
-Shader::TextureType GetType(TextureType type) {
-    switch (type) {
-    case TextureType::_1D:
-        return Shader::TextureType::Color1D;
-    case TextureType::ARRAY_1D:
-        return Shader::TextureType::ColorArray1D;
-    case TextureType::_2D:
-        return Shader::TextureType::Color2D;
-    case TextureType::ARRAY_2D:
-        return Shader::TextureType::ColorArray2D;
-    case TextureType::_3D:
-        return Shader::TextureType::Color3D;
-    case TextureType::ARRAY_3D:
-        throw NotImplementedException("3D array texture type");
-    case TextureType::CUBE:
-        return Shader::TextureType::ColorCube;
-    case TextureType::ARRAY_CUBE:
-        return Shader::TextureType::ColorArrayCube;
-    }
-    throw NotImplementedException("Invalid texture type {}", type);
-}
-
-IR::Value MakeCoords(TranslatorVisitor& v, IR::Reg reg, TextureType type) {
+IR::Value MakeCoords(TranslatorVisitor& v, IR::Reg reg, TextureDim type) {
     // The ISA reads an array component here, but this is not needed on high level shading languages
     // We are dropping this information.
     switch (type) {
-    case TextureType::_1D:
+    case TextureDim::D1:
         return v.F(reg);
-    case TextureType::ARRAY_1D:
+    case TextureDim::D1Array:
         return v.F(reg + 1);
-    case TextureType::_2D:
+    case TextureDim::D2:
         return v.ir.CompositeConstruct(v.F(reg), v.F(reg + 1));
-    case TextureType::ARRAY_2D:
+    case TextureDim::D2Array:
         return v.ir.CompositeConstruct(v.F(reg + 1), v.F(reg + 2));
-    case TextureType::_3D:
+    case TextureDim::D3:
         return v.ir.CompositeConstruct(v.F(reg), v.F(reg + 1), v.F(reg + 2));
-    case TextureType::ARRAY_3D:
+    case TextureDim::D3Array:
         throw NotImplementedException("3D array texture type");
-    case TextureType::CUBE:
+    case TextureDim::Cube:
         return v.ir.CompositeConstruct(v.F(reg), v.F(reg + 1), v.F(reg + 2));
-    case TextureType::ARRAY_CUBE:
+    case TextureDim::CubeArray:
         return v.ir.CompositeConstruct(v.F(reg + 1), v.F(reg + 2), v.F(reg + 3));
     }
     throw NotImplementedException("Invalid texture type {}", type);
@@ -74,7 +40,7 @@ void Impl(TranslatorVisitor& v, u64 insn, bool is_bindless) {
         BitField<0, 8, IR::Reg> dest_reg;
         BitField<8, 8, IR::Reg> coord_reg;
         BitField<20, 8, IR::Reg> meta_reg;
-        BitField<28, 3, TextureType> type;
+        BitField<28, 3, TextureDim> type;
         BitField<31, 4, u64> mask;
         BitField<36, 13, u64> cbuf_offset;
     } const tmml{insn};
@@ -92,7 +58,7 @@ void Impl(TranslatorVisitor& v, u64 insn, bool is_bindless) {
         handle = v.ir.Imm32(static_cast<u32>(tmml.cbuf_offset.Value() * 4));
     }
     IR::TextureInstInfo info{};
-    info.type.Assign(GetType(tmml.type));
+    info.type.Assign(DecodeTextureType(tmml.type));
     const IR::Value sample{v.ir.ImageQueryLod(handle, coords, info)};
 
     IR::Reg dest_reg{tmml.dest_reg};
@@ -100,13 +66,11 @@ void Impl(TranslatorVisitor& v, u64 insn, bool is_bindless) {
         if (((tmml.mask >> element) & 1) == 0) {
             continue;
         }
-        IR::F32 value{v.ir.CompositeExtract(sample, element)};
-        if (element < 2) {
-            IR::U32 casted_value = v.ir.ConvertFToU(32, value);
-            v.X(dest_reg, v.ir.ShiftLeftLogical(casted_value, v.ir.Imm32(8)));
-        } else {
-            v.F(dest_reg, value);
-        }
+        const IR::F32 value{v.ir.CompositeExtract(sample, element ^ 1)};
+        const IR::F32 scaled{v.ir.FPMul(value, v.ir.Imm32(256.0f))};
+        const IR::U32 fixed{element == 0 ? v.ir.ConvertFToS(32, scaled)
+                                        : v.ir.ConvertFToU(32, scaled)};
+        v.X(dest_reg, v.ir.BitwiseAnd(fixed, v.ir.Imm32(0xffff)));
         ++dest_reg;
     }
 }

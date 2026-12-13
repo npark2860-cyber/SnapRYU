@@ -10,6 +10,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -79,6 +80,8 @@ SWITCHABLE(RendererBackend, true);
 SWITCHABLE(VulkanBackendMode, true);
 SWITCHABLE(VulkanDriver, true);
 SWITCHABLE(ScalingFilter, false);
+SWITCHABLE(Fsr4Quality, false);
+SWITCHABLE(Fsr4NpuPerf, false);
 SWITCHABLE(SpirvOptimizeMode, true);
 SWITCHABLE(TimeZone, true);
 SETTING(VSyncMode, true);
@@ -197,6 +200,9 @@ struct Values {
     Setting<bool, false> dump_audio_commands{
                                              linkage, false, "dump_audio_commands", Category::Audio, Specialization::Default, false};
 
+    Setting<u16, true> microphone_volume{linkage, 100, 0, 200, "microphone_volume",
+                                        Category::Controls};
+
     // Core
     SwitchableSetting<bool> use_multi_core{linkage, true, "use_multi_core", Category::Core};
     SwitchableSetting<MemoryLayout, true> memory_layout_mode{linkage,
@@ -239,6 +245,17 @@ struct Values {
                                              true,
                                              true};
 
+    // Switch 2 only: nx2:vi2 VSync event rate (games start frames on it).
+    SwitchableSetting<u16, true> frame_rate_limit{linkage,
+                                                  60,
+                                                  30,
+                                                  240,
+                                                  "nx2_frame_rate_limit",
+                                                  Category::Renderer,
+                                                  Specialization::Scalar,
+                                                  true,
+                                                  false};
+
     // The currently used speed mode.
     Setting<SpeedMode> current_speed_mode{linkage, SpeedMode::Standard, "current_speed_mode", Category::Core, Specialization::Default, false, true};
 
@@ -260,6 +277,13 @@ struct Values {
 #endif
                                                     "cpu_backend",
                                                     Category::Cpu};
+    // NCE games' GPU path (SnapRYU_UT docs NVN_HOST_BRIDGE.md 4.6): Nvn sends the game's NVN calls to the NVN host
+    // layer (src/nvn_host); Emulation is the Maxwell GPU emulation. Read once at boot (core/nvn/nvn_layer.cpp Wanted);
+    // a boot that cannot take the NVN path falls back to Emulation with one log line.
+    SwitchableSetting<NceGpuPath, true> nce_gpu_path{linkage,           NceGpuPath::Emulation,
+                                                     NceGpuPath::Emulation, NceGpuPath::Nvn,
+                                                     "nce_gpu_path",    Category::Cpu,
+                                                     Specialization::Radio};
     SwitchableSetting<CpuAccuracy, true> cpu_accuracy{linkage, CpuAccuracy::Auto,
                                                       "cpu_accuracy", Category::Cpu};
     SwitchableSetting<CpuClock> cpu_clock{linkage,
@@ -331,6 +355,18 @@ struct Values {
                                                                 linkage, true, "cpuopt_unsafe_ignore_global_monitor", Category::CpuUnsafe};
 
     // Renderer
+    // Off: the game always renders SDR. On: HDR whenever the surface offers an HDR format.
+    // Auto: HDR while the monitor showing the game runs in HDR, where the host can tell (Windows;
+    // elsewhere SDR). The game is told HDR only while the swapchain really presents HDR.
+    SwitchableSetting<HdrMode> hdr_mode{linkage, HdrMode::Off, "hdr_mode", Category::Renderer};
+    // HDR10: 10-bit PQ BT.2020 swapchain. scRGB: 16-bit float linear BT.709, for displays or
+    // drivers that band with 10-bit (reported on NVIDIA in fullscreen).
+    SwitchableSetting<HdrSwapchain> hdr_swapchain{linkage, HdrSwapchain::Hdr10, "hdr_swapchain",
+                                                  Category::Renderer};
+    SwitchableSetting<u16, true> hdr_reference_white{linkage, 0, 0, 1000, "hdr_reference_white",
+                                                  Category::Renderer, Specialization::Scalar};
+    SwitchableSetting<u16, true> hdr_peak_luminance{linkage, 0, 0, 10000, "hdr_peak_luminance",
+                                                 Category::Renderer, Specialization::Scalar};
     SwitchableSetting<RendererBackend, true> renderer_backend{linkage,
 #if defined(__sun__) || defined(__managarm__)
         RendererBackend::OpenGL_GLSL,
@@ -357,6 +393,18 @@ struct Values {
                                                   true,
                                                   true};
 
+    // Lichii: caps how often the game's own compositor presents, so the game itself is paced to
+    // this rate instead of only the display. 0 keeps the game's vblank and swap interval.
+    SwitchableSetting<u32, true> fps_limit{linkage,
+                                           0,
+                                           0,
+                                           480,
+                                           "fps_limit",
+                                           Category::Renderer,
+                                           Specialization::Countable,
+                                           true,
+                                           true};
+
     SwitchableSetting<ScalingFilter> scaling_filter{linkage,
                                                     ScalingFilter::NearestNeighbor,
                                                     "scaling_filter",
@@ -378,6 +426,36 @@ struct Values {
                                                            Specialization::Percentage,
                                                        true,
                                                        true};
+    // bak113: FSR4 (AMD FSR 4 on the Hexagon NPU) options, shown with that window adapting filter
+    SwitchableSetting<Fsr4Quality> fsr4_quality{linkage,
+                                                Fsr4Quality::Auto,
+                                                "fsr4_quality",
+                                                Category::Renderer,
+                                                Specialization::Default,
+                                                true,
+                                                true};
+    SwitchableSetting<bool> fsr4_use_npu{linkage,
+                                         true,
+                                         "fsr4_use_npu",
+                                         Category::Renderer,
+                                         Specialization::Default,
+                                         true,
+                                         true};
+    SwitchableSetting<Fsr4NpuPerf> fsr4_npu_perf{linkage,
+                                                 Fsr4NpuPerf::Burst,
+                                                 "fsr4_npu_perf",
+                                                 Category::Renderer,
+                                                 Specialization::Default,
+                                                 true,
+                                                 true};
+    // bak116: present-path FSR4 hands a frame larger than its model input to FSR1 (off by default; per game)
+    SwitchableSetting<bool> fsr4_fallback_fsr1{linkage,
+                                               false,
+                                               "fsr4_fallback_fsr1",
+                                               Category::Renderer,
+                                               Specialization::Default,
+                                               true,
+                                               true};
     SwitchableSetting<AspectRatio, true> aspect_ratio{linkage,
                                                       AspectRatio::R16_9,
                                                       "aspect_ratio",
@@ -581,6 +659,37 @@ struct Values {
 
     SwitchableSetting<bool> use_video_framerate{linkage, false, "use_video_framerate",
                                                 Category::RendererAdvanced};
+
+    SwitchableSetting<NativeAsyncDraws> native_async_draws{linkage,
+                                                           NativeAsyncDraws::Wait,
+                                                           "native_async_draws",
+                                                           Category::RendererAdvanced,
+                                                           Specialization::Default,
+                                                           true,
+                                                           true};
+
+    SwitchableSetting<u32, true> native_pipeline_wait_ms{linkage,
+                                                         8,
+                                                         1,
+                                                         100,
+                                                         "native_pipeline_wait_ms",
+                                                         Category::RendererAdvanced,
+                                                         Specialization::Countable,
+                                                         true,
+                                                         true};
+
+    // Mario Kart World: select a fixed or dynamic in-game frame-rate mode (loader/nso.cpp).
+    SwitchableSetting<bool> mkw_30fps{linkage, false, "mkw_30fps", Category::RendererAdvanced};
+    SwitchableSetting<bool> mkw_dynamic_fps{linkage, false, "mkw_dynamic_fps",
+                                            Category::RendererAdvanced};
+
+    // Hyrule Warriors: Age of Imprisonment: 30 FPS at normal game speed while 60 can't be held,
+    // or always (core/hle/service/nx2_frame_interval.h).
+    SwitchableSetting<bool> hyrule_dynamic_fps{linkage, false, "hyrule_dynamic_fps",
+                                               Category::RendererAdvanced, Specialization::Default,
+                                               true, true};
+    SwitchableSetting<bool> hyrule_30fps{linkage, false, "hyrule_30fps", Category::RendererAdvanced,
+                                         Specialization::Default, true, true};
 
     SwitchableSetting<bool> use_reactive_flushing{linkage,
 #ifdef __ANDROID__
@@ -976,6 +1085,19 @@ bool IsNceEnabled();
 
 void SetCurrentProgramID(u64 program_id);
 u64 GetCurrentProgramID();
+
+// Whether the program being loaded is a Switch 2 one (set by the core before the GPU starts).
+void SetCurrentProgramIsSwitch2(bool is_switch2);
+bool CurrentProgramIsSwitch2();
+
+/// Whether GPU-written memory is flushed back when the CPU reads it: the setting, or a title
+/// that requires it.
+bool ReactiveFlushing();
+
+// The ASTC recompression in effect: astc_recompression, unless the renderer picked another one
+// for the running program (the configuration is left as is). The core clears it on load.
+AstcRecompression GetAstcRecompression();
+void SetAstcRecompressionOverride(std::optional<AstcRecompression> recompression);
 
 bool IsOpenGL();
 

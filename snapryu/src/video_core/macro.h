@@ -6,11 +6,19 @@
 
 #pragma once
 
+#include <bitset>
 #include <memory>
+#include "video_core/macro_memo.h"
+#include "video_core/macro_turing.h"
+
+namespace Tegra {
+class TuringMacroJit;
+}
 #include <span>
 #include <variant>
 #include <vector>
 #include <ankerl/unordered_dense.h>
+#include "common/container/unordered_map.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
 
@@ -223,10 +231,16 @@ struct MacroEngine {
     MacroEngine(bool is_interpreted_) noexcept : is_interpreted{is_interpreted_} {}
     // Store the uploaded macro code to compile them when they're called.
     inline void AddCode(u32 method, u32 data) noexcept {
+        if (native_turing) {
+            if (native_write_offset < native_code.size()) native_code[native_write_offset++] = data;
+            ++native_code_generation;
+            return;
+        }
         uploaded_macro_code[method].push_back(data);
     }
     // Clear the code associated with a method.
     inline void ClearCode(u32 method) noexcept {
+        if (native_turing) { native_write_offset = u64{method} * 3 < native_code.size() ? method * 3 : static_cast<u32>(native_code.size()); return; }
         macro_cache.erase(method);
         uploaded_macro_code.erase(method);
     }
@@ -240,6 +254,31 @@ struct MacroEngine {
     ankerl::unordered_dense::map<u32, CacheInfo> macro_cache;
     ankerl::unordered_dense::map<u32, std::vector<u32>> uploaded_macro_code;
     bool is_interpreted;
+    bool native_turing{};
+    bool native_execution_failed{};
+    u32 native_write_offset{};
+    std::array<u32, 0x8000> native_code{};
+    TuringMacroInterpreter native_interpreter;
+    std::vector<u32> native_fifo;
+    // Calls replayed instead of interpreted (macro_memo.h), and what the current call wrote.
+    u64 native_code_generation{};
+    BasicMacroMemo<::Common::unordered_map<u64, u32, MacroMemoHash>> native_memo;
+    /// The macro code compiled to x86-64 (EDEN_NX2_MME_JIT=0 turns it off), created on first use.
+    std::shared_ptr<TuringMacroJit> native_jit;
+    MacroMemoPairs native_writes;
+    u64 native_calls{};
+    /// Set while the split GPU thread's back runs a call in its front's place (Maxwell3D::
+    /// FrontRunOnBack): the 3D registers the call can write. Such a call uses no data RAM; its
+    /// writes to other registers are counted in split_unexpected_writes.
+    const std::bitset<0xe00>* split_writes{};
+    u64 split_unexpected_writes{};
+};
+
+struct NativeMacroContext {
+    MacroEngine engine{true};
+    std::array<u32, 0x80> positions{};
+    MacroEngine compute_engine{true};
+    std::array<u32, 0x80> compute_positions{};
 };
 
 } // namespace Tegra

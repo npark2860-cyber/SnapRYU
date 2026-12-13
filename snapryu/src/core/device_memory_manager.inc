@@ -173,21 +173,31 @@ template <typename Traits>
 DeviceMemoryManager<Traits>::DeviceMemoryManager(const DeviceMemory& device_memory_)
     : physical_base{uintptr_t(device_memory_.buffer.BackingBasePointer())}
     , device_inter{nullptr}
-    , compressed_device_addr(1ULL << ((Settings::values.memory_layout_mode.GetValue() == Settings::MemoryLayout::Memory_4Gb ? physical_min_bits : physical_max_bits) - Memory::YUZU_PAGEBITS))
+    , compressed_device_addr(1ULL << (PhysicalBits() - Memory::YUZU_PAGEBITS))
     , tracked_entries(device_as_size >> Memory::YUZU_PAGEBITS)
 {
     impl = std::make_unique<DeviceMemoryManagerAllocator<Traits>>();
     cached_pages = std::make_unique<CachedPages>();
 
-    const size_t total_virtual = device_as_size >> Memory::YUZU_PAGEBITS;
-    for (size_t i = 0; i < total_virtual; i++) {
-        tracked_entries[i].compressed_physical_ptr = 0;
-        tracked_entries[i].continuity_tracker = 1;
-        tracked_entries[i].cpu_backing_address = 0;
+    // Both tables come zeroed from the OS (VirtualBuffer) and are left untouched until used:
+    // with the 64 GiB device space the tracked entries are 256 MiB. continuity_tracker holds the
+    // run length minus one, so zero is the old initial run of one page.
+}
+
+template <typename Traits>
+size_t DeviceMemoryManager<Traits>::PhysicalBits() {
+    if (Settings::CurrentProgramIsSwitch2()) {
+        // 12 GiB layout plus nx2 graphics server memory, whatever the Switch 1 layout setting
+        return physical_huge_bits;
     }
-    const size_t total_phys = 1ULL << ((Settings::values.memory_layout_mode.GetValue() == Settings::MemoryLayout::Memory_4Gb ? physical_min_bits : physical_max_bits) - Memory::YUZU_PAGEBITS);
-    for (size_t i = 0; i < total_phys; i++) {
-        compressed_device_addr[i] = 0;
+    switch (Settings::values.memory_layout_mode.GetValue()) {
+    case Settings::MemoryLayout::Memory_4Gb:
+        return physical_min_bits;
+    case Settings::MemoryLayout::Memory_6Gb:
+    case Settings::MemoryLayout::Memory_8Gb:
+        return physical_max_bits;
+    default:
+        return physical_huge_bits;
     }
 }
 
@@ -221,9 +231,25 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     size_t start_page_d = address >> Memory::YUZU_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
     std::scoped_lock lk(mapping_guard);
+    // Switch 2 kept pages: the page's memory gets what was written meanwhile before anyone can
+    // see it. kept_count stays 0 for Switch 1 titles.
+    std::unique_lock<std::mutex> kept_lock{kept_mutex, std::defer_lock};
+    if (kept_count.load(std::memory_order_acquire) != 0) [[unlikely]] {
+        kept_lock.lock();
+    }
     for (size_t i = 0; i < num_pages; i++) {
         const VAddr new_vaddress = virtual_address + i * Memory::YUZU_PAGESIZE;
         auto* ptr = process_memory->GetPointerSilent(Common::ProcessAddress(new_vaddress));
+        if (kept_lock.owns_lock() && ptr != nullptr) [[unlikely]] {
+            if (const auto kept = kept_pages.find(start_page_d + i); kept != kept_pages.end()) {
+                if (kept->second) {
+                    std::memcpy(ptr, kept->second->data(), sizeof(KeptPage));
+                    std::atomic_thread_fence(std::memory_order_release);
+                }
+                kept_pages.erase(kept);
+                kept_count.store(kept_pages.size(), std::memory_order_release);
+            }
+        }
         if (ptr == nullptr) [[unlikely]] {
             tracked_entries[start_page_d + i].compressed_physical_ptr = 0;
             continue;
@@ -245,6 +271,7 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
         impl->multi_dev_address.Register(new_dev, start_id);
     }
     t_slot = {};
+    translation_generation.fetch_add(1, std::memory_order_release);
     if (track) {
         TrackContinuityImpl(address, virtual_address, size, asid);
     }
@@ -258,6 +285,13 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     size_t num_pages = Common::AlignUp(size, Memory::YUZU_PAGESIZE) >> Memory::YUZU_PAGEBITS;
     device_inter->InvalidateRegion(address, size);
     std::scoped_lock lk(mapping_guard);
+    if (kept_count.load(std::memory_order_acquire) != 0) [[unlikely]] {
+        std::scoped_lock kept_lock{kept_mutex};
+        for (size_t i = 0; i < num_pages; i++) {
+            kept_pages.erase(start_page_d + i);
+        }
+        kept_count.store(kept_pages.size(), std::memory_order_release);
+    }
     for (size_t i = 0; i < num_pages; i++) {
         auto phys_addr = tracked_entries[start_page_d + i].compressed_physical_ptr;
         tracked_entries[start_page_d + i].compressed_physical_ptr = 0;
@@ -279,6 +313,7 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         }
     }
     t_slot = {};
+    translation_generation.fetch_add(1, std::memory_order_release);
 }
 template <typename Traits>
 void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtual_address,
@@ -299,14 +334,14 @@ void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtu
             page_count = 1;
         }
         last_ptr = new_ptr;
-        tracked_entries[start_page_d + index].continuity_tracker = static_cast<u32>(page_count);
+        tracked_entries[start_page_d + index].continuity_tracker = static_cast<u32>(page_count - 1);
     }
 }
 template <typename Traits>
 u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) {
     size_t page_index = src_addr >> page_bits;
     size_t subbits = src_addr & page_mask;
-    if ((static_cast<size_t>(tracked_entries[page_index].continuity_tracker) << page_bits) >= size + subbits) {
+    if ((static_cast<size_t>(tracked_entries[page_index].continuity_tracker + 1) << page_bits) >= size + subbits) {
         return GetPointer<u8>(src_addr);
     }
     return nullptr;
@@ -316,7 +351,7 @@ template <typename Traits>
 const u8* DeviceMemoryManager<Traits>::GetSpan(const DAddr src_addr, const std::size_t size) const {
     size_t page_index = src_addr >> page_bits;
     size_t subbits = src_addr & page_mask;
-    if ((static_cast<size_t>(tracked_entries[page_index].continuity_tracker) << page_bits) >= size + subbits) {
+    if ((static_cast<size_t>(tracked_entries[page_index].continuity_tracker + 1) << page_bits) >= size + subbits) {
         return GetPointer<u8>(src_addr);
     }
     return nullptr;
@@ -381,12 +416,92 @@ T DeviceMemoryManager<Traits>::Read(DAddr address) const {
 }
 
 template <typename Traits>
+void DeviceMemoryManager<Traits>::KeepWrites(DAddr address, size_t size) {
+    if (size == 0) {
+        return;
+    }
+    const size_t first = address >> Memory::YUZU_PAGEBITS;
+    const size_t last = (address + size - 1) >> Memory::YUZU_PAGEBITS;
+    std::scoped_lock lk(kept_mutex);
+    for (size_t page = first; page <= last; ++page) {
+        if (tracked_entries[page].compressed_physical_ptr == 0) {
+            kept_pages.try_emplace(page);
+        }
+    }
+    kept_count.store(kept_pages.size(), std::memory_order_release);
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::ReadKept(DAddr address, void* dest_pointer, size_t size) {
+    if (kept_count.load(std::memory_order_acquire) == 0) [[likely]] {
+        return false;
+    }
+    std::scoped_lock lk(kept_mutex);
+    bool handled = false;
+    auto* dest = static_cast<u8*>(dest_pointer);
+    while (size != 0) {
+        const size_t page = address >> Memory::YUZU_PAGEBITS;
+        const size_t offset = address & Memory::YUZU_PAGEMASK;
+        const size_t amount = (std::min<size_t>)(Memory::YUZU_PAGESIZE - offset, size);
+        if (const auto phys = tracked_entries[page].compressed_physical_ptr; phys != 0) {
+            handled = true; // mapped since the caller looked
+            std::memcpy(dest,
+                        GetPointerFromRaw<u8>((PAddr(phys - 1) << Memory::YUZU_PAGEBITS) + offset),
+                        amount);
+        } else if (const auto kept = kept_pages.find(page); kept != kept_pages.end()) {
+            handled = true;
+            if (kept->second) {
+                std::memcpy(dest, kept->second->data() + offset, amount);
+            } else {
+                std::memset(dest, 0, amount);
+            }
+        } else {
+            std::memset(dest, 0, amount);
+        }
+        address += amount;
+        dest += amount;
+        size -= amount;
+    }
+    return handled;
+}
+
+template <typename Traits>
+bool DeviceMemoryManager<Traits>::WriteKept(DAddr address, const void* src_pointer, size_t size) {
+    if (kept_count.load(std::memory_order_acquire) == 0) [[likely]] {
+        return false;
+    }
+    std::scoped_lock lk(kept_mutex);
+    bool handled = false;
+    const auto* src = static_cast<const u8*>(src_pointer);
+    while (size != 0) {
+        const size_t page = address >> Memory::YUZU_PAGEBITS;
+        const size_t offset = address & Memory::YUZU_PAGEMASK;
+        const size_t amount = (std::min<size_t>)(Memory::YUZU_PAGESIZE - offset, size);
+        if (const auto phys = tracked_entries[page].compressed_physical_ptr; phys != 0) {
+            handled = true;
+            std::memcpy(GetPointerFromRaw<u8>((PAddr(phys - 1) << Memory::YUZU_PAGEBITS) + offset),
+                        src, amount);
+        } else if (const auto kept = kept_pages.find(page); kept != kept_pages.end()) {
+            handled = true;
+            if (!kept->second) {
+                kept->second = std::make_unique<KeptPage>();
+            }
+            std::memcpy(kept->second->data() + offset, src, amount);
+        }
+        address += amount;
+        src += amount;
+        size -= amount;
+    }
+    return handled;
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::WalkBlock(DAddr addr, std::size_t size, auto on_unmapped, auto on_memory, auto increment) {
     std::size_t remaining_size = size;
     std::size_t page_index = addr >> Memory::YUZU_PAGEBITS;
     std::size_t page_offset = addr & Memory::YUZU_PAGEMASK;
     while (remaining_size) {
-        const size_t next_pages = std::size_t(tracked_entries[page_index].continuity_tracker);
+        const size_t next_pages = std::size_t(tracked_entries[page_index].continuity_tracker) + 1;
         const std::size_t copy_amount = (std::min)((next_pages << Memory::YUZU_PAGEBITS) - page_offset, remaining_size);
         const auto current_vaddr = u64((page_index << Memory::YUZU_PAGEBITS) + page_offset);
         SCOPE_EXIT{
@@ -432,6 +547,9 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
+            if (ReadKept(current_vaddr, dest_pointer, copy_amount)) [[unlikely]] {
+                return;
+            }
             LOG_ERROR(
                 HW_Memory,
                 "Unmapped Device ReadBlock @ {:#016x} (start address = {:#016x}, size = {})",
@@ -451,6 +569,9 @@ void DeviceMemoryManager<Traits>::WriteBlock(DAddr address, const void* src_poin
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
+            if (WriteKept(current_vaddr, src_pointer, copy_amount)) [[unlikely]] {
+                return;
+            }
             LOG_ERROR(
                 HW_Memory,
                 "Unmapped Device WriteBlock @ {:#016x} (start address = {:#016x}, size = {})",
@@ -490,6 +611,9 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
+            if (ReadKept(current_vaddr, dest_pointer, copy_amount)) [[unlikely]] {
+                return;
+            }
             LOG_ERROR(
                 HW_Memory,
                 "Unmapped Device ReadBlock @ {:#016x} (start address = {:#016x}, size = {})",
@@ -510,6 +634,9 @@ void DeviceMemoryManager<Traits>::WriteBlockUnsafe(DAddr address, const void* sr
     WalkBlock(
         address, size,
         [&](size_t copy_amount, DAddr current_vaddr) {
+            if (WriteKept(current_vaddr, src_pointer, copy_amount)) [[unlikely]] {
+                return;
+            }
             LOG_ERROR(
                 HW_Memory,
                 "Unmapped Device WriteBlock @ {:#016x} (start address = {:#016x}, size = {})",

@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cmath>
+#include <cstdlib>
 #include <variant>
 #include "video_core/present.h"
 #include "video_core/renderer_vulkan/present/anti_alias_pass.h"
@@ -12,6 +14,7 @@
 #undef BadValue
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
+#include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
@@ -56,7 +59,7 @@ VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
 
 } // Anonymous namespace
 
-Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler& scheduler_, Tegra::MaxwellDeviceMemoryManager& device_memory_, size_t image_count_, VkExtent2D output_size, VkDescriptorSetLayout layout, const PresentFilters& filters_)
+Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler& scheduler_, Tegra::MaxwellDeviceMemoryManager& device_memory_, size_t image_count_, VkExtent2D output_size, VkDescriptorSetLayout layout, const PresentFilters& filters_, std::shared_ptr<Fsr4Npu>& fsr4_state_)
     : memory_allocator(memory_allocator_)
     , scheduler(scheduler_)
     , device_memory(device_memory_)
@@ -71,6 +74,25 @@ Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler
         sr_filter.emplace<SGSR>(device, memory_allocator, image_count, output_size, false);
     } else if (filters.get_scaling_filter() == Settings::ScalingFilter::SgsrEdge) {
         sr_filter.emplace<SGSR>(device, memory_allocator, image_count, output_size, true);
+    } else if (filters.get_scaling_filter() == Settings::ScalingFilter::Fsr4Npu && image_count_ > 1) {
+        // Only the swapchain blit runs FSR4. The applet capture layer (RenderAppletCaptureLayer, every
+        // frame) and screenshots blit with one image: there FSR4 made a second NPU instance whose
+        // sync wait and HTP session ran beside the visible one each frame (two "FSR4 NPU mode" lines).
+        // One FSR4 state per blit (BlitScreen::fsr4_state), shared by every layer and kept when the
+        // layers are rebuilt: a new state (new history, new NPU session) only when the kept one
+        // cannot serve this swapchain (more images than its slots) or a higher tier is wanted.
+        fsr4_state = &fsr4_state_;
+        if (!fsr4_state_ || !fsr4_state_->CanServe(image_count, output_size)) {
+            if (fsr4_state_) {
+                scheduler.Finish();
+                device.GetLogical().WaitIdle();
+                fsr4_state_.reset(); // its NPU session ends before the next one starts
+            }
+            fsr4_state_ = std::make_shared<Fsr4Npu>(device, memory_allocator, image_count, output_size);
+        }
+        // bak116: the FSR1 that takes the frames FSR4 cannot improve when fsr4_fallback_fsr1 is on (read each frame,
+        // ConfigureDraw); made with FSR4 so the setting can be switched while running
+        fsr4_fallback.emplace(device, memory_allocator, image_count, output_size);
     }
 }
 
@@ -91,7 +113,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     const u32 scaled_height = texture_info ? texture_info->scaled_height : texture_height;
     const bool use_accelerated = texture_info.has_value();
 
-    RefreshResources(device, framebuffer);
+    RefreshResources(device, framebuffer, !use_accelerated);
     SetAntiAliasPass(device);
 
     // Finish any pending renderpass
@@ -127,6 +149,54 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     } else if (auto* sgsr = std::get_if<SGSR>(&sr_filter)) {
         source_image_view = sgsr->Draw(device, scheduler, image_index, source_image, source_image_view, render_extent, crop_rect);
         crop_rect = {0, 0, 1, 1};
+    } else if (fsr4_state && *fsr4_state && fsr4_allowed) {
+        if (!Fsr4Npu::WasActiveInGamePassRecently()) {
+            const u32 target_h = layout.screen.GetHeight();
+            const u32 src_crop_h = static_cast<u32>(std::round(
+                std::abs(crop_rect.bottom - crop_rect.top) * static_cast<f32>(render_extent.height)));
+            if ((*fsr4_state)->ShouldUpgradeTier(target_h, src_crop_h)) {
+                scheduler.Finish();
+                device.GetLogical().WaitIdle();
+                fsr4_state->reset(); // replaced in the shared slot: every layer uses the new one
+                *fsr4_state = std::make_shared<Fsr4Npu>(
+                    device, memory_allocator, image_count,
+                    VkExtent2D{layout.screen.GetWidth(), target_h}, src_crop_h);
+            }
+            Fsr4Npu* const fsr4 = fsr4_state->get();
+            // bak115/bak116: FSR4's model takes a fixed input (960x540 or 1280x720). A source larger than that is
+            // shrunk to it first (Fixed 1080p TotK: 1920x1080 to 960x540, three quarters of its pixels gone) and can
+            // lose to FSR1, which keeps the whole source. With the per-game setting fsr4_fallback_fsr1 on (default off:
+            // Xenoblade 3's 1920x1080 reconstruction looks right through FSR4), such frames go to FSR1 instead.
+            // SNAPRYU_FSR4_FALLBACK_FSR1=1/0 overrides the setting.
+            static const int fallback_env = [] {
+                const char* e = std::getenv("SNAPRYU_FSR4_FALLBACK_FSR1");
+                return e && (e[0] == '0' || e[0] == '1') ? e[0] - '0' : -1;
+            }();
+            const bool fallback_on = fallback_env >= 0 ? fallback_env == 1 : Settings::values.fsr4_fallback_fsr1.GetValue();
+            const VkExtent2D lr = fsr4->InputExtent();
+            const u32 src_crop_w = static_cast<u32>(std::round(
+                std::abs(crop_rect.right - crop_rect.left) * static_cast<f32>(render_extent.width)));
+            const bool larger_src = static_cast<f32>(src_crop_w) > static_cast<f32>(lr.width) * 1.15f ||
+                                    static_cast<f32>(src_crop_h) > static_cast<f32>(lr.height) * 1.15f;
+            const bool larger = fsr4_fallback.has_value() && fallback_on && larger_src;
+            const int state = (fallback_on ? 2 : 0) | (larger ? 1 : 0);
+            if (fsr4_fallback_state != state) {
+                fsr4_fallback_state = state;
+                LOG_INFO(Render_Vulkan, "FSR4 present: source {}x{}, model input {}x{}, fsr4_fallback_fsr1 {}{}: {}",
+                         src_crop_w, src_crop_h, lr.width, lr.height, fallback_on ? "on" : "off",
+                         fallback_env >= 0 ? " (SNAPRYU_FSR4_FALLBACK_FSR1)" : "",
+                         larger ? "FSR1 for this source (larger than FSR4's input)"
+                                : larger_src ? "FSR4 (source larger than its input, shrunk first)" : "FSR4");
+            }
+            if (larger) {
+                source_image_view = fsr4_fallback->Draw(device, scheduler, image_index, source_image,
+                                                        source_image_view, render_extent, crop_rect);
+            } else {
+                source_image_view = fsr4->Draw(device, scheduler, image_index, source_image,
+                                               source_image_view, render_extent, crop_rect);
+            }
+            crop_rect = {0, 0, 1, 1};
+        }
     }
 
     SetMatrixData(device, *out_push_constants, layout);
@@ -174,20 +244,27 @@ void Layer::CreateRawImages(const Device& device, const Tegra::FramebufferConfig
     }
 }
 
-void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
-    if (framebuffer.width == raw_width && framebuffer.height == raw_height &&
-        framebuffer.pixel_format == pixel_format && !raw_images.empty()) {
-        return;
+void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer,
+                             bool need_raw_images) {
+    if (resource_ticks.size() != image_count) {
+        resource_ticks.resize(image_count);
     }
-
-    raw_width = framebuffer.width;
-    raw_height = framebuffer.height;
-    pixel_format = framebuffer.pixel_format;
-    anti_alias.emplace<std::monostate>();
-
-    ReleaseRawImages();
-    CreateStagingBuffer(device, framebuffer);
-    CreateRawImages(device, framebuffer);
+    if (!raw_size_known || framebuffer.width != raw_width || framebuffer.height != raw_height ||
+        framebuffer.pixel_format != pixel_format) {
+        raw_size_known = true;
+        raw_width = framebuffer.width;
+        raw_height = framebuffer.height;
+        pixel_format = framebuffer.pixel_format;
+        anti_alias.emplace<std::monostate>();
+        ReleaseRawImages();
+    }
+    // The raw images and their upload buffer (image_count framebuffers each, ~190 MiB at 4K) are
+    // only read when the texture cache has no image for the framebuffer; most games never need
+    // them, so they are made on first use.
+    if (need_raw_images && raw_images.empty()) {
+        CreateStagingBuffer(device, framebuffer);
+        CreateRawImages(device, framebuffer);
+    }
 }
 
 void Layer::SetAntiAliasPass(const Device& device) {

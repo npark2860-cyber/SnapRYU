@@ -37,12 +37,15 @@ public:
         {
             // Notify the running thread to change state.
             std::unique_lock run_lk{m_should_run_mutex};
+            if (m_stop_source.stop_requested()) {
+                return;
+            }
             m_should_run = should_run;
             m_should_run_cv.notify_one();
         }
 
-        // Wait until paused, if pausing.
-        if (!should_run) {
+        // Wait until paused, if pausing and not already stopping/finished.
+        if (!should_run && !m_stop_source.stop_requested() && !isFinished()) {
             m_stopped.Wait();
         }
     }
@@ -59,8 +62,12 @@ public:
      * Requests for the emulation thread to immediately stop running
      */
     void ForceStop() {
-        LOG_WARNING(Frontend, "Force stopping EmuThread");
-        m_stop_source.request_stop();
+        std::unique_lock run_lk{m_should_run_mutex};
+        if (m_stop_source.request_stop()) {
+            LOG_WARNING(Frontend, "Force stopping EmuThread");
+            m_stopped.Set();
+            m_should_run_cv.notify_all();
+        }
     }
 
 private:

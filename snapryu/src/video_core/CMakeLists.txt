@@ -14,6 +14,30 @@ if(LIBVA_FOUND)
 endif()
 
 add_library(video_core STATIC
+    native_lowering.cpp
+    native_lowering.h
+    shader_jobs.cpp
+    shader_jobs.h
+    shader_stage_translation.cpp
+    shader_stage_translation.h
+    textures/unswizzle_worker.cpp
+    textures/unswizzle_worker.h
+    gpu_split.cpp
+    gpu_split.h
+    host1x/h264_packet.h
+    host1x/nx2_video_decoder.cpp
+    host1x/nx2_video_decoder.h
+    macro_turing.h
+    macro_turing_jit.h
+    native_qmd.h
+    nx2.h
+    nx2_async_readback.h
+    nx2_backx.h
+    nx2_fast_draw.cpp
+    nx2_fast_draw.h
+    nx2_list_grid.cpp
+    nx2_list_grid.h
+    nx2_perf.h
     buffer_cache/buffer_base.h
     buffer_cache/buffer_cache_base.h
     buffer_cache/buffer_cache.cpp
@@ -123,6 +147,12 @@ add_library(video_core STATIC
     renderer_vulkan/present/filters.h
     renderer_vulkan/present/fsr.cpp
     renderer_vulkan/present/fsr.h
+    renderer_vulkan/present/fsr4_npu.cpp
+    renderer_vulkan/present/fsr4_npu.h
+    renderer_vulkan/totk_fsr4.cpp
+    renderer_vulkan/totk_fsr4.h
+    renderer_vulkan/totk_probe.h
+    frame_gen/npu/fsr4_npu_runtime.h
     renderer_vulkan/present/fxaa.cpp
     renderer_vulkan/present/fxaa.h
     renderer_vulkan/present/layer.cpp
@@ -379,6 +409,29 @@ endif()
 
 target_link_libraries(video_core PUBLIC common core)
 target_link_libraries(video_core PUBLIC shader_recompiler stb bc_decoder gpu_logging)
+
+# NVN path (SnapRYU_UT docs NVN_HOST_BRIDGE.md): the NVN host layer (src/nvn_host) on this backend's device, and its shaders
+# through Eden's recompiler and this backend's pipeline cache (nvn/, lane B). Only where the layer is built (Windows ARM64 NCE)
+if (TARGET nvn_host)
+    target_sources(video_core PRIVATE
+        nvn/nvn_pipeline_key.cpp
+        nvn/nvn_pipeline_key.h
+        nvn/nvn_shader_bridge.cpp
+        nvn/nvn_shader_bridge.h
+        nvn/nvn_shader_env.cpp
+        nvn/nvn_shader_env.h
+        nvn/nvn_vertex_ab.h
+        renderer_vulkan/nvn_bridge_device.cpp
+        renderer_vulkan/nvn_bridge_device.h
+        renderer_vulkan/nvn_display.cpp
+        renderer_vulkan/nvn_display.h
+        vulkan_common/nvn_memory_coordinator.cpp
+        vulkan_common/nvn_memory_coordinator.h
+        vulkan_common/nvn_memory_ledger.h
+    )
+    target_link_libraries(video_core PRIVATE nvn_host)
+    target_compile_definitions(video_core PRIVATE SNAPRYU_NVN_HOST=1)
+endif()
 if (ENABLE_OPENGL)
     target_link_libraries(video_core PUBLIC glad)
 endif()
@@ -394,6 +447,7 @@ target_link_options(video_core PRIVATE ${FFmpeg_LDFLAGS})
 
 add_dependencies(video_core host_shaders)
 target_include_directories(video_core PRIVATE ${HOST_SHADERS_INCLUDE})
+target_include_directories(video_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/frame_gen/npu/onnxruntime)
 
 target_link_libraries(video_core PRIVATE sirit::sirit)
 

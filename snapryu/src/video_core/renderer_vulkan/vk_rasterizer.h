@@ -134,6 +134,11 @@ public:
     void LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                            const VideoCore::DiskResourceLoadCallback& callback) override;
 
+    /// The shader and pipeline cache, shared with the NVN path's shaders (nvn_bridge_device.h)
+    PipelineCache& GetPipelineCache() noexcept {
+        return pipeline_cache;
+    }
+
     void InitializeChannel(Tegra::Control::ChannelState& channel) override;
 
     void BindChannel(Tegra::Control::ChannelState& channel) override;

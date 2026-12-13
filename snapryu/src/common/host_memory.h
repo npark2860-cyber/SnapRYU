@@ -22,6 +22,10 @@ enum class MemoryPermission : u32 {
 };
 DECLARE_ENUM_FLAG_OPERATORS(MemoryPermission)
 
+// vfix (Windows): called with [address, address+length) after HostMemory itself makes guest pages writable
+// (a partial unmap's remainders mapped back at PAGE_READWRITE); the core sets it to tell the NVN layer's write watch.
+void SetHostWritableHook(void (*fn)(uintptr_t address, size_t length));
+
 /**
  * A low level linear memory buffer, which supports multiple mappings
  * Its purpose is to rebuild a given sparse memory layout, including mirrors.
@@ -96,6 +100,11 @@ public:
 
     void ClearBackingRegion(size_t physical_offset, size_t length, u32 fill_value);
 
+    // nx2 port: Lichii marks cold guest memory here (MADV_COLD / page-out). SnapRYU keeps its own
+    // backing (Windows NCE); this is a hint only, so it does nothing here.
+    void HintCold([[maybe_unused]] size_t physical_offset, [[maybe_unused]] size_t length,
+                  [[maybe_unused]] std::optional<size_t> virtual_offset = std::nullopt) const {}
+
     [[nodiscard]] u8* BackingBasePointer() noexcept {
         return backing_base;
     }
@@ -109,6 +118,10 @@ public:
     [[nodiscard]] const u8* VirtualBasePointer() const noexcept {
         return virtual_base;
     }
+
+    // s28 (NVN path): a new view of the backing memory, the runs [offsets[i], offsets[i] + lengths[i]) side by side at one fresh address range, or null.
+    // Windows only; never unmapped. The NVN layer imports a memory pool there when the game's range is not one run of the backing (it crosses two views)
+    [[nodiscard]] u8* MapBackingRuns(const size_t* offsets, const size_t* lengths, size_t count);
 
     bool IsInVirtualRange(void* address) const noexcept {
         return address >= virtual_base && address < virtual_base + virtual_size;

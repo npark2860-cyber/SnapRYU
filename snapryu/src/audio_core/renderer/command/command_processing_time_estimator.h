@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -128,7 +127,7 @@ private:
     u32 buffer_count{};
 };
 
-class CommandProcessingTimeEstimatorVersion3 final : public ICommandProcessingTimeEstimator {
+class CommandProcessingTimeEstimatorVersion3 : public ICommandProcessingTimeEstimator {
 public:
     CommandProcessingTimeEstimatorVersion3(u32 sample_count_, u32 buffer_count_)
         : sample_count{sample_count_}, buffer_count{buffer_count_} {}
@@ -164,91 +163,31 @@ public:
     u32 Estimate(const CaptureCommand& command) const override;
     u32 Estimate(const CompressorCommand& command) const override;
 
-private:
+protected:
     u32 sample_count{};
+
+private:
     u32 buffer_count{};
 };
 
-class CommandProcessingTimeEstimatorVersion4 final : public ICommandProcessingTimeEstimator {
+// Later revisions inherit the preceding costs and override only commands whose timing changed.
+class CommandProcessingTimeEstimatorVersion4 : public CommandProcessingTimeEstimatorVersion3 {
 public:
-    CommandProcessingTimeEstimatorVersion4(u32 sample_count_, u32 buffer_count_)
-        : sample_count{sample_count_}, buffer_count{buffer_count_} {}
+    using CommandProcessingTimeEstimatorVersion3::CommandProcessingTimeEstimatorVersion3;
+    using CommandProcessingTimeEstimatorVersion3::Estimate;
 
-    u32 Estimate(const PcmInt16DataSourceVersion1Command& command) const override;
-    u32 Estimate(const PcmInt16DataSourceVersion2Command& command) const override;
-    u32 Estimate(const PcmFloatDataSourceVersion1Command& command) const override;
-    u32 Estimate(const PcmFloatDataSourceVersion2Command& command) const override;
-    u32 Estimate(const AdpcmDataSourceVersion1Command& command) const override;
-    u32 Estimate(const AdpcmDataSourceVersion2Command& command) const override;
-    u32 Estimate(const VolumeCommand& command) const override;
-    u32 Estimate(const VolumeRampCommand& command) const override;
-    u32 Estimate(const BiquadFilterCommand& command) const override;
-    u32 Estimate(const MixCommand& command) const override;
-    u32 Estimate(const MixRampCommand& command) const override;
-    u32 Estimate(const MixRampGroupedCommand& command) const override;
-    u32 Estimate(const DepopPrepareCommand& command) const override;
-    u32 Estimate(const DepopForMixBuffersCommand& command) const override;
-    u32 Estimate(const DelayCommand& command) const override;
-    u32 Estimate(const UpsampleCommand& command) const override;
-    u32 Estimate(const DownMix6chTo2chCommand& command) const override;
-    u32 Estimate(const AuxCommand& command) const override;
-    u32 Estimate(const DeviceSinkCommand& command) const override;
-    u32 Estimate(const CircularBufferSinkCommand& command) const override;
-    u32 Estimate(const ReverbCommand& command) const override;
-    u32 Estimate(const I3dl2ReverbCommand& command) const override;
-    u32 Estimate(const PerformanceCommand& command) const override;
-    u32 Estimate(const ClearMixBufferCommand& command) const override;
-    u32 Estimate(const CopyMixBufferCommand& command) const override;
-    u32 Estimate(const LightLimiterVersion1Command& command) const override;
-    u32 Estimate(const LightLimiterVersion2Command& command) const override;
     u32 Estimate(const MultiTapBiquadFilterCommand& command) const override;
     u32 Estimate(const CaptureCommand& command) const override;
-    u32 Estimate(const CompressorCommand& command) const override;
-
-private:
-    u32 sample_count{};
-    u32 buffer_count{};
 };
 
-class CommandProcessingTimeEstimatorVersion5 final : public ICommandProcessingTimeEstimator {
+class CommandProcessingTimeEstimatorVersion5 final : public CommandProcessingTimeEstimatorVersion4 {
 public:
-    CommandProcessingTimeEstimatorVersion5(u32 sample_count_, u32 buffer_count_)
-        : sample_count{sample_count_}, buffer_count{buffer_count_} {}
+    using CommandProcessingTimeEstimatorVersion4::CommandProcessingTimeEstimatorVersion4;
+    using CommandProcessingTimeEstimatorVersion4::Estimate;
 
-    u32 Estimate(const PcmInt16DataSourceVersion1Command& command) const override;
-    u32 Estimate(const PcmInt16DataSourceVersion2Command& command) const override;
-    u32 Estimate(const PcmFloatDataSourceVersion1Command& command) const override;
-    u32 Estimate(const PcmFloatDataSourceVersion2Command& command) const override;
-    u32 Estimate(const AdpcmDataSourceVersion1Command& command) const override;
-    u32 Estimate(const AdpcmDataSourceVersion2Command& command) const override;
-    u32 Estimate(const VolumeCommand& command) const override;
-    u32 Estimate(const VolumeRampCommand& command) const override;
-    u32 Estimate(const BiquadFilterCommand& command) const override;
-    u32 Estimate(const MixCommand& command) const override;
-    u32 Estimate(const MixRampCommand& command) const override;
-    u32 Estimate(const MixRampGroupedCommand& command) const override;
-    u32 Estimate(const DepopPrepareCommand& command) const override;
-    u32 Estimate(const DepopForMixBuffersCommand& command) const override;
-    u32 Estimate(const DelayCommand& command) const override;
-    u32 Estimate(const UpsampleCommand& command) const override;
-    u32 Estimate(const DownMix6chTo2chCommand& command) const override;
-    u32 Estimate(const AuxCommand& command) const override;
-    u32 Estimate(const DeviceSinkCommand& command) const override;
-    u32 Estimate(const CircularBufferSinkCommand& command) const override;
-    u32 Estimate(const ReverbCommand& command) const override;
-    u32 Estimate(const I3dl2ReverbCommand& command) const override;
-    u32 Estimate(const PerformanceCommand& command) const override;
-    u32 Estimate(const ClearMixBufferCommand& command) const override;
-    u32 Estimate(const CopyMixBufferCommand& command) const override;
     u32 Estimate(const LightLimiterVersion1Command& command) const override;
     u32 Estimate(const LightLimiterVersion2Command& command) const override;
-    u32 Estimate(const MultiTapBiquadFilterCommand& command) const override;
-    u32 Estimate(const CaptureCommand& command) const override;
     u32 Estimate(const CompressorCommand& command) const override;
-
-private:
-    u32 sample_count{};
-    u32 buffer_count{};
 };
 
 } // namespace AudioCore::Renderer

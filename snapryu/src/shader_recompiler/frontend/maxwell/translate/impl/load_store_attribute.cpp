@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/bit_field.h"
@@ -164,13 +163,34 @@ void TranslatorVisitor::IPA(u64 insn) {
     // }
     const bool is_indexed{ipa.idx != 0 && ipa.index_reg != IR::Reg::RZ};
     const IR::Attribute attribute{ipa.attribute};
-    IR::F32 value{is_indexed ? ir.GetAttributeIndexed(X(ipa.index_reg))
-                             : ir.GetAttribute(attribute)};
+    const bool is_bary{attribute == IR::Attribute::BaryCoordU ||
+                       attribute == IR::Attribute::BaryCoordV};
+    IR::F32 value;
+    if (is_bary) {
+        const ProgramHeader& sph{env.SPH()};
+        const PixelImap sysd_imap{sph.ps.SystemValuesDImap(static_cast<u32>(attribute) - 232U)};
+        const bool nopersp{sysd_imap == PixelImap::ScreenLinear ||
+                           ipa.interpolation_mode == InterpolationMode::Sc};
+        const IR::Attribute bary_attr{
+            nopersp ? (attribute == IR::Attribute::BaryCoordU ? IR::Attribute::BaryCoordNoPerspU
+                                                              : IR::Attribute::BaryCoordNoPerspV)
+                    : attribute};
+        value = ir.GetAttribute(bary_attr);
+        if (!nopersp && ipa.interpolation_mode != InterpolationMode::Constant) {
+            const IR::F32 position_w{ir.GetAttribute(IR::Attribute::PositionW)};
+            value = ir.FPMul(value, position_w);
+        }
+    } else {
+        value = is_indexed ? ir.GetAttributeIndexed(X(ipa.index_reg))
+                           : ir.GetAttribute(attribute);
+    }
     const bool is_legacy{IR::IsLegacyAttribute(attribute)};
     if (IR::IsGeneric(attribute) || is_legacy) {
         bool is_perspective{is_legacy &&
-                            ipa.interpolation_mode != InterpolationMode::Sc};
-        if (!is_legacy) {
+                            ipa.interpolation_mode != InterpolationMode::Sc &&
+                            ipa.interpolation_mode != InterpolationMode::Constant};
+        if (!is_legacy && ipa.interpolation_mode != InterpolationMode::Constant &&
+            ipa.interpolation_mode != InterpolationMode::Sc) {
             const ProgramHeader& sph{env.SPH()};
             const u32 attr_index{IR::GenericAttributeIndex(attribute)};
             const std::array input_map{sph.ps.GenericInputMap(attr_index)};
@@ -189,6 +209,16 @@ void TranslatorVisitor::IPA(u64 insn) {
             value = ir.FPMul(value, position_w);
         }
     }
+    if (ipa.sample_mode == SampleMode::Offset && !is_indexed && ipa.index_reg != IR::Reg::RZ &&
+        ipa.interpolation_mode != InterpolationMode::Constant) {
+        const IR::U32 packed_offset{X(ipa.index_reg)};
+        const IR::U32 off_x{ir.BitFieldExtract(packed_offset, ir.Imm32(8U), ir.Imm32(4U), true)};
+        const IR::U32 off_y{ir.BitFieldExtract(packed_offset, ir.Imm32(24U), ir.Imm32(4U), true)};
+        const IR::F32 dx{ir.FPMul(IR::F32{ir.ConvertSToF(32, 32, off_x)}, ir.Imm32(1.0f / 16.0f))};
+        const IR::F32 dy{ir.FPMul(IR::F32{ir.ConvertSToF(32, 32, off_y)}, ir.Imm32(1.0f / 16.0f))};
+        value = IR::F32{ir.FPFma(dx, ir.DPdxFine(value), value)};
+        value = IR::F32{ir.FPFma(dy, ir.DPdyFine(value), value)};
+    }
     if (ipa.interpolation_mode == InterpolationMode::Multiply) {
         value = ir.FPMul(value, F(ipa.multiplier));
     }
@@ -204,6 +234,29 @@ void TranslatorVisitor::IPA(u64 insn) {
     }
 
     F(ipa.dest_reg, value);
+}
+
+void TranslatorVisitor::LDTRAM_nx2(u64 insn) {
+    union {
+        u64 raw;
+        BitField<0, 8, IR::Reg> dest_reg;
+        BitField<20, 8, IR::Attribute> attribute;
+        BitField<28, 1, u64> use_c;
+    } const ldtram{insn};
+
+    if (ldtram.dest_reg == IR::Reg::RZ) {
+        return;
+    }
+    const IR::Attribute attr{ldtram.attribute};
+    if (!IR::IsGeneric(attr)) {
+        throw NotImplementedException("LDTRAM on non-generic attribute {}", attr);
+    }
+    if (ldtram.use_c != 0) {
+        X(ldtram.dest_reg, ir.GetAttributeU32(attr, ir.Imm32(2U)));
+    } else {
+        X(ldtram.dest_reg, ir.GetAttributeU32(attr, ir.Imm32(0U)));
+        X(ldtram.dest_reg + 1, ir.GetAttributeU32(attr, ir.Imm32(1U)));
+    }
 }
 
 } // namespace Shader::Maxwell

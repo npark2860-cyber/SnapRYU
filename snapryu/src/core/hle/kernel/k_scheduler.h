@@ -70,6 +70,10 @@ public:
         return m_state.prev_thread;
     }
 
+    // s52 (lane A): the thread the scheduler wants on this core (racy read, for sampling): another than the current one = a thread waits for this core
+    KThread* S52HighestPriorityThread() const {
+        return m_state.highest_priority_thread;
+    }
     KThread* GetSchedulerCurrentThread() const {
         return m_current_thread.load();
     }

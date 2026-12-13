@@ -334,6 +334,10 @@ VkShaderStageFlagBits ShaderStage(Shader::Stage stage) {
         return VK_SHADER_STAGE_FRAGMENT_BIT;
     case Shader::Stage::Compute:
         return VK_SHADER_STAGE_COMPUTE_BIT;
+    case Shader::Stage::Task: // Switch 2 only
+        return VK_SHADER_STAGE_TASK_BIT_EXT;
+    case Shader::Stage::Mesh: // Switch 2 only
+        return VK_SHADER_STAGE_MESH_BIT_EXT;
     }
     UNIMPLEMENTED_MSG("Unimplemented shader stage={}", stage);
     return {};
@@ -610,18 +614,26 @@ VkFormat VertexFormat(const Device& device, Maxwell::VertexAttribute::Type type,
 }
 
 bool RelaxDepthEqualForStorageWriters() {
+#if SNAPRYU_DIAGNOSTICS
     static const bool enabled = [] {
         const char* const value = std::getenv("EDEN_DEPTH_EQUAL_RELAX");
         return value != nullptr && std::atoi(value) == 3;
     }();
     return enabled;
+#else
+    return false;
+#endif
 }
 
 VkCompareOp DepthComparisonOp(Maxwell::ComparisonOp comparison) {
+#if SNAPRYU_DIAGNOSTICS
     static const int relax = [] {
         const char* const value = std::getenv("EDEN_DEPTH_EQUAL_RELAX");
         return value != nullptr ? std::atoi(value) : 0;
     }();
+#else
+    constexpr int relax = 0;
+#endif
     const VkCompareOp op = ComparisonOp(comparison);
     if (op == VK_COMPARE_OP_EQUAL) {
         static bool logged = false;

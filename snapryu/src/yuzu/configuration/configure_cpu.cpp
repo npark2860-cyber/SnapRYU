@@ -76,6 +76,10 @@ void ConfigureCpu::Setup(const ConfigurationShared::Builder& builder) {
         } else if (setting->Id() == Settings::values.cpu_backend.Id()) {
             backend_layout->addWidget(widget);
             backend_combobox = widget->combobox;
+        } else if (setting->Id() == Settings::values.nce_gpu_path.Id()) {
+            // Under the backend: only NCE games can take the NVN path
+            backend_layout->addWidget(widget);
+            gpu_path_widget = widget;
         } else if (setting->Id() == Settings::values.cpu_ticks.Id()) {
             ui->general_layout->addWidget(widget);
         } else {
@@ -97,6 +101,9 @@ void ConfigureCpu::UpdateGroup() {
     // TODO(crueter): see if this works on NCE
     ui->unsafe_group->setVisible(accuracy == (u32)Settings::CpuAccuracy::Unsafe &&
                                  backend == (u32)Settings::CpuBackend::Dynarmic);
+    if (gpu_path_widget != nullptr) {
+        gpu_path_widget->setEnabled(backend == (u32)Settings::CpuBackend::Nce);
+    }
 }
 
 void ConfigureCpu::ApplyConfiguration() {

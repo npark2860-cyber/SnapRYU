@@ -7,9 +7,15 @@
 #ifdef _WIN32
 
 #include <iterator>
+#include <map>
+#include <utility>
+#include <vector>
 #include <ankerl/unordered_dense.h>
 #include <boost/icl/separate_interval_set.hpp>
+#include <boost/icl/interval_set.hpp>
 #include <windows.h>
+#include <atomic>
+#include <cstdlib>
 #include "common/dynamic_library.h"
 
 #else // ^^^ Windows ^^^ vvv POSIX vvv
@@ -149,6 +155,122 @@ static DWORD GetWindowsProtection(bool read, bool write, bool execute) {
     return PAGE_NOACCESS;
 }
 
+// s36 (SnapRYU lane A, TotK runs 51/53/54/55, 2026-11-13): UnmapOnePlaceholder's panic region (a partial unmap unmaps the whole view, then maps the
+// remainders back) left the remainders unmapped for ~ms; the game's threads (NCE guest code) and the host (nvnBufferMap reading a guest NVNbuffer) faulted
+// there during loads and the process died. The region is now a published window, and an access violation inside it waits for the window to close and is
+// retried when the page allows the access. DM_S36_REMAP_WAIT=0: off
+// vfix: who to tell when HostMemory makes guest pages writable on its own (SetHostWritableHook)
+static std::atomic<void (*)(uintptr_t, size_t)> g_host_writable_hook{nullptr};
+void SetHostWritableHook(void (*fn)(uintptr_t, size_t)) {
+    g_host_writable_hook.store(fn, std::memory_order_release);
+}
+namespace {
+std::atomic<uintptr_t> s36_lo{0}, s36_hi{0};
+std::atomic<uint32_t> s36_open{0};
+std::atomic<uint64_t> s36_until{0};   // GetTickCount64 until which the last window's range is still checked
+std::atomic<uint64_t> s36_waits{0};
+bool S36Allows(const MEMORY_BASIC_INFORMATION& mi, ULONG_PTR access) {   // access: 0 read, 1 write, 8 execute
+    if (mi.State != MEM_COMMIT || (mi.Protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    const DWORD p = mi.Protect & 0xff;
+    if (access == 1) {
+        return p == PAGE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    }
+    if (access == 8) {
+        return p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    }
+    return p != 0 && p != PAGE_NOACCESS;
+}
+LONG CALLBACK S36Handler(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const uintptr_t va = er->ExceptionInformation[1];
+    if (va < s36_lo.load(std::memory_order_acquire) || va >= s36_hi.load(std::memory_order_acquire)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (!s36_open.load(std::memory_order_acquire) && GetTickCount64() > s36_until.load(std::memory_order_relaxed)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    for (int n = 0; s36_open.load(std::memory_order_acquire) != 0; ++n) {
+        if (n < 64) {
+            YieldProcessor();
+        } else {
+            SwitchToThread();
+        }
+    }
+    MEMORY_BASIC_INFORMATION mi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(va), &mi, sizeof(mi)) == 0 || !S36Allows(mi, er->ExceptionInformation[0])) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    s36_waits.fetch_add(1, std::memory_order_relaxed);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+PVOID s36_handle;   // under placeholder_mutex (Init, then UnmapOnePlaceholder)
+// bak84: the reservations whose own map answers snapryu_host_range_readable (registered when made, removed when gone)
+using SnapryuRangeFn = int (*)(void*, uintptr_t, size_t);
+static std::mutex g_snapryu_range_mu;
+static void* g_snapryu_range_self[4];
+static SnapryuRangeFn g_snapryu_range_fn[4];
+static void SnapryuRangeRegister(void* self, SnapryuRangeFn fn) {
+    std::scoped_lock lock{g_snapryu_range_mu};
+    for (int i = 0; i < 4; i++) if (g_snapryu_range_self[i] == self) { g_snapryu_range_self[i] = fn ? self : nullptr; g_snapryu_range_fn[i] = fn; return; }
+    if (!fn) return;
+    for (int i = 0; i < 4; i++) if (!g_snapryu_range_self[i]) { g_snapryu_range_self[i] = self; g_snapryu_range_fn[i] = fn; return; }
+}
+extern "C" int snapryu_host_range_readable(const void* p, uint64_t n) {   // -1 in no reservation, else that reservation's answer (1 readable, 0 not known)
+    std::scoped_lock lock{g_snapryu_range_mu};
+    for (int i = 0; i < 4; i++) if (g_snapryu_range_self[i]) {
+        const int r = g_snapryu_range_fn[i](g_snapryu_range_self[i], reinterpret_cast<uintptr_t>(p), static_cast<size_t>(n));
+        if (r >= 0) return r;
+    }
+    return -1;
+}
+bool s36_on;
+void S36Install() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* e = std::getenv("DM_S36_REMAP_WAIT");
+        if (e != nullptr && *e != 0 && std::atoi(e) == 0) {
+            LOG_WARNING(HW_Memory, "s36: remap windows not guarded (DM_S36_REMAP_WAIT=0)");
+            return;
+        }
+        s36_on = true;
+        s36_handle = AddVectoredExceptionHandler(1, S36Handler);
+        if (s36_handle == nullptr) {
+            LOG_ERROR(HW_Memory, "s36: the remap window handler could not be added");
+        } else {
+            LOG_WARNING(HW_Memory, "s36: accesses inside a partial unmap's remap window wait for it and are retried");
+        }
+    });
+}
+void S36Open(uintptr_t lo, uintptr_t hi) {
+    // first in the chain at each window: NCE adds its handler first (ArmNce::Initialize) after this file's Init, and guest-code faults must meet this one
+    // before NCE's (which sends them to the guest thread's host side)
+    if (s36_on) {
+        if (s36_handle != nullptr) {
+            RemoveVectoredExceptionHandler(s36_handle);
+        }
+        s36_handle = AddVectoredExceptionHandler(1, S36Handler);
+    }
+    s36_lo.store(lo, std::memory_order_relaxed);
+    s36_hi.store(hi, std::memory_order_relaxed);
+    s36_open.store(1, std::memory_order_seq_cst);
+}
+void S36Close() {
+    s36_until.store(GetTickCount64() + 1000, std::memory_order_relaxed);
+    s36_open.store(0, std::memory_order_seq_cst);
+    static uint64_t logged;
+    const uint64_t w = s36_waits.load(std::memory_order_relaxed);
+    if (w != logged && (w <= 16 || (w & (w - 1)) == 0)) {
+        logged = w;
+        LOG_WARNING(HW_Memory, "s36: {} accesses met a remap window and were retried", w);
+    }
+}
+} // namespace
+
 static DWORD GetWindowsProtection(MemoryPermission perms) {
     return GetWindowsProtection(True(perms & MemoryPermission::Read),
                                 True(perms & MemoryPermission::Write),
@@ -173,6 +295,7 @@ public:
         GetFuncAddress(kernelbase_dll, "VirtualAlloc2", pfn_VirtualAlloc2);
         GetFuncAddress(kernelbase_dll, "MapViewOfFile3", pfn_MapViewOfFile3);
         GetFuncAddress(kernelbase_dll, "UnmapViewOfFile2", pfn_UnmapViewOfFile2);
+        S36Install();   // s36
 
         if (!pfn_CreateFileMapping2 || !pfn_VirtualAlloc2 || !pfn_MapViewOfFile3 || !pfn_UnmapViewOfFile2) {
             LOG_CRITICAL(HW_Memory, "Failed to find functions for virtual allocs");
@@ -182,10 +305,39 @@ public:
         // Windows mapped views must be created with execute capability up front if they may later
         // transition between writable and executable protections. Keep the backing alias RW; guest
         // views are created RWX-capable and immediately narrowed to the requested protection.
-        backing_handle = pfn_CreateFileMapping2(
-            INVALID_HANDLE_VALUE, nullptr,
-            SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
-            PAGE_EXECUTE_READWRITE, SEC_COMMIT, backing_size, nullptr, nullptr, 0);
+        // SEC_COMMIT charges all of it to the commit limit up front; when the free commit is only
+        // just above its size the call fails without growing a system-managed page file (Switch 2:
+        // 14 GiB on a 16 GB host). A private commit of the same size does grow the page file, so
+        // make one, release it and try again (from Lichii). Only runs after a failure.
+        constexpr int BackingAttempts = 5;
+        for (int attempt = 1; attempt <= BackingAttempts && !backing_handle; ++attempt) {
+            backing_handle = pfn_CreateFileMapping2(
+                INVALID_HANDLE_VALUE, nullptr,
+                SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
+                PAGE_EXECUTE_READWRITE, SEC_COMMIT, backing_size, nullptr, nullptr, 0);
+            if (backing_handle) {
+                if (attempt > 1) {
+                    LOG_INFO(HW_Memory, "Allocated {} MiB of backing memory on attempt {}",
+                             backing_size >> 20, attempt);
+                }
+                break;
+            }
+            const DWORD error = GetLastError();
+            MEMORYSTATUSEX status{};
+            status.dwLength = sizeof(status);
+            GlobalMemoryStatusEx(&status);
+            LOG_WARNING(HW_Memory,
+                        "Failed to allocate {} MiB of backing memory (attempt {}, error {}, {} MiB "
+                        "of commit free)",
+                        backing_size >> 20, attempt, error, status.ullAvailPageFile >> 20);
+            if (void* const probe =
+                    VirtualAlloc(nullptr, backing_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {
+                VirtualFree(probe, 0, MEM_RELEASE);
+            }
+            if (attempt < BackingAttempts) {
+                Sleep(50);
+            }
+        }
         if (!backing_handle) {
             LOG_CRITICAL(HW_Memory, "Failed to allocate {} MiB of backing memory", backing_size >> 20);
             return false;
@@ -263,10 +415,19 @@ public:
             return false;
         }
         virtual_map_base = virtual_base;
+        SnapryuRangeRegister(this, &Impl::RangeReadableOf);   // bak84
         return true;
     }
 
     ~Impl() {
+        for (const auto& [layout, base] : stitched_views) {
+            u8* view = base;
+            for (const auto& run : layout) {
+                pfn_UnmapViewOfFile2(process, view, 0);
+                view += run.second;
+            }
+        }
+        SnapryuRangeRegister(this, nullptr);   // bak84
         Release();
     }
 
@@ -300,6 +461,7 @@ public:
         }
 
         std::scoped_lock lock{placeholder_mutex};
+        noread_ranges.subtract(boost::icl::interval<size_t>::right_open(virtual_offset, virtual_offset + length));   // bak84: no mapping, no protection left
 
         // Unmap until there are no more placeholders. Private NCE leases must preserve the exact
         // placeholder boundary produced by UnmapViewOfFile2 so MEM_REPLACE_PLACEHOLDER can replace
@@ -318,8 +480,10 @@ public:
         const size_t virtual_end = virtual_offset + length;
 
         std::scoped_lock lock{placeholder_mutex};
-        auto [it, end] = placeholders.equal_range({virtual_offset, virtual_end});
-        while (it != end) {
+        if (read) noread_ranges.subtract(boost::icl::interval<size_t>::right_open(virtual_offset, virtual_end));   // bak84
+        else noread_ranges.add(boost::icl::interval<size_t>::right_open(virtual_offset, virtual_end));
+        auto it = placeholders.lower_bound({virtual_offset, virtual_offset + 1});
+        while (it != placeholders.end() && it->lower() < virtual_end) {
             const size_t offset = (std::max)(it->lower(), virtual_offset);
             const size_t protect_length = (std::min)(it->upper(), virtual_end) - offset;
             DWORD old_flags{};
@@ -343,6 +507,85 @@ public:
 
     u8* backing_base{};
     u8* virtual_base{};
+
+    // s28 (HostMemory::MapBackingRuns): the runs of the backing side by side in a new placeholder, each mapped there as a view of the backing section (the same
+    // physical pages as the game's views of them). Owned by this backing until its destruction. Null, with a log line, when a step fails (what was made is undone)
+    u8* MapRuns(const size_t* offsets, const size_t* lengths, size_t count) {
+        size_t total = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (lengths[i] == 0 || ((offsets[i] | lengths[i]) & (PageAlignment - 1)) != 0 || offsets[i] > backing_size ||
+                lengths[i] > backing_size - offsets[i]) {
+                return nullptr;
+            }
+            total += lengths[i];
+        }
+        if (count == 0) {
+            return nullptr;
+        }
+        RunLayout layout;
+        for (size_t i = 0; i < count; ++i) {
+            layout.emplace_back(offsets[i], lengths[i]);
+        }
+        std::scoped_lock lock{stitched_mutex};
+        auto [entry, inserted] = stitched_views.try_emplace(std::move(layout), nullptr);
+        if (!inserted) {
+            return entry->second;
+        }
+        u8* const base = static_cast<u8*>(pfn_VirtualAlloc2(process, nullptr, total, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                                             PAGE_NOACCESS, nullptr, 0));
+        if (base == nullptr) {
+            stitched_views.erase(entry);
+            LOG_ERROR(HW_Memory, "s28: no placeholder of {:#x} bytes for {} runs of the backing (error {})", total, count, GetLastError());
+            return nullptr;
+        }
+        size_t at = 0;
+        size_t mapped = 0;
+        bool split = false;
+        const char* step = nullptr;
+        DWORD error = 0;
+        for (; mapped < count; ++mapped) {
+            split = false;
+            if (mapped + 1 < count) {
+                if (!VirtualFreeEx(process, base + at, lengths[mapped], MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                    step = "splitting";
+                    error = GetLastError();
+                    break;
+                }
+                split = true;
+            }
+            if (pfn_MapViewOfFile3(backing_handle, process, base + at, offsets[mapped], lengths[mapped], MEM_REPLACE_PLACEHOLDER,
+                                   PAGE_READWRITE, nullptr, 0) == nullptr) {
+                step = "mapping";
+                error = GetLastError();
+                break;
+            }
+            at += lengths[mapped];
+        }
+        if (step == nullptr) {
+            entry->second = base;
+            if (stitched_views.size() == 65 || stitched_views.size() % 256 == 0) {
+                LOG_INFO(HW_Memory, "s28: {} active zero-copy pool layouts", stitched_views.size());
+            }
+            return base;
+        }
+        stitched_views.erase(entry);
+        // Undone: the views made, then the placeholders left (the run that failed, if split off, and the rest)
+        size_t pos = 0;
+        for (size_t i = 0; i < mapped; ++i) {
+            pfn_UnmapViewOfFile2(process, base + pos, 0);
+            pos += lengths[i];
+        }
+        if (split) {
+            VirtualFreeEx(process, base + pos, 0, MEM_RELEASE);
+            pos += lengths[mapped];
+        }
+        if (pos < total) {
+            VirtualFreeEx(process, base + pos, 0, MEM_RELEASE);
+        }
+        LOG_ERROR(HW_Memory, "s28: {} run {} of {} ({:#x} +{:#x} of the backing) failed (error {})", step, mapped, count, offsets[mapped],
+                  lengths[mapped], error);
+        return nullptr;
+    }
 
 private:
     /// Release all resources in the object
@@ -419,9 +662,17 @@ private:
         const bool split_left = unmap_begin > placeholder_begin;
         const bool split_right = unmap_end < placeholder_end;
 
+        // s36: the remainders are gone until mapped again below: accesses there wait (S36Handler)
+        const bool s36_window = split_left || split_right;
+        if (s36_window) {
+            S36Open(reinterpret_cast<uintptr_t>(virtual_base + placeholder_begin), reinterpret_cast<uintptr_t>(virtual_base + placeholder_end));
+        }
         if (!pfn_UnmapViewOfFile2(process, virtual_base + placeholder_begin,
                                   MEM_PRESERVE_PLACEHOLDER)) {
-            LOG_CRITICAL(HW_Memory, "Failed to unmap placeholder");
+            const DWORD error = GetLastError();
+            LOG_CRITICAL(HW_Memory, "Failed to unmap placeholder {:#018x} +{:#x} (error {}, s23)",
+                         reinterpret_cast<uintptr_t>(virtual_base + placeholder_begin),
+                         placeholder_end - placeholder_begin, error);
         }
         // If we have to remap memory regions due to partial unmaps, we are in a data race as
         // Windows doesn't support remapping memory without unmapping first. Avoid adding any extra
@@ -439,6 +690,15 @@ private:
                     placeholder_end - unmap_end);
         }
         // End panic region
+        if (s36_window) {
+            S36Close();
+        }
+        // vfix (nvn_dirty.c dm_host_remapped_writable): Split replaced the whole placeholder with fresh PAGE_READWRITE views, so any write-watch
+        // protection on split_left or split_right is silently gone without a fault; notify the dirty tracker after the views are back
+        if (const auto hook = g_host_writable_hook.load(std::memory_order_acquire); hook != nullptr) {
+            if (split_left) hook(reinterpret_cast<uintptr_t>(virtual_base + placeholder_begin), unmap_begin - placeholder_begin);
+            if (split_right) hook(reinterpret_cast<uintptr_t>(virtual_base + unmap_end), placeholder_end - unmap_end);
+        }
 
         if (allow_coalesce) {
             size_t coalesce_begin = unmap_begin;
@@ -477,7 +737,9 @@ private:
             backing_handle, process, virtual_base + virtual_offset, host_offset, length,
             MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, nullptr, 0);
         if (mapped != virtual_base + virtual_offset) {
-            LOG_CRITICAL(HW_Memory, "Failed to map placeholder");
+            const DWORD error = GetLastError();
+            LOG_CRITICAL(HW_Memory, "Failed to map placeholder {:#018x} +{:#x} (error {}, s23)",
+                         reinterpret_cast<uintptr_t>(virtual_base + virtual_offset), length, error);
             return;
         }
 
@@ -627,6 +889,9 @@ private:
         return false;
     }
 
+    using RunLayout = std::vector<std::pair<size_t, size_t>>;
+    std::map<RunLayout, u8*> stitched_views;
+    std::mutex stitched_mutex;
     HANDLE process{};        ///< Current process handle
     HANDLE backing_handle{}; ///< File based backing memory
 
@@ -642,6 +907,28 @@ private:
     std::mutex placeholder_mutex;                                 ///< Mutex for placeholders
     boost::icl::separate_interval_set<size_t> placeholders;       ///< Mapped placeholders
     ankerl::unordered_dense::map<size_t, size_t> placeholder_host_pointers; ///< Placeholder backing offset
+    boost::icl::interval_set<size_t> noread_ranges;               ///< bak84: ranges a Protect took reading from (under placeholder_mutex)
+
+public:
+    // bak84 (NVN2 s24 guard, host/dm/snapryu/nvnh_rt.c nvnh_range_readable_hm): whether [p, p + n) is readable, from this map alone: -1 outside the reservation, 1 when
+    // mapped views (placeholders) cover all of it and no Protect took reading from any of it, 0 otherwise (the caller asks the OS then: memory outside these views, such as
+    // a private lease, is not known here). No system call
+    int RangeReadable(uintptr_t p, size_t n) {
+        const uintptr_t vb = reinterpret_cast<uintptr_t>(virtual_base);
+        if (!virtual_base || !n || p < vb || n > virtual_size || p - vb > virtual_size - n) return -1;
+        const size_t lo = p - vb, hi = lo + n;
+        std::scoped_lock lock{placeholder_mutex};
+        size_t at = lo;
+        auto it = placeholders.lower_bound({lo, lo + 1});
+        for (; it != placeholders.end() && at < hi; ++it) {
+            if (it->lower() > at) return 0;
+            if (it->upper() > at) at = it->upper();
+        }
+        if (at < hi) return 0;
+        if (boost::icl::intersects(noread_ranges, boost::icl::interval<size_t>::right_open(lo, hi))) return 0;
+        return 1;
+    }
+    static int RangeReadableOf(void* self, uintptr_t p, size_t n) { return static_cast<Impl*>(self)->RangeReadable(p, n); }
 };
 
 #elif defined(__OPENORBIS__) || defined(__managarm__)
@@ -843,6 +1130,11 @@ public:
         ASSERT_MSG(ret != MAP_FAILED, "mmap: {} {}", strerror(errno), fd);
     }
 
+    // Same signature as the Windows implementation (non-Windows builds compile-check only).
+    void Unmap(size_t virtual_offset, size_t length, [[maybe_unused]] bool allow_coalesce) {
+        Unmap(virtual_offset, length);
+    }
+
     void Unmap(size_t virtual_offset, size_t length) {
         // The method name is wrong. We're still talking about the virtual range.
         // We don't want to unmap, we want to reserve this memory.
@@ -974,6 +1266,70 @@ HostMemory::HostMemory(HostMemory&&) noexcept = default;
 
 HostMemory& HostMemory::operator=(HostMemory&&) noexcept = default;
 
+u8* HostMemory::MapBackingRuns(const size_t* offsets, const size_t* lengths, size_t count) {
+#ifdef _WIN32
+    return impl ? impl->MapRuns(offsets, lengths, count) : nullptr;
+#else
+    (void)offsets;
+    (void)lengths;
+    (void)count;
+    return nullptr;
+#endif
+}
+
+// NVN2 (the NVN host layer's s24 guard, host/dm/windows/gfx_vk_tex.c s24_readable): moved before and after every change of the guest's mappings that can make guest
+// memory unreadable (Map, Unmap, UnmapForPrivateLease, a Protect without read), so a "readable" answer cached with the generation it was taken at holds until it moves.
+// The dirty tracker's RW/RO protections (nvn_dirty, VirtualProtect directly) do not go through here and never make memory unreadable
+static std::atomic<uint64_t> g_snapryu_map_gen{1};
+extern "C" uint64_t snapryu_host_map_gen(void) { return g_snapryu_map_gen.load(std::memory_order_acquire); }
+static void MapGenBump() { g_snapryu_map_gen.fetch_add(1, std::memory_order_acq_rel); }
+#if !defined(_WIN32)
+extern "C" int snapryu_host_range_readable(const void* p, uint64_t n) { (void)p; (void)n; return -1; }   // bak84: the host map answers on Windows only
+#endif
+// bak82 (11-16, MKW 14:17 race: the s24 guard's cached answers were dropped at every move of the generation, several a present: about 10k VirtualQuery calls of about
+// 2.4 ms per 30 s, 21-25 s of every 30). Each change that moves the generation (two moves each) is also recorded with its host address range in a ring, so that
+// gfx_vk_tex.c s24_readable keeps a cached "readable" answer when no change since touched its range. An event is recorded before its first move (a reader that sees the
+// move sees the event); busy counts the changes under way, and an answer taken while one is under way is not kept by range (snapryu_map_ev_mark). Ranges are supersets
+// (a direct-mapped address is not clipped to the reservation). Entries are read seqlock style (seq written last, read before and after)
+namespace {
+constexpr uint64_t kMapEvN = 1024;
+struct MapEv { std::atomic<uint64_t> lo{0}, hi{0}, seq{0}; };
+MapEv g_map_ev[kMapEvN];
+std::atomic<uint64_t> g_map_ev_n{0};
+std::atomic<int64_t> g_map_ev_busy{0};
+} // namespace
+extern "C" void snapryu_map_ev_begin(const void* a, uint64_t n) {
+    g_map_ev_busy.fetch_add(1);
+    const uint64_t i = g_map_ev_n.fetch_add(1);
+    MapEv& e = g_map_ev[i % kMapEvN];
+    const uint64_t lo = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(a));
+    e.seq.store(0);
+    e.lo.store(lo);
+    e.hi.store(n > UINT64_MAX - lo ? UINT64_MAX : lo + n);
+    e.seq.store(i + 1);
+}
+extern "C" void snapryu_map_ev_end(void) { g_map_ev_busy.fetch_sub(1); }
+// The ring position for an answer about to be taken; UINT64_MAX while a change is under way (the answer is then never kept by range)
+extern "C" uint64_t snapryu_map_ev_mark(void) { const uint64_t e = g_map_ev_n.load(); return g_map_ev_busy.load() ? UINT64_MAX : e; }
+// 1: no event in [from, now) touches [a, a + n), *now set; 0: one does, or one is not written yet; -1: the ring no longer holds them all; -2: from was taken while busy
+extern "C" int snapryu_map_ev_clear(uint64_t from, const void* a, uint64_t n, uint64_t* now) {
+    if (from == UINT64_MAX) return -2;
+    const uint64_t to = g_map_ev_n.load();
+    if (to < from || to - from > kMapEvN) return -1;
+    const uint64_t lo = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(a)), hi = n > UINT64_MAX - lo ? UINT64_MAX : lo + n;
+    for (uint64_t j = from; j < to; j++) {
+        const MapEv& e = g_map_ev[j % kMapEvN];
+        if (e.seq.load() != j + 1) return 0;
+        const uint64_t elo = e.lo.load(), ehi = e.hi.load();
+        if (e.seq.load() != j + 1) return 0;
+        if (elo < hi && lo < ehi) return 0;
+    }
+    *now = to;
+    return 1;
+}
+// The host address of a guest range as the platform implementation maps it: a direct-mapped caller passes absolute addresses
+#define SNAPRYU_MAP_EV_ADDR(off) (direct_mapped_address ? reinterpret_cast<const void*>(static_cast<uintptr_t>(off)) : static_cast<const void*>(virtual_base + (off)))
+
 void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms, bool separate_heap) {
 #if !(defined(__OPENORBIS__) || defined(__managarm__))
     ASSERT(virtual_offset % PageAlignment == 0);
@@ -987,7 +1343,9 @@ void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, M
     if (length == 0 || !virtual_base || !impl) {
         return;
     }
-    impl->Map(virtual_offset + virtual_base_offset, host_offset, length, perms);
+    snapryu_map_ev_begin(SNAPRYU_MAP_EV_ADDR(virtual_offset), length);   // bak82
+    MapGenBump(); impl->Map(virtual_offset + virtual_base_offset, host_offset, length, perms); MapGenBump();
+    snapryu_map_ev_end();
 #endif
 }
 
@@ -1001,7 +1359,9 @@ void HostMemory::Unmap(size_t virtual_offset, size_t length, bool separate_heap)
     if (length == 0 || !virtual_base || !impl) {
         return;
     }
-    impl->Unmap(virtual_offset + virtual_base_offset, length, true);
+    snapryu_map_ev_begin(SNAPRYU_MAP_EV_ADDR(virtual_offset), length);   // bak82
+    MapGenBump(); impl->Unmap(virtual_offset + virtual_base_offset, length, true); MapGenBump();
+    snapryu_map_ev_end();
 #endif
 }
 
@@ -1014,7 +1374,9 @@ void HostMemory::UnmapForPrivateLease(size_t virtual_offset, size_t length) {
     if (length == 0 || !virtual_base || !impl) {
         return;
     }
-    impl->Unmap(virtual_offset + virtual_base_offset, length, false);
+    snapryu_map_ev_begin(SNAPRYU_MAP_EV_ADDR(virtual_offset), length);   // bak82
+    MapGenBump(); impl->Unmap(virtual_offset + virtual_base_offset, length, false); MapGenBump();
+    snapryu_map_ev_end();
 #endif
 }
 #endif
@@ -1032,7 +1394,9 @@ void HostMemory::Protect(size_t virtual_offset, size_t length, MemoryPermission 
     const bool read = True(perm & MemoryPermission::Read);
     const bool write = True(perm & MemoryPermission::Write);
     const bool execute = True(perm & MemoryPermission::Execute);
+    if (!read) { snapryu_map_ev_begin(SNAPRYU_MAP_EV_ADDR(virtual_offset), length); MapGenBump(); }   // (only a protection that takes reading away can make memory unreadable; bak82: recorded)
     impl->Protect(virtual_offset + virtual_base_offset, length, read, write, execute);
+    if (!read) { MapGenBump(); snapryu_map_ev_end(); }
 #endif
 }
 

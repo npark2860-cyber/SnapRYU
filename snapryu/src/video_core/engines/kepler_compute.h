@@ -1,24 +1,34 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <span>
+#include <unordered_set>
 #include <vector>
 #include "common/bit_field.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "video_core/engines/engine_interface.h"
 #include "video_core/engines/engine_upload.h"
+#include "video_core/macro.h"
+#include "video_core/native_qmd.h"
+#include "video_core/nx2_list_grid.h"
 #include "video_core/textures/texture.h"
 
 namespace Core {
 class System;
+}
+
+namespace VideoCommon {
+class GpuSplit;
 }
 
 namespace Tegra {
@@ -30,6 +40,9 @@ class RasterizerInterface;
 }
 
 namespace Tegra::Engines {
+
+/// Draws left to trace after an upscale fallback (debug aid).
+extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
 
 /**
  * This Engine is known as GK104_Compute. Documentation can be found in:
@@ -50,6 +63,31 @@ public:
 
     /// Binds a rasterizer to this engine.
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
+
+    [[nodiscard]] bool MayWriteMemory(u32 method) const {
+        if (method >= native_plain_methods.size()) {
+            return true;
+        }
+        return native_mode ? !native_plain_methods[method] : execution_mask[method];
+    }
+
+    /// The channel's MME data RAM, shared with its 3D engine.
+    void SetNativeDataRam(std::array<u32, 0xc00>* data_ram) { native_data_ram = data_ram; }
+    void SetNativeMacroMode(MacroEngine* shared_macro, std::span<u32> positions, NativeMacroContext* context = nullptr) {
+        if (native_context != context) native_compute_uploaded = false;
+        native_context = context;
+        native_mode = shared_macro != nullptr;
+        upload_state.SetNativePartialTransfers(native_mode);
+        native_macro = shared_macro;
+        native_macro_positions = positions;
+        if (native_mode) execution_mask.set();
+        else {
+            execution_mask.reset();
+            execution_mask[KEPLER_COMPUTE_REG_INDEX(exec_upload)] = true;
+            execution_mask[KEPLER_COMPUTE_REG_INDEX(data_upload)] = true;
+            execution_mask[KEPLER_COMPUTE_REG_INDEX(launch)] = true;
+        }
+    }
 
     static constexpr std::size_t NumConstBuffers = 8;
 
@@ -210,8 +248,86 @@ public:
     std::optional<GPUVAddr> GetIndirectComputeAddress() const {
         return indirect_compute;
     }
+    /// The dispatch takes its grid from a list's kept words (nx2_list_grid.h): their keep id.
+    std::optional<u64> GetKeptGrid() const {
+        return kept_grid;
+    }
+
+    bool IsNativeMode() const { return native_mode; }
+    /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
+    /// the front instead of CallMethod for native compute engines: runs their macros and macro
+    /// uploads against a copy of the registers and sends the register writes to the back.
+    bool FrontRunsMacros() const { return native_mode; }
+    /// Whether FrontCallMethod takes `method`'s next word as a parameter of a macro it runs.
+    bool FrontRunsMacroWord(u32 method) const;
+    void FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+                         u32 argument, bool is_last_call, const GPUVAddr* segment);
+    void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+                              const u32* base_start, u32 amount, u32 methods_pending,
+                              const GPUVAddr* segment);
+    /// List-fed grid macros (nx2_list_grid.h): if a call of macro `method`, none begun, is one
+    /// the front takes without reading its three parameters, the keep id of its list, whose kept
+    /// slot it claimed (Nx2ListGrid::ClaimSlot).
+    std::optional<u64> FrontClaimListGrid(VideoCommon::GpuSplit& split, u32 method);
+    /// Takes that call: the parameters are the GPU-written words at `address`. The data RAM gets
+    /// markers for them, and the back keeps a copy of the words. Verify mode: `real` are the
+    /// words read the old way, else empty.
+    void FrontTakeListGrid(VideoCommon::GpuSplit& split, u32 method, u64 keep_id,
+                           GPUVAddr address, const Nx2ListGrid::ListReader& reader,
+                           std::span<const u32> real);
+    /// Where the channel tracks the markers of the data RAM it shares with its 3D engine.
+    void SetGridMarker(Nx2ListGrid::GridMarker* marker) {
+        grid_marker = marker;
+    }
 
 private:
+    struct FrontState;
+    FrontState& Front(VideoCommon::GpuSplit& split);
+    void ReleaseFront();
+    void FrontApply(FrontState& state, u32 method, u32 argument);
+    void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state, u32 control);
+    MacroEngine& FrontMacroEngine(FrontState& state);
+    std::span<u32> FrontMacroPositions(FrontState& state);
+    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
+    struct FrontMacro;
+    /// The macro at `start` of `engine`'s current code: its CodeHash and, for an HleMacros
+    /// entry, where it stores its parameters.
+    const FrontMacro& FrontMacroInfo(FrontState& state, const MacroEngine& engine, u32 start);
+    /// Tells the back that the word at `address` will carry `marker`, to patch from its kept copy.
+    void FrontExpectKeptWord(GPUVAddr address, u32 marker);
+    /// Before a macro runs while markers are live: runs it dry and gives it the real words
+    /// unless it only moves the markers (Nx2ListGrid::Admit).
+    void FrontGuardListGrid(VideoCommon::GpuSplit& split, FrontState& state, MacroEngine& engine,
+                            u32 start);
+    /// Before the kept slot of list `keep_id` is reused (Nx2ListGrid::SlotOwner::evict).
+    bool FrontEvictList(u64 keep_id);
+    std::unique_ptr<FrontState> front;
+    bool front_macros{}; ///< The front owns the macro code and bindings (the back skips them)
+
+    bool DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor);
+    void ProcessNativeReportSemaphore(u32 argument);
+    void DescribeNativeResources(const NativeQmdScheduler::Descriptor& qmd);
+    /// Texture descriptor that the handle at `offset` in constant buffer 0 selects.
+    std::optional<Texture::TICEntry> ConstBuffer0Image(u32 offset) const;
+    bool ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call);
+    NativeQmdScheduler native_qmd;
+    std::array<u32, 0xc00>* native_data_ram{};
+    bool native_mme_dumped{};
+    std::optional<u32> native_executing_macro_logged;
+    bool native_mode{};
+    NativeMacroContext* native_context{};
+    bool native_compute_uploaded{};
+    MacroEngine* native_macro{};
+    std::array<u32, 0x1000> native_registers{};
+    /// Native methods that only store their value (no macro, QMD, upload, semaphore or code
+    /// side effect): CallMethod writes those directly.
+    std::bitset<0xe00> native_plain_methods;
+    std::span<u32> native_macro_positions;
+    std::vector<u32> native_parameters;
+    std::vector<u32> native_memo_parameters; ///< The current call's parameters, for the memo
+    std::optional<u32> native_executing_macro;
+    u32 native_bind_pointer{};
+
     void ProcessLaunch();
 
     void ConsumeSinkImpl(Core::System& system) override;
@@ -236,6 +352,11 @@ private:
     };
     std::vector<UploadInfo> uploads;
     std::optional<GPUVAddr> indirect_compute{};
+    std::optional<u64> kept_grid{};
+    /// The lists the grid markers of the QMD read last stand for (Nx2ListGrid::QmdWordList), 0
+    /// for a word that is no marker. Set by the QMD read before its dispatch.
+    std::array<u64, 3> qmd_grid_lists{};
+    Nx2ListGrid::GridMarker* grid_marker{};
 };
 
 #define ASSERT_REG_POSITION(field_name, position)                                                  \

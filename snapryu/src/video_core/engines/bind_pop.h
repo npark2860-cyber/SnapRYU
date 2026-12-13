@@ -132,6 +132,7 @@
 #include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/logging.h"
 #include "common/ub_keep.h"
 
@@ -460,16 +461,11 @@ struct State {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 };
 
-inline bool EnvOn(const char* name) {
-    const char* const value = std::getenv(name);
-    return value != nullptr && value[0] == '1' && value[1] == '\0';
-}
-
 inline State& Get() {
     static State state;
     [[maybe_unused]] static const bool ready = [](State& s) {
-        s.record = EnvOn("EDEN_BIND_POP");
-        s.late = s.record && EnvOn("EDEN_LATE_MIX"); // b87
+        s.record = Common::EnvBool("EDEN_BIND_POP", false);
+        s.late = s.record && Common::EnvBool("EDEN_LATE_MIX", false); // b87
         LOG_WARNING(Render_Vulkan,
                     "BIND_POP ready b87 record={} ring={} max_keys={} short={} steady={} parts={} "
                     "ubo_bytes={} volatile_frames={} watch={:016x}/{:016x}/{:016x} watch_draws={} "

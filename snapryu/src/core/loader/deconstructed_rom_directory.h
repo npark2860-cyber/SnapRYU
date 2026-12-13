@@ -27,7 +27,8 @@ class AppLoader_DeconstructedRomDirectory final : public AppLoader {
 public:
     explicit AppLoader_DeconstructedRomDirectory(FileSys::VirtualFile main_file, bool override_update_ = false);
     // Overload to accept exefs directory. Must contain 'main' and 'main.npdm'
-    explicit AppLoader_DeconstructedRomDirectory(FileSys::VirtualDir directory, bool override_update_ = false);
+    explicit AppLoader_DeconstructedRomDirectory(FileSys::VirtualDir directory, bool override_update_ = false,
+                                                 bool apply_installed_update_ = true);
 
     /**
      * Identifies whether or not the given file is a deconstructed ROM directory.
@@ -62,6 +63,9 @@ private:
     std::string name;
     u64 title_id{};
     bool override_update;
+    bool apply_installed_update{true};
+    // dirfs: booted straight from an exefs/main file (no NCA/NSP/NUP loader above this one)
+    bool register_process{false};
 
     Modules modules;
 };

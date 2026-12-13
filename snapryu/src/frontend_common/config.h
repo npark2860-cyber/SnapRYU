@@ -220,6 +220,7 @@ protected:
     const ConfigType type;
     std::unique_ptr<CSimpleIniA> config;
     std::string config_loc;
+    bool save_disabled = false;   // SnapRYU: the file exists but could not be read at start (SetUpIni): not saved this run, so it is not overwritten with defaults
     const bool global;
 
 private:

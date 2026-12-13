@@ -38,9 +38,7 @@ struct WindowsX18LsePlan {
 
 [[nodiscard]] constexpr u32 ReplaceWindowsLseRegisterField(u32 raw, u32 shift,
                                                             u32 reg) noexcept {
-    constexpr u32 RegisterMask = 0x1FU;
-    const u32 mask = RegisterMask << shift;
-    return (raw & ~mask) | ((reg & RegisterMask) << shift);
+    return ReplaceRegisterField(raw, shift, reg);
 }
 
 // CAS/CASA/CASL/CASAL, including byte/halfword/word/dword forms. Ordering bits are deliberately
@@ -52,7 +50,7 @@ struct WindowsX18LsePlan {
 // CASP/CASPA/CASPL/CASPAL. This encoding overlaps Eden's broad Exclusive::Verify() signature and
 // therefore must be intercepted before the legacy AsOrdered() relocation pass.
 [[nodiscard]] constexpr bool IsWindowsCaspInstruction(u32 raw) noexcept {
-    return (raw & 0xBFA07C00U) == 0x08207C00U;
+    return IsCaspInstruction(raw);
 }
 
 // LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP, all exposed element sizes and A/R

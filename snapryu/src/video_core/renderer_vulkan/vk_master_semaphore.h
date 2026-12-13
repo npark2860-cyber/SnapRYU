@@ -33,6 +33,11 @@ public:
         return current_tick.load(std::memory_order_acquire);
     }
 
+    /// bak131: the timeline semaphore the ticks are signaled on (null in fence mode).
+    [[nodiscard]] VkSemaphore TimelineHandle() const noexcept {
+        return semaphore ? *semaphore : VK_NULL_HANDLE;
+    }
+
     /// Returns the last known GPU tick.
     [[nodiscard]] u64 KnownGpuTick() const noexcept {
         return gpu_tick.load(std::memory_order_acquire);
@@ -73,9 +78,11 @@ private:
 private:
     const Device& device;             ///< Device.
     vk::Semaphore semaphore;          ///< Timeline semaphore.
-    std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
-    std::atomic<u64> current_tick{1}; ///< Current logical tick.
-    std::mutex wait_mutex;
+    /// On their own cache lines: the GPU thread reads current_tick several times a draw, while
+    /// threads refreshing gpu_tick would otherwise make each of those reads miss.
+    alignas(64) std::atomic<u64> gpu_tick{0};     ///< Current known GPU tick.
+    alignas(64) std::atomic<u64> current_tick{1}; ///< Current logical tick.
+    alignas(64) std::mutex wait_mutex;
     std::mutex free_mutex;
     std::condition_variable_any wait_cv;
     std::queue<Waitable> wait_queue;  ///< Queue for the fences to be waited on by the wait thread.

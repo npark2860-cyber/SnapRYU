@@ -9,4 +9,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
         <file alias="snapryu.png">../../dist/snapryu.png</file>
         <file alias="snapryu-go-brush.png">../../../assets/snapryu-go-brush-v3.png</file>
     </qresource>
+    <qresource prefix="/fonts">
+        <file alias="PretendardStd-Regular.otf">../../dist/fonts/pretendard/PretendardStd-Regular.otf</file>
+        <file alias="PretendardStd-Medium.otf">../../dist/fonts/pretendard/PretendardStd-Medium.otf</file>
+        <file alias="PretendardStd-SemiBold.otf">../../dist/fonts/pretendard/PretendardStd-SemiBold.otf</file>
+        <file alias="PretendardStd-Bold.otf">../../dist/fonts/pretendard/PretendardStd-Bold.otf</file>
+    </qresource>
 </RCC>

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <variant>
@@ -52,6 +53,9 @@ public:
     ~RendererVulkan() override;
 
     void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
+    void NotifyShutdown() override {
+        present_manager.NotifyShutdown();
+    }
 
     std::vector<u8> GetAppletCaptureBuffer() override;
 
@@ -84,6 +88,10 @@ public:
     void InitializePlatformSpecific();
 
 private:
+    void CompositeImpl(std::span<const Tegra::FramebufferConfig> framebuffers);
+#ifdef SNAPRYU_NVN_HOST
+    bool nvn_composite_failed{};
+#endif
     void InterpolateFrames(Frame* prev_frame, Frame* curr_frame);
     Frame* previous_frame = nullptr;  // Store the previous frame for interpolation
     VkCommandBuffer BeginSingleTimeCommands();
@@ -129,6 +137,10 @@ private:
     RasterizerVulkan rasterizer;
     std::unique_ptr<SnapGoCapture> go_capture;
     bool go_compact{};
+    mutable std::atomic<bool> vram_budget_requested{false};
+    std::atomic<u64> cached_vram_used{0};
+    std::atomic<u64> cached_vram_budget{0};
+    s64 last_vram_budget_ns{0};
 #ifdef HAS_SNAPRYU_LSFG_ARM64
     std::unique_ptr<Arm64Lsfg> arm64_lsfg;
 #endif

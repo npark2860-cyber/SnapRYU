@@ -222,6 +222,10 @@ struct Values {
 
     // perf overlay
     Setting<bool> show_perf_overlay{linkage, false, "show_perf_overlay", Category::UiGameList};
+    Setting<bool> perf_overlay_fps_only{linkage, false, "perf_overlay_fps_only",
+                                        Category::UiGameList};
+    Setting<u8, true> perf_overlay_opacity{linkage, 165, 40, 255, "perf_overlay_opacity",
+                                           Category::UiGameList};
 
     // Size & File Types Column
     Setting<bool> show_size{linkage, true, "show_size", Category::UiGameList};
@@ -232,6 +236,8 @@ struct Values {
 
     // misc
     Setting<bool> show_fw_warning{linkage, true, "show_fw_warning", Category::Miscellaneous};
+    Setting<bool> show_preemption_warning{linkage, true, "show_preemption_warning",
+                                          Category::Miscellaneous};
 
     bool configuration_applied;
     bool reset_to_defaults;

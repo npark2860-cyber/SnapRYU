@@ -5,13 +5,19 @@
 // SPDX-FileCopyrightText: 2021 Skyline Team and Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
+#include <mutex>
 #include <utility>
 
 #include <fmt/ranges.h>
 #include "core/core.h"
+#include "core/memory.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/service/ipc_helpers.h"
+#include "common/alignment.h"
+#include "core/hle/kernel/k_process.h"
 #include "core/hle/service/nvdrv/core/container.h"
+#include "core/hle/service/nvdrv/core/nvmap.h"
 #include "core/hle/service/nvdrv/devices/nvdevice.h"
 #include "core/hle/service/nvdrv/devices/nvdisp_disp0.h"
 #include "core/hle/service/nvdrv/devices/nvhost_as_gpu.h"
@@ -23,6 +29,7 @@
 #include "core/hle/service/nvdrv/devices/nvhost_nvjpg.h"
 #include "core/hle/service/nvdrv/devices/nvhost_vic.h"
 #include "core/hle/service/nvdrv/devices/nvmap.h"
+#include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "core/hle/service/nvdrv/nvdrv.h"
 #include "core/hle/service/nvdrv/nvdrv_interface.h"
 #include "core/hle/service/nvdrv/nvmemp.h"
@@ -30,6 +37,7 @@
 #include "core/hle/service/server_manager.h"
 #include "frontend_common/firmware_manager.h"
 #include "video_core/gpu.h"
+#include "video_core/nx2.h"
 
 namespace Service::Nvidia {
 
@@ -123,8 +131,82 @@ void LoopProcess(Core::System& system) {
     ServerManager::RunServer(std::move(server_manager));
 }
 
+// NVN host mode: create an nvmap handle over guest memory the game already owns so nvnTextureGetNvRmSurfaceNVX
+// can hand the SDK movie player (Super Mario Party Jamboree) a valid handle for VIC movie output.
+namespace {
+std::atomic<Module*> g_import_module{};
+Core::System* g_import_system{};
+} // namespace
+
+} // namespace Service::Nvidia
+
+extern "C" uint32_t snapryu_nvmap_import(uint64_t address, uint64_t size) {
+    try {
+        using namespace Service::Nvidia;
+        Module* const module = g_import_module.load(std::memory_order_acquire);
+        if (!module || !g_import_system || !address || !size) {
+            return 0;
+        }
+        Kernel::KProcess* const process = g_import_system->ApplicationProcess();
+        if (!process) {
+            return 0;
+        }
+        auto& container = module->GetContainer();
+        static std::mutex mutex;
+        static Kernel::KProcess* session_process{};
+        static NvCore::SessionId session{};
+        std::scoped_lock lock{mutex};
+        if (session_process != process) {
+            session = container.OpenSession(process);
+            session_process = process;
+        }
+        std::shared_ptr<NvCore::NvMap::Handle> handle;
+        if (container.GetNvMapFile().CreateHandle(Common::AlignUp(size, Core::Memory::YUZU_PAGESIZE), handle) != NvResult::Success || !handle) {
+            LOG_ERROR(Service_NVDRV, "nvmap import: no handle for {:#x} bytes at {:#x}", size, address);
+            return 0;
+        }
+        handle->orig_size = size;
+        NvCore::NvMap::Handle::Flags flags{};
+        flags.raw = 0;
+        if (handle->Alloc(flags, Core::Memory::YUZU_PAGESIZE, 0, address, session) != NvResult::Success) {
+            LOG_ERROR(Service_NVDRV, "nvmap import: handle {} not allocated at {:#x}", handle->id, address);
+            return 0;
+        }
+        bool is_out_io{};
+        const auto locked = process->GetPageTable().LockForMapDeviceAddressSpace(&is_out_io, handle->address, handle->size,
+                                                                                  Kernel::KMemoryPermission::None, true, false);
+        LOG_INFO(Service_NVDRV, "nvmap import: handle {} over {:#x} bytes of guest memory at {:#x}{}", handle->id, handle->size, address,
+                 locked.IsSuccess() ? "" : " (device address space lock refused)");
+        return handle->id;
+    } catch (const std::exception& e) {
+        LOG_ERROR(Service_NVDRV, "nvmap import: exception at {:#x}: {}", address, e.what());
+        return 0;
+    } catch (...) {
+        LOG_ERROR(Service_NVDRV, "nvmap import: unknown exception at {:#x}", address);
+        return 0;
+    }
+}
+
+namespace Service::Nvidia {
+
 Module::Module(Core::System& system)
     : container{system.Host1x()}, service_context{system, "nvdrv"}, events_interface{*this} {
+    // Switch 2 state kept in globals belongs to one emulation session. A game started after another
+    // in the same window inherited the previous game's GPU mappings and queue semaphore regions
+    // (their table filled up, so the new game's GPU waits never completed) and the Switch 2 flags.
+    Devices::Nx2GpuMemoryRegistry::Get().Reset();
+    Tegra::Nx2ClearSemaphoreRegions();
+    Tegra::Nx2ClearSparseRegions();
+    Tegra::Nx2ClearGpuWrittenPages();
+    Devices::g_nx2_driver = false;
+    Tegra::g_nx2_ampere = false;
+    Tegra::g_nx2_guest_frame_interval_ns = 0;
+    Core::g_nx2_present_count = 0;
+    nx2_stub_builder = [this, &system](DeviceFD fd, const std::string& name) {
+        auto device = std::make_shared<Devices::nx2_stub_device>(system, name);
+        open_files.emplace(fd, device);
+        return std::static_pointer_cast<Devices::nvdevice>(device);
+    };
     builders["/dev/nvhost-as-gpu"] = [this, &system](DeviceFD fd) {
         auto device = std::make_shared<Devices::nvhost_as_gpu>(system, *this, container);
         return open_files.emplace(fd, std::move(device)).first;
@@ -161,9 +243,14 @@ Module::Module(Core::System& system)
         auto device = std::make_shared<Devices::nvhost_vic>(system, container);
         return open_files.emplace(fd, std::move(device)).first;
     };
+    g_import_system = &system;
+    g_import_module.store(this, std::memory_order_release);
 }
 
-Module::~Module() {}
+Module::~Module() {
+    Module* self = this;
+    g_import_module.compare_exchange_strong(self, nullptr);
+}
 
 NvResult Module::VerifyFD(DeviceFD fd) const {
     if (fd < 0) {
@@ -181,6 +268,15 @@ NvResult Module::VerifyFD(DeviceFD fd) const {
 
 DeviceFD Module::Open(const std::string& device_name, NvCore::SessionId session_id) {
     auto it = builders.find(device_name);
+    if (it == builders.end() && device_name.starts_with("/dev/nvhost-")) {
+        // Newer nvgpu nodes used by Switch 2 drivers (e.g. /dev/nvhost-tsg-gpu): serve them with
+        // a logged stub instead of failing the open.
+        LOG_WARNING(Service_NVDRV, "Opening unknown device {} as a Switch 2 stub", device_name);
+        const DeviceFD fd = next_fd++;
+        auto device = nx2_stub_builder(fd, device_name);
+        device->OnOpen(session_id, fd);
+        return fd;
+    }
     if (it == builders.end()) {
         LOG_ERROR(Service_NVDRV, "Trying to open unknown device {}", device_name);
         return INVALID_NVDRV_FD;

@@ -1,3 +1,4 @@
+#include "video_core/vulkan_common/nvn_memory_coordinator.h"
 #include "video_core/query_cache/predicate_read_trace.h"
 #include "video_core/query_cache/predicate_trace.h"
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -52,6 +53,8 @@
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/totk_probe.h"
+#include "video_core/renderer_vulkan/totk_fsr4.h"
 #if SNAPRYU_DIAGNOSTICS
 #include "video_core/renderer_vulkan/square_probe.h"
 #include "video_core/renderer_vulkan/vk_pass_capture.h"
@@ -69,6 +72,10 @@
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+#ifdef SNAPRYU_NVN_HOST
+#include "video_core/renderer_vulkan/nvn_bridge_device.h"
+#include "video_core/renderer_vulkan/nvn_display.h"
+#endif
 
 namespace Vulkan {
 
@@ -416,6 +423,13 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
       fence_manager(*this, gpu, texture_cache, buffer_cache, query_cache, device, scheduler),
       wfi_event(device.GetLogical().CreateEvent()) {
     scheduler.SetQueryCache(query_cache);
+    // On a unified-memory GPU idle staging buffers are system RAM; give them back before an
+    // allocation fails for good.
+    memory_allocator.SetOutOfMemoryHandler([this] {
+        const VkDeviceSize freed = staging_pool.TrimFree();
+        texture_cache.ReportMemory();
+        return freed;
+    });
 #if SNAPRYU_DIAGNOSTICS
     if (Common::CGT::Enabled()) {
         std::string text = fmt::format(
@@ -440,6 +454,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
 RasterizerVulkan::~RasterizerVulkan() {
     scheduler.WaitWorker();
     scheduler.Finish();
+    memory_allocator.SetOutOfMemoryHandler({});
 #if SNAPRYU_DIAGNOSTICS
     PassCapture::Shutdown();
     SquareProbe::Shutdown();
@@ -462,6 +477,10 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
         VideoCommon::BufTrace::null_graphics_pipeline.fetch_add(1, std::memory_order_relaxed);
         VideoCommon::DrawTargetTrace::Report(VideoCommon::DrawTargetTrace::Outcome::NullPipeline);
 #endif
+        return;
+    }
+    // Switch 2 task/mesh pipelines need VK_EXT_mesh_shader; their draws are skipped without it.
+    if (pipeline->IsMeshPipeline() && !device.IsExtMeshShaderSupported()) {
         return;
     }
     if (ShaderBisect::Enabled() && ShaderBisect::ShouldSkipDraw(pipeline->ShaderHashes())) {
@@ -531,8 +550,14 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     // UpdateRenderTargets before its only early return).
     VideoCommon::DrawTargetTrace::Report(VideoCommon::DrawTargetTrace::Outcome::Ran);
 #endif
+    // bak114 TotK T1: may end the scene and record FSR4 before this draw's targets are bound
+    if (TotkFsr4::BeforeConfigure(device, memory_allocator, scheduler, *maxwell3d)) {
+        state_tracker.InvalidateViewports();
+    }
     if (!pipeline->Configure(is_indexed))
         return;
+    TotkProbe::Draw(*maxwell3d, *gpu_memory);   // bak114: SNAPRYU_TOTK_PROBE=1 only (measurement)
+    TotkFsr4::AfterConfigure(*maxwell3d, *gpu_memory, texture_cache.GetFramebuffer());
 #if SNAPRYU_DIAGNOSTICS
     if (cgt_draw != 0) [[unlikely]] {
         const auto& cgt_hashes = pipeline->ShaderHashes();
@@ -632,6 +657,16 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         const u32 num_instances{instance_count};
         const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
 
+        if (pipeline->IsMeshPipeline()) {
+            // Task/mesh pipelines: the draw's vertex count is the number of task workgroups.
+            scheduler.Record([pipeline, groups = draw_params.num_vertices](vk::CommandBuffer cmdbuf) {
+                if (!pipeline->IsBound() || groups == 0) {
+                    return;
+                }
+                cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
+            });
+            return;
+        }
         scheduler.Record([pipeline, draw_params](vk::CommandBuffer cmdbuf) {
             if (!pipeline->IsBound()) {
                 return;
@@ -670,6 +705,14 @@ void RasterizerVulkan::DrawIndirect() {
     const auto& params = maxwell3d->draw_manager.indirect_state;
     buffer_cache.SetDrawIndirect(&params);
     PrepareDraw(params.is_indexed, [this, &params](GraphicsPipeline* pipeline) {
+        if (pipeline->IsMeshPipeline()) {
+            // Indirect task/mesh draws would need vkCmdDrawMeshTasksIndirectEXT's layout.
+            static bool logged{};
+            if (!std::exchange(logged, true)) {
+                LOG_WARNING(Render_Vulkan, "Indirect task/mesh draw skipped");
+            }
+            return;
+        }
         const auto indirect_buffer = buffer_cache.GetDrawIndirectBuffer();
         const auto& buffer = indirect_buffer.first;
         const auto& offset = indirect_buffer.second;
@@ -1446,6 +1489,9 @@ void RasterizerVulkan::FlushCommands() {
 }
 
 void RasterizerVulkan::TickFrame() {
+    pipeline_cache.TickNvnDriverCache();
+    TotkProbe::Frame();   // bak114: SNAPRYU_TOTK_PROBE=1 only (measurement)
+    TotkFsr4::Frame();    // bak114 TotK T1
 #if SNAPRYU_DIAGNOSTICS
     PassCapture::Frame(scheduler, memory_allocator, device);
     SquareProbe::Frame();
@@ -1465,6 +1511,8 @@ void RasterizerVulkan::TickFrame() {
     staging_pool.TickFrame();
     {
         std::scoped_lock lock{texture_cache.mutex};
+        if (auto* memory=device.GetNvnMemoryCoordinator(); memory && memory->OwnerPressure(NVNH_OWNER_VMA))
+            texture_cache.RequestCooperativePressure();
         texture_cache.TickFrame();
     }
     {
@@ -1525,6 +1573,11 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
 
 std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     const Tegra::FramebufferConfig& config, DAddr framebuffer_addr, u32 pixel_stride) {
+#ifdef SNAPRYU_NVN_HOST
+    if (config.nvn_image != 0) {
+        return NvnDisplay::Frame(device, memory_allocator, scheduler, config); // a present of the NVN host layer
+    }
+#endif
     if (!framebuffer_addr) {
         return {};
     }
@@ -1551,6 +1604,9 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
 
 void RasterizerVulkan::LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                                          const VideoCore::DiskResourceLoadCallback& callback) {
+#ifdef SNAPRYU_NVN_HOST
+    NvnBridge::SetProgramId(title_id); // the NVN path's shaders go to this title's cache too
+#endif
     pipeline_cache.LoadDiskResources(title_id, stop_loading, callback);
 }
 
@@ -1889,7 +1945,7 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
     }
     const bool is_rescaling{texture_cache.IsRescaling()};
     const float scale = is_rescaling ? Settings::values.resolution_info.up_factor : 1.0f;
-    const std::array viewport_list{
+    std::array viewport_list{
         GetViewportState(device, regs, 0, scale),  GetViewportState(device, regs, 1, scale),
         GetViewportState(device, regs, 2, scale),  GetViewportState(device, regs, 3, scale),
         GetViewportState(device, regs, 4, scale),  GetViewportState(device, regs, 5, scale),
@@ -1899,6 +1955,7 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
         GetViewportState(device, regs, 12, scale), GetViewportState(device, regs, 13, scale),
         GetViewportState(device, regs, 14, scale), GetViewportState(device, regs, 15, scale),
     };
+    TotkFsr4::ApplyJitter(viewport_list);   // bak114: the scene's sub-pixel jitter (TotK, FSR4 only)
     scheduler.Record([this, viewport_list](vk::CommandBuffer cmdbuf) {
         const u32 num_viewports = std::min<u32>(device.GetMaxViewports(), Maxwell::NumViewports);
         const vk::Span<VkViewport> viewports(viewport_list.data(), num_viewports);

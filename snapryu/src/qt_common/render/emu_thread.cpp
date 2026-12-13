@@ -61,6 +61,7 @@ void EmuThread::run() {
             EmulationResumed(lk);
         }
     }
+    m_stopped.Set();
 
     // Shutdown the main emulated process
     QtCommon::system->DetachDebugger();

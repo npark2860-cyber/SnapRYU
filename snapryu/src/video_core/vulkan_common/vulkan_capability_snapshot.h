@@ -33,6 +33,7 @@ void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDev
 void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceCustomBorderColorFeaturesEXT& value);
 void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceDepthBiasControlFeaturesEXT& value);
 void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceDepthClipControlFeaturesEXT& value);
+void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceShaderAtomicFloatFeaturesEXT& value);
 void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceDescriptorBufferFeaturesEXT& value);
 void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceExtendedDynamicStateFeaturesEXT& value);
 void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceExtendedDynamicState2FeaturesEXT& value);

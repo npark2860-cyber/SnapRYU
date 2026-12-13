@@ -83,6 +83,10 @@ private:
 
     Settings::ScalingFilter scaling_filter{};
     std::unique_ptr<WindowAdaptPass> window_adapt{};
+    // The one FSR4 state (history, NPU session, frame slots) of this blit. Owned here, not by a
+    // Layer, so rebuilding the layers (resize, swapchain image count, layer count) keeps it, and
+    // every layer draws through the same object. Declared before layers: destroyed after them.
+    std::shared_ptr<Fsr4Npu> fsr4_state{};
     std::list<Layer> layers{};
 };
 

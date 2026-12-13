@@ -6,7 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -18,6 +21,8 @@
 #include "common/settings_enums.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #if SNAPRYU_DIAGNOSTICS
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <string_view>
 #include "video_core/renderer_vulkan/vk_queue_lock_trace.h"
@@ -31,6 +36,33 @@
 namespace Vulkan {
 
 namespace {
+// s19 (with DM_VK_SLOWSUB=<ms>, the NVN host layer's slow-submission probe): a present that holds the graphics queue's lock
+// (Scheduler::submit_mutex, which the NVN host's submissions take too) that long or longer is logged, with its own wait for the lock
+void S19PresentNote(std::chrono::steady_clock::time_point t0, std::chrono::steady_clock::time_point t1,
+                    std::chrono::steady_clock::time_point t2) {
+    static const double threshold_ms = [] {
+        const char* const value = std::getenv("DM_VK_SLOWSUB");
+        return value != nullptr ? std::atof(value) : 0.0;
+    }();
+    if (threshold_ms <= 0.0) {
+        return;
+    }
+    const double wait_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double held_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    static std::atomic<u64> count{};
+    static std::atomic<u64> slow{};
+    const u64 n = ++count;
+    if (held_ms >= threshold_ms) {
+        const u64 k = ++slow;
+        if (k <= 120 || k % 40 == 0) {
+            LOG_INFO(Render_Vulkan, "s19: present {}: vkQueuePresentKHR held the queue lock {:.1f} ms (waited {:.1f} ms for it; {} of {} presents)",
+                     n, held_ms, wait_ms, k, n);
+        }
+    } else if (n % 1200 == 0) {
+        LOG_INFO(Render_Vulkan, "s19: {} presents, {} held the queue lock {:.0f} ms or longer", n, slow.load(), threshold_ms);
+    }
+}
+
 #if SNAPRYU_DIAGNOSTICS
 // SNAPRYU_SWAPCHAIN_WAIT=flush keeps the pre-b104 wait, which flushes a tick that is still being
 // recorded, from the present thread (A/B run). Either way such acquires are logged.
@@ -153,6 +185,7 @@ void Swapchain::Create(
     u32 width_,
     u32 height_)
 {
+    shutting_down.store(false, std::memory_order_relaxed);
     is_outdated = false;
     is_suboptimal = false;
     width = width_;
@@ -175,9 +208,22 @@ void Swapchain::Create(
 }
 
 bool Swapchain::AcquireNextImage() {
-    const VkResult result = device.GetLogical().AcquireNextImageKHR(
-        *swapchain, (std::numeric_limits<u64>::max)(), *present_semaphores[frame_index],
-        VK_NULL_HANDLE, &image_index);
+    VkResult result = VK_TIMEOUT;
+    for (;;) {
+        if (shutting_down.load(std::memory_order_acquire)) {
+            return false;
+        }
+        result = device.GetLogical().AcquireNextImageKHR(
+            *swapchain, 500'000ULL, *present_semaphores[frame_index],
+            VK_NULL_HANDLE, &image_index);
+        if (result != VK_TIMEOUT && result != VK_NOT_READY) {
+            break;
+        }
+        if (shutting_down.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds{250});
+    }
     switch (result) {
     case VK_SUCCESS:
         break;
@@ -267,11 +313,14 @@ bool Swapchain::Present(VkSemaphore render_semaphore) {
 #if SNAPRYU_DIAGNOSTICS
     QueueLockTrace::Scope queue_trace{QueueLockTrace::Owner::Present};
 #endif
+    const auto s19_t0 = std::chrono::steady_clock::now();
     std::scoped_lock lock{scheduler.submit_mutex};
 #if SNAPRYU_DIAGNOSTICS
     queue_trace.Acquired();
 #endif
+    const auto s19_t1 = std::chrono::steady_clock::now();
     const VkResult result = present_queue.Present(present_info);
+    S19PresentNote(s19_t0, s19_t1, std::chrono::steady_clock::now());   // s19
     switch (result) {
     case VK_SUCCESS:
         break;
@@ -312,16 +361,16 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
     present_mode = ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed);
 
     u32 requested_image_count{capabilities.minImageCount + 1};
-    // Ensure Triple buffering if possible.
+    // Request 4 swapchain images where allowed so Windows 11 DWM DirectFlip never stalls AcquireNextImageKHR at 60 FPS.
     if (capabilities.maxImageCount > 0) {
         if (requested_image_count > capabilities.maxImageCount) {
             requested_image_count = capabilities.maxImageCount;
         } else {
             requested_image_count =
-                (std::max)(requested_image_count, (std::min)(3U, capabilities.maxImageCount));
+                (std::max)(requested_image_count, (std::min)(4U, capabilities.maxImageCount));
         }
     } else {
-        requested_image_count = (std::max)(requested_image_count, 3U);
+        requested_image_count = (std::max)(requested_image_count, 4U);
     }
     VkSwapchainCreateInfoKHR swapchain_ci{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -345,7 +394,7 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
 #endif
         .compositeAlpha = alpha_flags,
         .presentMode = present_mode,
-        .clipped = VK_FALSE,
+        .clipped = VK_TRUE,
         .oldSwapchain = VkSwapchainKHR{},
     };
     const u32 graphics_family{device.GetGraphicsFamily()};

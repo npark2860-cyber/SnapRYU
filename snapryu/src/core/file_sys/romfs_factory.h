@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <map>
 
 #include "common/common_types.h"
 #include "core/file_sys/vfs/vfs_types.h"
@@ -50,6 +51,8 @@ public:
                                                 ContentRecordType type) const;
 
 private:
+    std::map<u64, VirtualFile> sibling_programs;
+    bool nup_boot{};
     VirtualFile file;
     VirtualFile packed_update_raw;
 

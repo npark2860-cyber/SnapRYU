@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <limits>
@@ -17,8 +18,13 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/literals.h"
+#include "common/fs/file.h"
+#include "common/fs/fs_paths.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/memory_detect.h"
 #include <ranges>
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -26,6 +32,9 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "common/settings.h"
+#if defined(SNAPRYU_NVN_HOST)
+#include "video_core/vulkan_common/nvn_memory_coordinator.h"
+#endif
 
 namespace Vulkan {
     namespace {
@@ -226,10 +235,11 @@ namespace Vulkan {
 
     MemoryAllocator::~MemoryAllocator() = default;
 
-    vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci) const
+    vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicated) const
     {
         const VmaAllocationCreateInfo alloc_ci = {
-                .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+                .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+                         (dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0u),
                 .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                 .requiredFlags = 0,
                 .preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
@@ -242,7 +252,62 @@ namespace Vulkan {
         VkImage handle{};
         VmaAllocation allocation{};
         VmaAllocationInfo alloc_info{};
-        vk::Check(vmaCreateImage(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info));
+        VkResult result = vmaCreateImage(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info);
+        if (result != VK_SUCCESS && ReleaseForRetry(0) != 0) {
+            result = vmaCreateImage(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info);
+        }
+        if (result != VK_SUCCESS) {
+            // Say which image did not fit before the exception ends the session, and let an image
+            // that is merely over the budget be allocated anyway (Lichii 2a35b191).
+            VkDeviceSize bytes = 0;
+            VkImage probe{};
+            const auto& dld = device.GetDispatchLoader();
+            if (dld.vkCreateImage(*device.GetLogical(), &ci, nullptr, &probe) == VK_SUCCESS) {
+                bytes = device.GetLogical().GetImageMemoryRequirements(probe).size;
+                dld.vkDestroyImage(*device.GetLogical(), probe, nullptr);
+            }
+            static u32 logged{};
+            if (logged++ < 32) {
+                LOG_WARNING(Render_Vulkan,
+                            "Image {}x{}x{} ({} levels, {} layers, {} samples, format {}, type {}, "
+                            "flags {:#x}, usage {:#x}) needs {} bytes and did not fit ({}); "
+                            "retrying without the budget limit",
+                            ci.extent.width, ci.extent.height, ci.extent.depth, ci.mipLevels,
+                            ci.arrayLayers, static_cast<u32>(ci.samples),
+                            static_cast<u32>(ci.format), static_cast<u32>(ci.imageType), ci.flags,
+                            ci.usage, bytes, static_cast<int>(result));
+            }
+            VmaAllocationCreateInfo relaxed = alloc_ci;
+            relaxed.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+            result = vmaCreateImage(allocator, &ci, &relaxed, &handle, &allocation, &alloc_info);
+            if (result != VK_SUCCESS) {
+                LOG_ERROR(Render_Vulkan, "Image of {} bytes failed again: {}", bytes,
+                          static_cast<int>(result));
+                LogBudget();
+            }
+        }
+        vk::Check(result);
+        if (dedicated) {
+            LOG_INFO(Render_Vulkan, "Dedicated image {}x{} format {}: memory {} offset {:#x} size {:#x}, type {}",
+                     ci.extent.width, ci.extent.height, static_cast<u32>(ci.format),
+                     static_cast<void*>(alloc_info.deviceMemory), alloc_info.offset, alloc_info.size,
+                     alloc_info.memoryType);
+        }
+        if (alloc_info.size >= (64ULL << 20)) {
+            // Name every large image in the log, so a heap that runs out can be read back.
+            static std::atomic<u32> large_logged{};
+            if (large_logged.fetch_add(1, std::memory_order_relaxed) < 256) {
+                LOG_INFO(Render_Vulkan,
+                         "Large image {} MiB: {}x{}x{} ({} levels, {} layers, {} samples, "
+                         "format {}, type {}, flags {:#x}, usage {:#x}, memory type {}, "
+                         "offset {:#x})",
+                         alloc_info.size >> 20, ci.extent.width, ci.extent.height,
+                         ci.extent.depth, ci.mipLevels, ci.arrayLayers,
+                         static_cast<u32>(ci.samples), static_cast<u32>(ci.format),
+                         static_cast<u32>(ci.imageType), ci.flags, ci.usage,
+                         alloc_info.memoryType, alloc_info.offset);
+            }
+        }
 
         // Log GPU memory allocation for images
         if (GPU::Logging::IsActive() &&
@@ -258,13 +323,162 @@ namespace Vulkan {
                          device.GetDispatchLoader());
     }
 
-    vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const {
+    vk::Image MemoryAllocator::TryCreateImage(const VkImageCreateInfo &ci,
+                                              VkDeviceSize reserve) const {
+        const auto& dld = device.GetDispatchLoader();
+        const VkDevice dev = *device.GetLogical();
+        VkImage handle{};
+        VkResult result = dld.vkCreateImage(dev, &ci, nullptr, &handle);
+        if (result != VK_SUCCESS) {
+            if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) {
+                vk::Check(result);
+            }
+            failed_images.fetch_add(1, std::memory_order_relaxed);
+            return vk::Image{};
+        }
+        VkMemoryRequirements requirements{};
+        dld.vkGetImageMemoryRequirements(dev, handle, &requirements);
+        // The probe only measures the image; vmaCreateImage makes the real one below (the AUTO
+        // memory usages need the create info: vmaAllocateMemoryForImage fails them with
+        // VK_ERROR_FEATURE_NOT_PRESENT, which stopped every Switch 2 boot in ee74901a/57a48046).
+        dld.vkDestroyImage(dev, handle, nullptr);
+        handle = VK_NULL_HANDLE;
+        // Only refuse once at least half the budget and 2 GiB are in use, as at the world map
+        // (6.5 of 7.0 GB); a nearly empty heap never refuses.
+        // Large images (the 170/341 MiB textures) keep the whole reserve; smaller ones, render
+        // targets more often than not, a quarter of it. With 512 MiB for large and none for
+        // small ones, Mario Kart World's display buffers stayed but the heap reached 6774 of 7131
+        // MiB and a command submission failed with OUT_OF_DEVICE_MEMORY (919c14a0 run); with
+        // 512 MiB for all, its three 3840x2160 display buffers (31 MiB) were left out in turn.
+        const VkDeviceSize keep = requirements.size < (VkDeviceSize{64} << 20) ? reserve / 4 : reserve;
+        const auto fits = [&] {
+            const auto [used, budget] = GetDeviceLocalBudget();
+            return budget == 0 || used + requirements.size + keep <= budget ||
+                   used < (std::max<VkDeviceSize>)(budget / 2, VkDeviceSize{2} << 30);
+        };
+        static std::atomic_flag budget_logged{};
+        if (!budget_logged.test_and_set()) {
+            const auto [used, budget] = GetDeviceLocalBudget();
+            LOG_ERROR(Render_Vulkan,
+                      "First Switch 2 texture image: device-local {} of {} MiB used (not an error)",
+                      used >> 20, budget >> 20);
+        }
+        bool room = fits();
+        if (!room && ReleaseForRetry(requirements.size) != 0) {
+            room = fits();
+        }
+        VmaAllocation allocation{};
+        VmaAllocationInfo alloc_info{};
+        result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (room) {
+            const VmaAllocationCreateInfo alloc_ci = {
+                    .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+                    .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                    .requiredFlags = 0,
+                    .preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                    .memoryTypeBits = 0,
+                    .pool = VK_NULL_HANDLE,
+                    .pUserData = nullptr,
+                    .priority = 0.f,
+            };
+            result = vmaCreateImage(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info);
+            if (result != VK_SUCCESS && ReleaseForRetry(requirements.size) != 0) {
+                result = vmaCreateImage(allocator, &ci, &alloc_ci, &handle, &allocation,
+                                        &alloc_info);
+            }
+        }
+        if (result != VK_SUCCESS) {
+            if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) {
+                LOG_ERROR(Render_Vulkan, "Image {}x{}x{} (format {}) failed: {}", ci.extent.width,
+                          ci.extent.height, ci.extent.depth, static_cast<u32>(ci.format),
+                          static_cast<int>(result));
+                vk::Check(result);
+            }
+            const u32 failed = failed_images.fetch_add(1, std::memory_order_relaxed);
+            if (failed < 32 || failed % 1024 == 0) {
+                const auto [used, budget] = GetDeviceLocalBudget();
+                LOG_ERROR(Render_Vulkan,
+                            "Image {}x{}x{} ({} levels, {} layers, format {}) of {} MiB left out: "
+                            "device-local {} of {} MiB used, {} MiB kept free (failure {})",
+                            ci.extent.width, ci.extent.height, ci.extent.depth, ci.mipLevels,
+                            ci.arrayLayers, static_cast<u32>(ci.format), requirements.size >> 20,
+                            used >> 20, budget >> 20, keep >> 20, failed + 1);
+            }
+            return vk::Image{};
+        }
+        if (alloc_info.size >= (64ULL << 20)) {
+            static std::atomic<u32> large_logged{};
+            if (large_logged.fetch_add(1, std::memory_order_relaxed) < 256) {
+                LOG_INFO(Render_Vulkan,
+                         "Large image {} MiB: {}x{}x{} ({} levels, {} layers, format {}, flags "
+                         "{:#x}, usage {:#x}, memory type {}, offset {:#x}, may fail)",
+                         alloc_info.size >> 20, ci.extent.width, ci.extent.height,
+                         ci.extent.depth, ci.mipLevels, ci.arrayLayers,
+                         static_cast<u32>(ci.format), ci.flags, ci.usage, alloc_info.memoryType,
+                         alloc_info.offset);
+            }
+        }
+        return vk::Image(handle, ci.usage, dev, allocator, allocation, dld);
+    }
+
+    vk::Image MemoryAllocator::CreateUnbackedImage(const VkImageCreateInfo &ci, bool residency) const {
+        if (ci.imageType != VK_IMAGE_TYPE_2D) {
+            return vk::Image{};
+        }
+        VkImageCreateInfo sparse_ci = ci;
+        sparse_ci.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                           (residency ? VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT : 0);
+        VkImage sparse{};
+        if (device.GetDispatchLoader().vkCreateImage(*device.GetLogical(), &sparse_ci, nullptr,
+                                                     &sparse) != VK_SUCCESS) {
+            return vk::Image{};
+        }
+        return vk::Image(sparse, ci.usage, *device.GetLogical(), allocator, VK_NULL_HANDLE,
+                         device.GetDispatchLoader());
+    }
+
+    VmaAllocation MemoryAllocator::AllocateSparseMemory(const VkMemoryRequirements &requirements,
+                                                        VkDeviceMemory &memory,
+                                                        VkDeviceSize &offset) const {
+        const VmaAllocationCreateInfo alloc_ci{
+            .flags = 0,
+            .usage = VMA_MEMORY_USAGE_UNKNOWN,
+            .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            .preferredFlags = 0,
+            .memoryTypeBits = requirements.memoryTypeBits,
+            .pool = VK_NULL_HANDLE,
+            .pUserData = nullptr,
+            .priority = 0.f,
+        };
+        VmaAllocation allocation{};
+        VmaAllocationInfo info{};
+        VkResult result = vmaAllocateMemory(allocator, &requirements, &alloc_ci, &allocation, &info);
+        if (result != VK_SUCCESS && ReleaseForRetry(requirements.size) != 0) {
+            result = vmaAllocateMemory(allocator, &requirements, &alloc_ci, &allocation, &info);
+        }
+        if (result != VK_SUCCESS) {
+            return VK_NULL_HANDLE;
+        }
+        memory = info.deviceMemory;
+        offset = info.offset;
+        return allocation;
+    }
+
+    void MemoryAllocator::FreeSparseMemory(VmaAllocation allocation) const {
+        if (allocation != VK_NULL_HANDLE) {
+            vmaFreeMemory(allocator, allocation);
+        }
+    }
+
+    vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
+                                             bool dedicated) const {
         // MESA will do memcpy() if not marked as host cached, so just force mark it for most buffers
         auto const anv_flags = (usage == MemoryUsage::Stream
             && device.GetDriverID() == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
             ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;
         const VmaAllocationCreateInfo alloc_ci = {
-            .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | MemoryUsageVmaFlags(usage),
+            .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | MemoryUsageVmaFlags(usage) |
+                     (dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0u),
             .usage = MemoryUsageVma(usage),
             .requiredFlags = 0,
             .preferredFlags = MemoryUsagePreferredVmaFlags(usage) | anv_flags,
@@ -279,8 +493,32 @@ namespace Vulkan {
         VmaAllocation allocation{};
         VkMemoryPropertyFlags property_flags{};
 
-        vk::Check(vmaCreateBuffer(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info));
+        VkResult result =
+            vmaCreateBuffer(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info);
+        if (result != VK_SUCCESS && ReleaseForRetry(ci.size) != 0) {
+            result = vmaCreateBuffer(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info);
+        }
+        if (result != VK_SUCCESS) {
+            LOG_ERROR(Render_Vulkan, "Buffer of {} bytes (usage {:#x}, memory usage {}) failed: {}",
+                      ci.size, ci.usage, static_cast<u32>(usage), static_cast<int>(result));
+            LogBudget();
+        }
+        vk::Check(result);
         vmaGetAllocationMemoryProperties(allocator, allocation, &property_flags);
+        if (dedicated) {
+            LOG_INFO(Render_Vulkan, "Dedicated buffer {} bytes (usage {:#x}): memory {} offset {:#x} size {:#x}, type {}",
+                     ci.size, ci.usage, static_cast<void*>(alloc_info.deviceMemory), alloc_info.offset,
+                     alloc_info.size, alloc_info.memoryType);
+        }
+        if (ci.size >= (64ULL << 20)) {
+            static std::atomic<u32> large_logged{};
+            if (large_logged.fetch_add(1, std::memory_order_relaxed) < 256) {
+                LOG_INFO(Render_Vulkan,
+                         "Large buffer {} MiB: usage {:#x}, memory usage {}, memory type {}",
+                         ci.size >> 20, ci.usage, static_cast<u32>(usage),
+                         alloc_info.memoryType);
+            }
+        }
 
         // Log GPU memory allocation for buffers
         if (GPU::Logging::IsActive() &&
@@ -315,6 +553,9 @@ namespace Vulkan {
         VmaAllocationInfo info{};
 
         VkResult res = vmaAllocateMemory(allocator, &reqs, &ci, &a, &info);
+        if (res != VK_SUCCESS && ReleaseForRetry(reqs.size) != 0) {
+            res = vmaAllocateMemory(allocator, &reqs, &ci, &a, &info);
+        }
 
         if (res != VK_SUCCESS) {
             // Relax 1: drop budget constraint
@@ -330,6 +571,11 @@ namespace Vulkan {
             }
         }
 
+        if (res != VK_SUCCESS) {
+            LOG_ERROR(Render_Vulkan, "Memory commit of {} bytes (types {:#x}) failed: {}",
+                      reqs.size, reqs.memoryTypeBits, static_cast<int>(res));
+            LogBudget();
+        }
         vk::Check(res);
         return MemoryCommit(allocator, a, info);
     }
@@ -354,6 +600,9 @@ namespace Vulkan {
 
         // Let VMA infer memory requirements from the buffer
         VkResult res = vmaAllocateMemoryForBuffer(allocator, raw, &ci, &a, &info);
+        if (res != VK_SUCCESS && ReleaseForRetry(0) != 0) {
+            res = vmaAllocateMemoryForBuffer(allocator, raw, &ci, &a, &info);
+        }
 
         if (res != VK_SUCCESS) {
             auto ci2 = ci;
@@ -367,6 +616,10 @@ namespace Vulkan {
             }
         }
 
+        if (res != VK_SUCCESS) {
+            LOG_ERROR(Render_Vulkan, "Buffer memory commit failed: {}", static_cast<int>(res));
+            LogBudget();
+        }
         vk::Check(res);
         vk::Check(vmaBindBufferMemory2(allocator, a, 0, raw, nullptr));
         return MemoryCommit(allocator, a, info);
@@ -376,6 +629,23 @@ namespace Vulkan {
 
 std::string ProcessMemorySummary();
 
+VkDeviceSize MemoryAllocator::ReleaseForRetry(VkDeviceSize wanted) const {
+    static thread_local bool releasing = false;
+    if (!out_of_memory_handler || releasing) {
+        return 0;
+    }
+    releasing = true;
+    const VkDeviceSize freed = out_of_memory_handler();
+    releasing = false;
+    static std::atomic<u32> logged{};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+        LOG_WARNING(Render_Vulkan,
+                    "Allocation of {} bytes did not fit; freed {} MiB of idle memory and retrying",
+                    wanted, freed >> 20);
+    }
+    return freed;
+}
+
 void MemoryAllocator::LogBudget() const {
     std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
     vmaGetHeapBudgets(allocator, budgets.data());
@@ -383,6 +653,10 @@ void MemoryAllocator::LogBudget() const {
     constexpr auto ToMiB = [](VkDeviceSize bytes) -> u64 { return bytes >> 20; };
     for (u32 heap = 0; heap < properties.memoryHeapCount; ++heap) {
         const VmaBudget& b = budgets[heap];
+#if defined(SNAPRYU_NVN_HOST)
+        if (auto* memory = device.GetNvnMemoryCoordinator())
+            memory->LogicalVma(heap, b.statistics.allocationBytes);
+#endif
         LOG_INFO(Render_Vulkan,
                  "GPU_MEM heap{} usage={}MiB budget={}MiB allocated={}MiB blocks={} "
                  "allocations={} heap_size={}MiB",
@@ -391,6 +665,23 @@ void MemoryAllocator::LogBudget() const {
                  ToMiB(properties.memoryHeaps[heap].size));
     }
     LOG_INFO(Render_Vulkan, "GPU_OBJECTS {} {}", vk::LiveObjectSummary(), ProcessMemorySummary());
+    // Optional once-per-session full VMA JSON dump (enabled via SNAPRYU_MEM_DIAG=1).
+    static const bool mem_diag = Common::EnvBool("SNAPRYU_MEM_DIAG", false);
+    static std::atomic_flag dumped{};
+    if (mem_diag && !dumped.test_and_set()) {
+        char* stats{};
+        vmaBuildStatsString(allocator, &stats, VK_TRUE);
+        if (stats != nullptr) {
+            const auto path = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "vma_stats.json";
+            Common::FS::IOFile file{path, Common::FS::FileAccessMode::Write,
+                                    Common::FS::FileType::TextFile};
+            const std::string_view text{stats};
+            const size_t written = file.IsOpen() ? file.WriteString(text) : 0;
+            LOG_INFO(Render_Vulkan, "VMA allocation map ({} bytes) written to {}", written,
+                     Common::FS::PathToUTF8String(path));
+            vmaFreeStatsString(allocator, stats);
+        }
+    }
 }
 
 std::pair<VkDeviceSize, VkDeviceSize> MemoryAllocator::GetDeviceLocalBudget() const {
@@ -407,40 +698,21 @@ std::pair<VkDeviceSize, VkDeviceSize> MemoryAllocator::GetDeviceLocalBudget() co
     return {used, budget};
 }
 
-} // namespace Vulkan
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <psapi.h>
-#endif
-
-namespace Vulkan {
 std::string ProcessMemorySummary() {
-#ifdef _WIN32
-    PROCESS_MEMORY_COUNTERS_EX counters{};
-    counters.cb = sizeof(counters);
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
-                                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
-                                sizeof(counters))) {
-        // Page faults since the previous line and free system RAM: a shrinking working set with
-        // many faults means Windows is trimming us under memory pressure (stutter).
-        static DWORD last_faults = 0;
-        const DWORD faults = counters.PageFaultCount - last_faults;
-        last_faults = counters.PageFaultCount;
-        MEMORYSTATUSEX status{};
-        status.dwLength = sizeof(status);
-        GlobalMemoryStatusEx(&status);
-        return fmt::format("process_private={}MiB working_set={}MiB faults={} sys_avail={}MiB "
-                           "sys_commit={}/{}MiB",
-                           static_cast<u64>(counters.PrivateUsage) >> 20,
-                           static_cast<u64>(counters.WorkingSetSize) >> 20, faults,
-                           static_cast<u64>(status.ullAvailPhys) >> 20,
-                           static_cast<u64>(status.ullTotalPageFile - status.ullAvailPageFile) >> 20,
-                           static_cast<u64>(status.ullTotalPageFile) >> 20);
+    const auto snap = Common::QueryHostMemorySnapshot();
+    if (!snap.valid) {
+        return {};
     }
-#endif
-    return {};
+    // Page faults since the previous line and free system RAM: a shrinking working set with
+    // many faults means Windows is trimming us under memory pressure (stutter).
+    static u64 last_faults = 0;
+    const u64 faults = snap.page_fault_count - last_faults;
+    last_faults = snap.page_fault_count;
+    return fmt::format("process_private={}MiB working_set={}MiB faults={} sys_avail={}MiB "
+                       "sys_commit={}/{}MiB",
+                       snap.process_private_bytes >> 20, snap.working_set_bytes >> 20, faults,
+                       snap.sys_avail_phys_bytes >> 20, snap.sys_commit_used_bytes >> 20,
+                       snap.sys_commit_limit_bytes >> 20);
 }
+
 } // namespace Vulkan

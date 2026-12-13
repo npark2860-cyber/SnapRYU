@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <span>
@@ -36,6 +37,9 @@
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/memory.h"
+#ifdef HAS_NCE
+#include "core/nvn/nvn_layer.h"
+#endif
 #include "video_core/gpu.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/host1x/host1x.h"
@@ -87,6 +91,27 @@ struct Memory::Impl {
 
         if (current_page_table->fastmem_arena) {
             host_buffer->Map(GetInteger(base), GetInteger(target) - DramMemoryMap::Base, size, perms, separate_heap);
+            if (True(perms & Common::MemoryPermission::Write)) HostProtectWritable(0, GetInteger(base), size);
+        }
+    }
+
+    // vfix: when core or HostMemory makes [vaddr, vaddr+size) writable behind nvn_dirty's back,
+    // notify NvnLayer::BeforeGuestWrite so write-watched pages are stamped dirty.
+    static inline std::atomic<u64> g_vfix_calls[5]{};
+#ifdef _WIN32
+    struct VfixHook {
+        VfixHook() { Common::SetHostWritableHook([](uintptr_t a, size_t n) { HostProtectWritable(4, a, n); }); }
+    };
+    static inline VfixHook g_vfix_hook{};
+#endif
+    static void HostProtectWritable(int site, u64 vaddr, u64 size) {
+#ifdef HAS_NCE
+        Core::NvnLayer::BeforeGuestWrite(vaddr, size);
+#endif
+        const u64 n = g_vfix_calls[site].fetch_add(1, std::memory_order_relaxed) + 1;
+        static const char* const names[5] = {"map", "protect", "uncached", "debug off", "remap after a partial unmap"};
+        if (n <= 4 || std::has_single_bit(n)) {
+            LOG_INFO(HW_Memory, "vfix: core made {:#x} +{:#x} writable ({}): the NVN write watch was told ({} so far for this path)", vaddr, size, names[site], n);
         }
     }
 
@@ -118,6 +143,7 @@ struct Memory::Impl {
             case Common::PageType::RasterizerCachedMemory:
                 if (protect_bytes > 0) {
                     host_buffer->Protect(protect_begin, protect_bytes, perms);
+                    if (True(perms & Common::MemoryPermission::Write)) HostProtectWritable(1, protect_begin, protect_bytes);
                     protect_bytes = 0;
                 }
                 break;
@@ -130,6 +156,7 @@ struct Memory::Impl {
 
         if (protect_bytes > 0) {
             host_buffer->Protect(protect_begin, protect_bytes, perms);
+            if (True(perms & Common::MemoryPermission::Write)) HostProtectWritable(1, protect_begin, protect_bytes);
         }
     }
 
@@ -169,6 +196,24 @@ struct Memory::Impl {
             const u32 b{Read16(addr + sizeof(u16))};
             return (b << 16) | a;
         }
+    }
+
+    /// Switch 2 audio rings (nx2_sysmix, hardware_audio_codec): an acquire load of a u32 the
+    /// guest publishes from another core. False if unaligned or unmapped.
+    bool Read32Acquire(const Common::ProcessAddress addr, u32& value) {
+        value = 0;
+        if (!current_page_table || (GetInteger(addr) & 3) != 0) {
+            return false;
+        }
+        u8* const pointer = GetPointerImpl(
+            GetInteger(addr), [] {},
+            [&] { HandleRasterizerDownload(GetInteger(addr), sizeof(u32)); });
+        if (!pointer) {
+            return false;
+        }
+        value = std::atomic_ref<u32>{*reinterpret_cast<u32*>(pointer)}.load(
+            std::memory_order_acquire);
+        return true;
     }
 
     u64 Read64(const Common::ProcessAddress addr) {
@@ -424,6 +469,7 @@ struct Memory::Impl {
             const auto perm{debug ? Common::MemoryPermission{}
                                   : Common::MemoryPermission::ReadWrite};
             host_buffer->Protect(vaddr, size, perm);
+            if (!debug) HostProtectWritable(3, vaddr, size);
         }
 
         // Iterate over a contiguous CPU address space, marking/unmarking the region.
@@ -488,6 +534,7 @@ struct Memory::Impl {
                 perm |= Common::MemoryPermission::Write;
             }
             host_buffer->Protect(vaddr, size, perm);
+            if (!cached) HostProtectWritable(2, vaddr, size);
         }
 
         // Iterate over a contiguous CPU address space, which corresponds to the specified GPU
@@ -1083,44 +1130,109 @@ u32 Memory::Read32(const Common::ProcessAddress addr) {
     return impl->Read32(addr);
 }
 
+bool Memory::Read32Acquire(const Common::ProcessAddress addr, u32& value) {
+    return impl->Read32Acquire(addr, value);
+}
+
 u64 Memory::Read64(const Common::ProcessAddress addr) {
     return impl->Read64(addr);
 }
 
 void Memory::Write8(Common::ProcessAddress addr, u8 data) {
+#ifdef HAS_NCE
+    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a: written through the backing view: the write watch is told first, as WriteBlock does
+#endif
     impl->Write8(addr, data);
 }
 
 void Memory::Write16(Common::ProcessAddress addr, u16 data) {
+#ifdef HAS_NCE
+    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as Write8)
+#endif
     impl->Write16(addr, data);
 }
 
 void Memory::Write32(Common::ProcessAddress addr, u32 data) {
+#ifdef HAS_NCE
+    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as Write8)
+#endif
     impl->Write32(addr, data);
 }
 
 void Memory::Write64(Common::ProcessAddress addr, u64 data) {
+#ifdef HAS_NCE
+    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as Write8)
+#endif
     impl->Write64(addr, data);
 }
 
 bool Memory::WriteExclusive8(Common::ProcessAddress addr, u8 data, u8 expected) {
+#ifdef HAS_NCE
+    const bool stored = impl->WriteExclusive8(addr, data, expected);
+    if (stored) {
+        Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+        Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a: a store that happened marks its page (a failed one wrote nothing)
+    }
+    return stored;
+#else
     return impl->WriteExclusive8(addr, data, expected);
+#endif
 }
 
 bool Memory::WriteExclusive16(Common::ProcessAddress addr, u16 data, u16 expected) {
+#ifdef HAS_NCE
+    const bool stored = impl->WriteExclusive16(addr, data, expected);
+    if (stored) {
+        Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+        Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as WriteExclusive8)
+    }
+    return stored;
+#else
     return impl->WriteExclusive16(addr, data, expected);
+#endif
 }
 
 bool Memory::WriteExclusive32(Common::ProcessAddress addr, u32 data, u32 expected) {
+#ifdef HAS_NCE
+    const bool stored = impl->WriteExclusive32(addr, data, expected);
+    if (stored) {
+        Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+        Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as WriteExclusive8)
+    }
+    return stored;
+#else
     return impl->WriteExclusive32(addr, data, expected);
+#endif
 }
 
 bool Memory::WriteExclusive64(Common::ProcessAddress addr, u64 data, u64 expected) {
+#ifdef HAS_NCE
+    const bool stored = impl->WriteExclusive64(addr, data, expected);
+    if (stored) {
+        Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+        Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as WriteExclusive8)
+    }
+    return stored;
+#else
     return impl->WriteExclusive64(addr, data, expected);
+#endif
 }
 
 bool Memory::WriteExclusive128(Common::ProcessAddress addr, u128 data, u128 expected) {
+#ifdef HAS_NCE
+    const bool stored = impl->WriteExclusive128(addr, data, expected);
+    if (stored) {
+        Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+        Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as WriteExclusive8)
+    }
+    return stored;
+#else
     return impl->WriteExclusive128(addr, data, expected);
+#endif
 }
 
 std::string Memory::ReadCString(Common::ProcessAddress vaddr, std::size_t max_length) {
@@ -1145,22 +1257,36 @@ u8* Memory::GetSpan(const VAddr src_addr, const std::size_t size) {
     return impl->GetSpan(src_addr, size);
 }
 
+// NVN path (NVN_HOST_BRIDGE.md 4.2): these write through the backing view, so the host layer's write watch never sees them as faults.
+// NvnLayer::BeforeGuestWrite tells it first, as the native host does before its own writes into guest memory (no-op on other boots)
 bool Memory::WriteBlock(const Common::ProcessAddress dest_addr, const void* src_buffer,
                         const std::size_t size) {
+#ifdef HAS_NCE
+    Core::NvnLayer::BeforeGuestWrite(GetInteger(dest_addr), size);
+#endif
     return impl->WriteBlockImpl(dest_addr, src_buffer, size, false);
 }
 
 bool Memory::WriteBlockUnsafe(const Common::ProcessAddress dest_addr, const void* src_buffer,
                               const std::size_t size) {
+#ifdef HAS_NCE
+    Core::NvnLayer::BeforeGuestWrite(GetInteger(dest_addr), size);
+#endif
     return impl->WriteBlockImpl(dest_addr, src_buffer, size, true);
 }
 
 bool Memory::CopyBlock(Common::ProcessAddress dest_addr, Common::ProcessAddress src_addr,
                        const std::size_t size) {
+#ifdef HAS_NCE
+    Core::NvnLayer::BeforeGuestWrite(GetInteger(dest_addr), size);
+#endif
     return impl->CopyBlock(dest_addr, src_addr, size);
 }
 
 bool Memory::ZeroBlock(Common::ProcessAddress dest_addr, const std::size_t size) {
+#ifdef HAS_NCE
+    Core::NvnLayer::BeforeGuestWrite(GetInteger(dest_addr), size);
+#endif
     return impl->ZeroBlock(dest_addr, size);
 }
 
@@ -1197,6 +1323,14 @@ void Memory::MarkRegionDebug(Common::ProcessAddress vaddr, u64 size, bool debug)
 }
 
 bool Memory::InvalidateNCE(Common::ProcessAddress vaddr, size_t size) {
+#ifdef HAS_NCE
+    // A page the NVN layer write-protects to watch it (NVN_HOST_BRIDGE.md 4.2): the layer marked it written and made it writable,
+    // so the faulting write runs again. The exception handler usually resolves these itself; this is the path when it could not
+    // (too little stack) and for the host-return fault path
+    if (Core::NvnLayer::OnWatchedWrite(GetInteger(vaddr))) {
+        return true;
+    }
+#endif
     [[maybe_unused]] bool mapped = true;
     [[maybe_unused]] bool rasterizer = false;
 

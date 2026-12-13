@@ -107,7 +107,8 @@ private:
     QComboBox* vsync_mode_combobox;
     QPushButton* vsync_restore_global_button;
     QWidget* vulkan_backend_widget{};
-    QWidget* vulkan_device_widget;
+    QWidget* vulkan_device_widget{};
+    QWidget* vulkan_driver_widget{};
     QWidget* api_widget;
     QComboBox* aspect_ratio_combobox;
     QComboBox* resolution_combobox;

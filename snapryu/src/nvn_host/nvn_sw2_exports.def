@@ -1,0 +1,67 @@
+LIBRARY snapryu_nvn_sw2.dll
+EXPORTS
+    dm_fps_state DATA
+    dm_sdk_ounce
+    nvn_pwait_enter
+    nvn_pwait_leave
+    nvn_sparse_gen
+    nvnc_active
+    nvnc_cpu
+    nvnc_get_stats
+    nvnc_set_resolver
+    nvnc_start
+    nvnh_bootstrap_loader
+    nvnh_content_sparse_address
+    nvnh_content_sparse_busy
+    nvnh_counting
+    nvnh_cpu_class_hook DATA
+    nvnh_crash_sym
+    nvnh_fault_hook
+    nvnh_force_entries
+    nvnh_guard_check
+    nvnh_guard_enabled
+    nvnh_guard_notify
+    nvnh_hang_dump
+    nvnh_memory_attach
+    nvnh_memory_detach
+    nvnh_memory_detach_context
+    nvnh_memory_latch
+    nvnh_memory_stopped
+    nvnh_mode
+    nvnh_mode_name
+    nvnh_name
+    nvnh_nfunc
+    nvnh_policy_set_channel
+    nvnh_present_done
+    nvnh_replay_thread_hook DATA
+    nvnh_res_info
+    nvnh_set_core_state
+    nvnh_set_defer_call
+    nvnh_set_defer_pending
+    nvnh_set_eden_async
+    nvnh_set_gates
+    nvnh_set_guest_clock
+    nvnh_set_import_alias
+    nvnh_set_ksleep
+    nvnh_set_log
+    nvnh_set_native_image
+    nvnh_set_nvn2
+    nvnh_set_output
+    nvnh_set_sdk_major
+    nvnh_set_title
+    nvnh_slot
+    nvnh_tex_mark
+    nvnh_thread_cpu_hook DATA
+    nvnh_vic_output_written
+    nvnh_video_written
+    nvnh_vk_active
+    nvnh_vk_archive_finish_shutdown
+    nvnh_vk_archive_shutdown
+    nvnh_vk_selftest
+    nvnh_vk_use_device
+    nvnh_write_prep_hook
+    nvnh_xcx_legacy_sectors
+    vk_crumbs_report
+    snapryu_rc127
+    snapryu_g128
+    snapryu_t130

@@ -522,7 +522,7 @@ private:
     bool immediately_free = false;
 #endif
 
-    std::array<BufferId, ((1ULL << 34) >> CACHING_PAGEBITS)> page_table;
+    std::array<BufferId, ((1ULL << 36) >> CACHING_PAGEBITS)> page_table; // MaxwellDeviceTraits bits
     Common::ScratchBuffer<u8> tmp_buffer;
 };
 

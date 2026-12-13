@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -179,7 +178,7 @@ struct ProgramHeader {
             INSERT_PADDING_BYTES_NOINIT(2);  // ImapColor
             INSERT_PADDING_BYTES_NOINIT(2);  // ImapSystemValuesC
             INSERT_PADDING_BYTES_NOINIT(10); // ImapFixedFncTexture[10]
-            INSERT_PADDING_BYTES_NOINIT(2);  // ImapReserved
+            u16 imap_system_values_d;
 
             struct {
                 u32 target;
@@ -207,6 +206,11 @@ struct ProgramHeader {
 
             [[nodiscard]] bool IsGenericVectorActive(size_t index) const {
                 return imap_generic_vector[index].raw != 0;
+            }
+
+            [[nodiscard]] PixelImap SystemValuesDImap(u32 index) const noexcept {
+                return index < 8 ? static_cast<PixelImap>((imap_system_values_d >> (index * 2)) & 3U)
+                                 : PixelImap::Unused;
             }
         } ps;
 

@@ -91,6 +91,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, cpu_accuracy, tr("Accuracy:"),
            tr("Change the accuracy of the emulated CPU (for debugging only)."));
     INSERT(Settings, cpu_backend, tr("Backend:"), QString());
+    INSERT(Settings, nce_gpu_path, tr("GPU path (NCE):"),
+           tr("NVN runs the game's NVN graphics calls directly on Vulkan (NVN host layer).\n"
+              "Emulation runs them through the emulated GPU.\n"
+              "Takes effect at the next boot. Games that do not use NVN stay on Emulation."));
 
     INSERT(Settings, cpu_clock, tr("CPU Clocks"),
            tr("Raises the clock the emulated CPU reports, which removes some FPS limiters.\n"
@@ -155,8 +159,22 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "Higher resolutions require more VRAM and bandwidth.\n"
               "Options lower than 1X can cause artifacts."));
     INSERT(Settings, scaling_filter, tr("Window Adapting Filter:"), QString());
-    INSERT(Settings, fsr_sharpening_slider, tr("FSR Sharpness:"),
-           tr("Determines how sharpened the image will look using FSR's or SGSR's dynamic contrast."));
+    INSERT(Settings, fsr_sharpening_slider, tr("FSR/FSR4 Sharpness:"),
+           tr("Determines how sharpened the image will look using FSR, FSR 4 (Snapdragon NPU), or SGSR dynamic contrast."));
+    INSERT(Settings, fsr4_quality, tr("FSR4 Quality:"),
+           tr("The FSR 4 model tier (input -> output): 720p (640x360 -> 1280x720), 1080p (960x540 -> 1920x1080), "
+              "1440p (1280x720 -> 2560x1440).\nAuto picks it from the window and game resolution. "
+              "Higher tiers look sharper and cost more NPU time."));
+    INSERT(Settings, fsr4_use_npu, tr("FSR4: Use NPU"),
+           tr("On: the FSR 4 model runs on the Snapdragon Hexagon NPU.\nOff: spatial upscale only (no NPU run), "
+              "lighter and softer. Applies immediately."));
+    INSERT(Settings, fsr4_npu_perf, tr("FSR4 NPU Performance:"),
+           tr("The Hexagon NPU performance mode used by FSR 4.\nBurst is the fastest; Balanced and Sustained "
+              "use less power and run cooler."));
+    INSERT(Settings, fsr4_fallback_fsr1, tr("FSR4: use FSR1 when source is larger than the model input"),
+           tr("On: a frame larger than the FSR 4 model's input (for example a 1920x1080 game frame with the 1080p "
+              "tier's 960x540 input) is upscaled by FSR 1 instead, which keeps every source pixel.\nOff: FSR 4 "
+              "always (the frame is shrunk to the model input first). Best set per game."));
     INSERT(Settings, anti_aliasing, tr("Anti-Aliasing Method:"),
            tr("The anti-aliasing method to use.\nSMAA offers the best quality.\nFXAA "
               "can produce a more stable picture in lower resolutions."));
@@ -434,11 +452,14 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
           PAIR(RendererBackend, OpenGL_GLASM, tr("OpenGL GLASM (Assembly Shaders, NVIDIA Only)")),
           PAIR(RendererBackend, OpenGL_SPIRV, tr("OpenGL SPIR-V (Experimental, AMD/Mesa Only)")),
 #endif
-          PAIR(RendererBackend, Null, tr("Null"))}});
+#if SNAPRYU_DIAGNOSTICS
+          PAIR(RendererBackend, Null, tr("Null")),
+#endif
+         }});
     translations->insert({Settings::EnumMetadata<Settings::VulkanBackendMode>::Index(),
                           {
                               PAIR(VulkanBackendMode, Standard, tr("Standard")),
-                              PAIR(VulkanBackendMode, Adreno, tr("Adreno (Experimental)")),
+                              PAIR(VulkanBackendMode, Adreno, tr("Adreno")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::VulkanDriver>::Index(),
                           {
@@ -477,6 +498,11 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                           {
                               PAIR(CpuBackend, Dynarmic, tr("Dynarmic")),
                               PAIR(CpuBackend, Nce, tr("NCE")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::NceGpuPath>::Index(),
+                          {
+                              PAIR(NceGpuPath, Emulation, tr("Emulation")),
+                              PAIR(NceGpuPath, Nvn, tr("NVN")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::FullscreenMode>::Index(),
                           {
@@ -523,12 +549,27 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(ScalingFilter, Spline1, tr("Spline-1")),
                               PAIR(ScalingFilter, Sgsr, tr("Snapdragon Game Super Resolution")),
                               PAIR(ScalingFilter, SgsrEdge, tr("Snapdragon Game Super Resolution EdgeDir")),
+                              PAIR(ScalingFilter, Fsr4Npu, tr("AMD FSR 4 (Snapdragon Hexagon NPU)")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::AntiAliasing>::Index(),
                           {
                               PAIR(AntiAliasing, None, tr("None")),
                               PAIR(AntiAliasing, Fxaa, tr("FXAA")),
                               PAIR(AntiAliasing, Smaa, tr("SMAA")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::Fsr4Quality>::Index(),
+                          {
+                              PAIR(Fsr4Quality, Auto, tr("Auto")),
+                              PAIR(Fsr4Quality, P720, tr("720p")),
+                              PAIR(Fsr4Quality, P1080, tr("1080p")),
+                              PAIR(Fsr4Quality, P1440, tr("1440p")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::Fsr4NpuPerf>::Index(),
+                          {
+                              PAIR(Fsr4NpuPerf, Burst, tr("Burst")),
+                              PAIR(Fsr4NpuPerf, HighPerformance, tr("High performance")),
+                              PAIR(Fsr4NpuPerf, Balanced, tr("Balanced")),
+                              PAIR(Fsr4NpuPerf, SustainedHighPerformance, tr("Sustained high performance")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::AspectRatio>::Index(),
                           {

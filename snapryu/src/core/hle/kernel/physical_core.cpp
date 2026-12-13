@@ -4,8 +4,14 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+#include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/thread.h"
 #include "core/core.h"
 #include "core/debugger/debugger.h"
 #include "core/hle/kernel/k_process.h"
@@ -13,11 +19,20 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
 #include "core/hle/kernel/svc.h"
+#ifdef HAS_NCE
+#include "core/nvn/nvn_layer.h"
+#endif
 #if SNAPRYU_DIAGNOSTICS
 #include "core/arm/nce/windows_nce_epoch_guard.h"
 #endif
 
 namespace Kernel {
+
+namespace {
+// EDEN_NX2_IDLE_STATS=1: every 10 s, each core logs how often it went idle, how many of those
+// periods its poll caught, and how long blocked periods took to wake after the interrupt.
+const bool g_idle_stats = std::getenv("EDEN_NX2_IDLE_STATS") != nullptr;
+} // Anonymous namespace
 
 PhysicalCore::PhysicalCore(KernelCore& kernel, std::size_t core_index)
     : m_core_index{core_index}
@@ -167,8 +182,16 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
         // Handle system calls.
         if (supervisor_call) {
+            const u32 svc = interface->GetSvcNumber();
+#ifdef HAS_NCE
+            // An NVN function on the S gate (core/nvn/nvn_gate.cpp): not a kernel SVC, Svc::Call would reject the number
+            if (Core::NvnLayer::IsSlowGateSvc(svc)) {
+                Core::NvnLayer::SlowGateCall(*interface, svc, system);   // s52: the system, for a guest-kernel sleep inside the call
+                return;
+            }
+#endif
             // Perform call.
-            Svc::Call(system, interface->GetSvcNumber());
+            Svc::Call(system, svc);
             return;
         }
 
@@ -237,7 +260,30 @@ void PhysicalCore::LogBacktrace(KernelCore& kernel) {
     }
 }
 
-void PhysicalCore::Idle() {
+void PhysicalCore::Idle(KernelCore& kernel) {
+    // nx2 port (Lichii): guest job systems hand work between cores many times per frame, and
+    // blocking at once adds the host's wake-up latency to every handoff. Switch 2 titles poll for
+    // up to 100 us before blocking (EDEN_NX2_IDLE_SPIN_US=<n> overrides; Lichii measured title 1
+    // at 42 ms per frame without, 34 ms with 100 us). Switch 1 titles block at once, as before.
+    static const long long spin_setting = [] {
+        const char* text = std::getenv("EDEN_NX2_IDLE_SPIN_US");
+        return text ? std::strtoll(text, nullptr, 10) : -1LL;
+    }();
+    long long spin_us = spin_setting;
+    if (spin_us < 0) {
+        const KProcess* process = kernel.ApplicationProcess();
+        spin_us = process != nullptr && process->IsSwitch2() ? 100 : 0;
+    }
+    if (spin_us > 0) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::microseconds{spin_us};
+        while (!IsInterrupted() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        if (IsInterrupted()) {
+            return;
+        }
+    }
     std::unique_lock lk{m_guard};
     m_on_interrupt.wait(lk, [this] { return IsInterrupted(); });
 }

@@ -21,7 +21,25 @@ public:
     // This can be overridden as needed.
     static constexpr size_t SecureAppletMemorySize = 4 * 1024 * 1024; // 4_MB
 
+    // Extra DRAM on the 12 GB layout for memory the Switch 2 graphics server keeps itself (nx2:gpu
+    // 214 GPU-only regions). It sits in the non-secure system pool, outside the application pool.
+    // GPU-only regions get memory only where guest memory is written and sparse regions take
+    // their tiles from the game's own memory (216), so much less of it is used (title 1: ~1.1 GiB,
+    // all of it at boot); all of it counts against the host's commit limit from boot.
+    static constexpr size_t Nx2GraphicsServerMemorySize = 2ULL * 1024 * 1024 * 1024; // 2_GiB
+
 public:
+    // Switch 2 "remote memory" (svcGetInfo types 31 and 32), for The Duskbloods network test
+    // (see SetApplicationProgramId). The application pool grows by this much, and the
+    // memory totals the game reads leave it out: The Duskbloods network test sizes its heap from
+    // those totals, so the remote memory stays free for MapPhysicalMemory. Its Gameface UI maps
+    // pages there and fails with ResultOutOfMemory in The Blood-Drenched Moon without it.
+    static size_t Nx2RemoteMemorySize();
+    static size_t DedicatedNx2AddressRegionSize();
+
+    /// The Switch 2 application the kernel is about to be set up for (0 for any other program).
+    static void SetApplicationProgramId(u64 program_id);
+
     class Init {
     public:
         // Initialization.
@@ -30,6 +48,8 @@ public:
         static KPhysicalAddress GetKernelPhysicalBaseAddress(KPhysicalAddress base_address);
         static bool ShouldIncreaseThreadResourceLimit();
         static std::size_t GetApplicationPoolSize();
+        /// The part of GetApplicationPoolSize the application needs beyond the arrangement.
+        static std::size_t GetApplicationPoolGrowth();
         static std::size_t GetAppletPoolSize();
         static std::size_t GetMinimumNonSecureSystemPoolSize();
     };

@@ -65,13 +65,6 @@ void PopulateRecords(std::vector<Record>& records, QWindow* window) try {
         bool has_broken_compute{
             Vulkan::Device::CheckBrokenCompute(driverID, properties.properties.driverVersion)};
 
-        std::string driver_string = Vulkan::vk::GetDriverName(driver_properties);
-
-        if (driver_string.empty())
-            driver_string = "Unknown";
-
-        name = fmt::format("{} ({})", name, driver_string);
-
         records.push_back(VkDeviceInfo::Record(name, present_modes, has_broken_compute));
     }
 } catch (const Vulkan::vk::Exception& exception) {

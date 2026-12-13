@@ -35,6 +35,11 @@ struct HwcLayer {
     android::BufferTransformFlags transform;
     Common::Rectangle<int> crop_rect;
     android::Fence acquire_fence;
+    // NVN path (SnapRYU_UT NVN_HOST_BRIDGE.md 4.5): a present of the host NVN layer (core/nvn/nvn_output.cpp) instead of an nvmap
+    // buffer: its VkImage (as a number, 0 = an nvmap buffer as usual), VkFormat and present ticket
+    u64 nvn_image{};
+    u32 nvn_format{};
+    u64 nvn_ticket{};
 };
 
 } // namespace Service::Nvnflinger

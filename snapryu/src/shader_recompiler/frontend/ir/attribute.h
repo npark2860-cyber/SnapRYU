@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -223,6 +222,10 @@ enum class Attribute : u64 {
     SRIR_ATTRIBUTE_ELEM(FixedFncTexture9R, 230) \
     SRIR_ATTRIBUTE_ELEM(FixedFncTexture9Q, 231) \
     SRIR_ATTRIBUTE_ELEM(ViewportMask, 232) \
+    SRIR_ATTRIBUTE_ELEM(BaryCoordU, 238) \
+    SRIR_ATTRIBUTE_ELEM(BaryCoordV, 239) \
+    SRIR_ATTRIBUTE_ELEM(BaryCoordNoPerspU, 240) \
+    SRIR_ATTRIBUTE_ELEM(BaryCoordNoPerspV, 241) \
     SRIR_ATTRIBUTE_ELEM(FrontFace, 255) \
     /* Implementation attributes */ \
     SRIR_ATTRIBUTE_ELEM(BaseInstance, 256) \
@@ -237,7 +240,8 @@ constexpr size_t NUM_GENERICS = 32;
 constexpr size_t NUM_FIXEDFNCTEXTURE = 10;
 
 [[nodiscard]] inline bool IsGeneric(Attribute attribute) noexcept {
-    return attribute >= Attribute::Generic0X && attribute <= Attribute::Generic31X;
+    // s66: through Generic31W (was Generic31X: the last generic's y, z and w were not generic, "Read attribute Generic31Y is not implemented")
+    return attribute >= Attribute::Generic0X && attribute <= Attribute::Generic31W;
 }
 
 [[nodiscard]] inline bool IsLegacyAttribute(Attribute attribute) noexcept {

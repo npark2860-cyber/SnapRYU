@@ -7,6 +7,7 @@
 #include <numeric>
 
 #include "common/logging.h"
+#include "common/settings.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -52,6 +53,14 @@ CommandPool::CommandPool(MasterSemaphore& master_semaphore_, const Device& devic
         // Only the Windows driver was shown to behave like this.
         driver_workaround = device.GetDriverID() == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
 #endif
+        // Switch 2 games keep far more submissions in flight. Without the cap a new pool is
+        // added whenever every command buffer is busy and none is ever freed, and Turnip keeps
+        // each command buffer's command stream memory at its peak size across resets: Mario Kart
+        // World reached ~620 command buffers holding 2.2 GB of command streams and ran out of
+        // GPU memory. Switch 1 keeps its previous behaviour.
+        if (Settings::CurrentProgramIsSwitch2()) {
+            driver_workaround = true;
+        }
     }
     // Waiting relies on timeline semaphores; the fence fallback wakes a single waiter.
     can_wait = driver_workaround && device.HasTimelineSemaphore();

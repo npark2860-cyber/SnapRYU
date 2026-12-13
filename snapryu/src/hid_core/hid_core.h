@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <utility>
 
 #include "common/common_funcs.h"
 #include "hid_core/hid_types.h"
@@ -64,6 +67,14 @@ public:
     /// Returns the npad id of the last controller that pushed a button
     NpadIdType GetLastActiveController() const;
 
+    /// Switch 2 Joy-Con 2 mouse (nn::hid::InitializeNmouse): host mouse feeds player 1 right Joy-Con mouse and buttons ZR/R.
+    void SetNmouseInUse(bool in_use);
+    bool IsNmouseInUse() const;
+
+    /// Relative host mouse motion for the Switch 2 mouse as fractions of the render window.
+    void AddNmouseMotion(float dx, float dy);
+    std::pair<float, float> TakeNmouseMotion();
+
     /// Sets all emulated controllers into configuring mode.
     void EnableAllControllerConfiguration();
 
@@ -95,6 +106,10 @@ public:
     Kernel::KernelCore& kernel;
     NpadStyleTag supported_style_tag{NpadStyleSet::All};
     NpadIdType last_active_controller{NpadIdType::Handheld};
+    std::atomic<bool> nmouse_in_use{false};
+    std::mutex nmouse_motion_mutex;
+    float nmouse_motion_x{};
+    float nmouse_motion_y{};
 };
 
 } // namespace Core::HID

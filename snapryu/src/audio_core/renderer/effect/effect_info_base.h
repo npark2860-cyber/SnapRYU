@@ -1,9 +1,9 @@
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 #include <array>
+#include <cstring>
 
 #include "audio_core/common/common.h"
 #include "audio_core/renderer/behavior/behavior_info.h"
@@ -404,6 +404,53 @@ public:
     }
 
 protected:
+    // The renderer's two input revisions can carry different-sized effect payloads.
+    template <typename Parameters, typename Input>
+    void CopyParameters(const Input& input) {
+        static_assert(sizeof(Parameters) <= sizeof(input.specific));
+        static_assert(sizeof(Parameters) <= sizeof(parameter));
+        std::memcpy(parameter.data(), input.specific.data(), sizeof(Parameters));
+        mix_id = input.mix_id;
+        process_order = input.process_order;
+        enabled = input.enabled;
+    }
+
+    template <typename Parameters, typename Input>
+    void UpdateUnbufferedEffect(BehaviorInfo::ErrorInfo& error_info, const Input& input) {
+        CopyParameters<Parameters>(input);
+        error_info.error_code = ResultSuccess;
+        error_info.address = CpuAddr(0);
+    }
+
+    template <typename Parameters, typename Input>
+    void UpdateDelayOrReverb(BehaviorInfo::ErrorInfo& error_info, const Input& input,
+                            const PoolMapper& pool_mapper) {
+        const auto& incoming = *reinterpret_cast<const Parameters*>(input.specific.data());
+        auto& params = *reinterpret_cast<Parameters*>(parameter.data());
+
+        if (IsChannelCountValid(incoming.channel_count_max)) {
+            const auto previous_state = params.state;
+            CopyParameters<Parameters>(input);
+
+            const bool valid_channels = IsChannelCountValid(incoming.channel_count);
+            if (!valid_channels) {
+                params.channel_count = params.channel_count_max;
+            }
+            if (!valid_channels || previous_state != ParameterState::Updated) {
+                params.state = previous_state;
+            }
+            if (buffer_unmapped || input.is_new) {
+                usage_state = UsageState::New;
+                params.state = ParameterState::Initialized;
+                buffer_unmapped = !pool_mapper.TryAttachBuffer(
+                    error_info, workbuffers[0], input.workbuffer, input.workbuffer_size);
+                return;
+            }
+        }
+        error_info.error_code = ResultSuccess;
+        error_info.address = CpuAddr(0);
+    }
+
     /// Type of this effect. May be changed
     Type type{Type::Invalid};
     /// Is this effect enabled?

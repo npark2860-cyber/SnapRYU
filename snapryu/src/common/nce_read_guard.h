@@ -13,6 +13,7 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "common/steady_clock.h"
 
 namespace Common::NceReadGuard {
 
@@ -62,9 +63,7 @@ inline void NoteProtect(bool guard, u64 pages) {
 }
 
 inline s64 NowNs() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return Common::SteadyClockSignedNs();
 }
 
 // One more log line for the current watch, if it has lines left. Ends the watch after the last.

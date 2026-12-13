@@ -1,15 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 #include <array>
+#include <bit>
+#include <optional>
 
 #include <sirit/sirit.h>
-#include <ankerl/unordered_dense.h>
+#include "common/container/unordered_map.h"
+#include "common/container/unordered_set.h"
 
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/frontend/ir/program.h"
@@ -18,8 +20,6 @@
 #include "shader_recompiler/shader_info.h"
 
 namespace Shader::Backend::SPIRV {
-
-static std::bitset<8> clip_distance_written;
 
 using Sirit::Id;
 
@@ -47,6 +47,7 @@ struct TextureDefinition {
 
 struct TextureBufferDefinition {
     Id id;
+    Id pointer_type;
     u32 count;
 };
 
@@ -157,12 +158,22 @@ struct InputGenericInfo {
     /// Declared component range (packed varyings declare fewer than 4 components).
     u32 first_element{0};
     u32 num_components{4};
+    bool is_per_vertex{false};
+    Interpolation interpolation{Interpolation::Smooth};
 };
 
 struct GenericElementInfo {
     Id id{};
     u32 first_element{};
     u32 num_components{};
+};
+
+struct CooperativeHmmaTypes {
+    Id float16{};
+    Id float16x2{};
+    Id matrix_a{};
+    Id matrix_b{};
+    Id matrix_c{};
 };
 
 class EmitContext final : public Sirit::Module {
@@ -176,8 +187,15 @@ public:
     [[nodiscard]] Id BitOffset8(const IR::Value& offset);
     [[nodiscard]] Id BitOffset16(const IR::Value& offset);
 
+    /// Whether this stage has subgroup operations. Mesh emulation runs task and mesh programs
+    /// as compute shaders, so they have what compute shaders have.
+    [[nodiscard]] bool SupportsSubgroups() const {
+        return profile.SupportsSubgroupStage(runtime_info.mesh_as_compute ? Stage::Compute
+                                                                          : stage);
+    }
+
     Id Const(u32 value) {
-        return Constant(U32[1], value);
+        return CachedConstant(u32_constants, U32[1], value);
     }
 
     Id Const(u32 element_1, u32 element_2) {
@@ -211,11 +229,21 @@ public:
     }
 
     Id Const(f32 value) {
-        return Constant(F32[1], value);
+        return CachedConstant(f32_constants, F32[1], value);
+    }
+
+    Id OpAtomicFAdd(Id result_type, Id pointer, Id memory, Id semantics, Id value) {
+        AddExtension("SPV_EXT_shader_atomic_float_add");
+        AddCapability(spv::Capability::AtomicFloat32AddEXT);
+        const Id res{OpAtomicExchange(result_type, pointer, memory, semantics, value)};
+        opcode_rewrites.emplace_back(res.value, spv::Op::OpAtomicFAddEXT);
+        return res;
     }
 
     const Profile& profile;
     const RuntimeInfo& runtime_info;
+    const bool requires_coherent_global_memory;
+    const bool requires_coherent_image_memory;
     Stage stage{};
 
     Id void_id{};
@@ -237,6 +265,7 @@ public:
     Id f32_zero_value{};
 
     UniformDefinitions uniform_types;
+    Id nvn_mesh_draw_args{};
     StorageTypeDefinitions storage_types;
 
     Id private_u32{};
@@ -287,6 +316,8 @@ public:
     Id front_face{};
     Id point_coord{};
     Id tess_coord{};
+    Id bary_coord{};
+    Id bary_coord_nopersp{};
     Id clip_distances{};
     Id layer{};
     Id viewport_index{};
@@ -351,6 +382,12 @@ public:
     Id write_global_func_u32x4{};
     /// Global memory functions take a uvec2 address (int64 lowered to 32-bit pairs).
     bool global_memory_without_int64{};
+    // 32-bit global atomics on untracked addresses, routed to the storage buffer holding them.
+    enum class GlobalAtomic : size_t {
+        IAdd, SMin, UMin, SMax, UMax, Inc, Dec, And, Or, Xor, Exchange, AddF32, Count,
+    };
+    std::array<Id, static_cast<size_t>(GlobalAtomic::Count)> global_atomic_funcs{};
+    Id atomic_cas_global_func_u32{};
 
     bool need_input_position_indirect{};
     Id input_position{};
@@ -358,6 +395,8 @@ public:
     /// cannot cull it with a low-resolution depth pass (Adreno LRZ) before its side effects run.
     bool replace_frag_depth{};
     std::array<InputGenericInfo, 32> input_generics{};
+    /// Screen-linear fragment inputs read through perspective interpolation, times FragCoord.w.
+    std::array<bool, 32> noperspective_as_smooth_inputs{};
 
     Id output_point_size{};
     Id output_position{};
@@ -371,7 +410,52 @@ public:
     Id sample_mask{};
     Id frag_depth{};
 
+    std::array<Id, 2> software_matrix_functions{};
+    std::optional<CooperativeHmmaTypes> cooperative_hmma; ///< Set when a program lowers HMMA to it
+    /// Set when HMMA runs on 16x16x16 matrices: each 32-lane subgroup owns 384 words of shared
+    /// memory from this word (A, B and C/D tiles of 16x16 fp16, 128 words each).
+    std::optional<u32> tensor_scratch_word;
+    Id tensor_subgroup_id{};
     std::vector<Id> interfaces;
+    std::vector<std::pair<u32, spv::Op>> opcode_rewrites;
+
+    // Task and mesh programs. Their stage buffer: the task's output region is the task payload
+    // (the mesh stage's input region); the mesh output regions live in workgroup memory until
+    // the epilogue copies them to the outputs. The two mesh instructions Sirit lacks are emitted
+    // as OpStore markers with these operands and replaced after assembly (PatchMeshInstructions).
+    struct MeshLineTarget {
+        Id variable;    ///< arrayed output
+        u32 element;    ///< vector element, or ~0 for a scalar output
+        bool is_float;  ///< bitcast the stage buffer word to F32
+    };
+    Id mesh_payload{};
+    Id mesh_payload_u32{};  ///< pointer type to one payload word
+    Id mesh_attributes{};
+    Id mesh_map{};
+    Id mesh_primitive_count{};
+    Id mesh_shared_u32{};   ///< pointer type to one workgroup word
+    Id mesh_primitive_indices{};
+    Id mesh_point_size{}; ///< PointSize output array of a mesh program, if any
+    MeshInfo mesh_info{};
+    u32 mesh_threads{};
+    u32 mesh_attribute_words{};
+    u32 mesh_map_bytes{};
+    u32 mesh_primitive_base{}; ///< first word of the per-primitive groups
+    std::vector<MeshLineTarget> mesh_vertex_targets;
+    std::vector<std::pair<Id, u32>> mesh_vertex_defaults;
+    std::vector<MeshLineTarget> mesh_primitive_targets;
+    std::array<Id, 2> mesh_outputs_marker{};
+    std::array<Id, 4> mesh_tasks_marker{};
+    /// Mesh emulation (RuntimeInfo::mesh_as_compute): the output storage buffer and the
+    /// pointer type to one of its words.
+    Id mesh_output_buffer{};
+    Id mesh_output_u32{};
+    // With a task program: its payload, offset and argument buffers (RuntimeInfo), and the mesh
+    // workgroup's index within its task (what the mesh program reads at input address 0).
+    Id mesh_task_payload_buffer{};
+    Id mesh_task_offsets_buffer{};
+    Id mesh_task_args_buffer{};
+    Id mesh_group_index{};
 
     Id load_const_func_u8{};
     Id load_const_func_u16{};
@@ -381,7 +465,7 @@ public:
     Id load_const_func_u32x4{};
 
     // Sirit::Id doesn't play nice with *::set<>
-    ankerl::unordered_dense::set<u32> non_uniform_ids;
+    ::Common::unordered_set<u32> non_uniform_ids;
 
     bool uses_nonuniform_sampled_image{};
     bool uses_nonuniform_storage_image{};
@@ -389,6 +473,21 @@ public:
     bool uses_nonuniform_storage_texel_buffer{};
 
 private:
+    /// Sirit deduplicates constants, but by hashing a freshly allocated copy of their words on
+    /// every call; immediates are emitted over and over, so remember the ids of scalar constants.
+    /// Keys are bit patterns, like Sirit's (0.0f and -0.0f, and NaN payloads, stay distinct).
+    template <typename T>
+    Id CachedConstant(::Common::unordered_map<u32, Id>& cache, Id type, T value) {
+        const auto [it, is_new]{cache.try_emplace(std::bit_cast<u32>(value))};
+        if (is_new) {
+            it->second = Constant(type, value);
+        }
+        return it->second;
+    }
+
+    ::Common::unordered_map<u32, Id> u32_constants;
+    ::Common::unordered_map<u32, Id> f32_constants;
+
     void DefineCommonTypes(const Info& info);
     void DefineCommonConstants();
     void DefineInterfaces(const IR::Program& program);
@@ -404,7 +503,7 @@ private:
     void DefineImages(const Info& info, u32& binding, u32& scaling_index);
     void DefineAttributeMemAccess(const Info& info);
     void DefineWriteStorageCasLoopFunction(const Info& info);
-    void DefineGlobalMemoryFunctions(const Info& info);
+    void DefineGlobalMemoryFunctions(const IR::Program& program);
     void DefineGlobalMemoryFunctionsWithoutInt64(const Info& info);
     void DefineRescalingInput(const Info& info);
     void DefineRescalingInputPushConstant();
@@ -413,6 +512,8 @@ private:
 
     void DefineInputs(const IR::Program& program);
     void DefineOutputs(const IR::Program& program);
+    void DefineMesh(const IR::Program& program);
+    void DefineMeshEmulationOutput();
 };
 
 } // namespace Shader::Backend::SPIRV

@@ -5,6 +5,23 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 add_library(core STATIC
+    hle/service/audio/hardware_audio_codec.cpp
+    hle/service/audio/hardware_audio_codec.h
+    hle/service/audio/nx2_audio_device_manager.h
+    hle/service/audio/nx2_audio_user_client.h
+    hle/service/audio/nx2_sysmix.cpp
+    hle/service/audio/nx2_sysmix.h
+    hle/service/ngc/guest_hid.h
+    hle/service/nvdrv/devices/nx2_stub_device.h
+    hle/service/nx2_frame_interval.h
+    hle/service/nx2_gsv.h
+    hle/service/nx2_image_layout.h
+    hle/service/nx2_movie_clock.h
+    hle/service/nx2_present_pacer.h
+    hle/service/nx2_streamplay.h
+    hle/service/nx2_stub_interface.h
+    hle/service/nx2_video_input_queue.h
+    hle/service/nx2_video_ready.h
     arm/arm_interface.cpp
     arm/arm_interface.h
     arm/debug.cpp
@@ -17,6 +34,10 @@ add_library(core STATIC
     constants.h
     core.cpp
     core.h
+    platform_policy/platform_policy.cpp
+    platform_policy/platform_policy.h
+    platform_policy/sw1_core_policy.cpp
+    platform_policy/sw2_core_policy.cpp
     game_settings.cpp
     game_settings.h
     core_timing.cpp
@@ -120,6 +141,8 @@ add_library(core STATIC
     file_sys/kernel_executable.h
     file_sys/nca_metadata.cpp
     file_sys/nca_metadata.h
+    file_sys/nup_container.cpp
+    file_sys/nup_container.h
     file_sys/partition_filesystem.cpp
     file_sys/partition_filesystem.h
     file_sys/patch_manager.cpp
@@ -818,6 +841,8 @@ add_library(core STATIC
     hle/service/ns/ns.h
     hle/service/ns/ns_results.h
     hle/service/ns/ns_types.h
+    hle/service/ns/font_merge.cpp
+    hle/service/ns/font_merge.h
     hle/service/ns/platform_service_manager.cpp
     hle/service/ns/platform_service_manager.h
     hle/service/ns/query_service.cpp
@@ -1135,6 +1160,7 @@ add_library(core STATIC
     launch_timestamp_cache.h
     loader/deconstructed_rom_directory.cpp
     loader/deconstructed_rom_directory.h
+    loader/fortune_weave_fps_patch.h
     loader/kip.cpp
     loader/kip.h
     loader/loader.cpp
@@ -1149,6 +1175,8 @@ add_library(core STATIC
     loader/nso.h
     loader/nsp.cpp
     loader/nsp.h
+    loader/nup.cpp
+    loader/nup.h
     loader/xci.cpp
     loader/xci.h
     memory.cpp
@@ -1313,7 +1341,23 @@ if (HAS_NCE)
     endif()
 
     target_link_libraries(core PRIVATE merry::oaknut)
+
+    if (TARGET nvn_host)
+        target_sources(core PRIVATE
+            nvn/nvn_gate.cpp
+            nvn/nvn_gate.h)
+        target_link_libraries(core PRIVATE nvn_host)
+        target_compile_definitions(core PRIVATE SNAPRYU_NVN_HOST=1)
+    endif()
 endif()
+
+# NVN path (NVN_HOST_BRIDGE.md): the host NVN layer src/nvn_host (Windows ARM64; elsewhere nvn_layer.cpp reports it absent)
+target_sources(core PRIVATE
+    nvn/nvn_layer.cpp
+    nvn/nvn_layer.h
+    nvn/nvn_output.cpp
+    nvn/sv1.cpp
+    nvn/sv1.h)
 
 if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64)
     target_sources(core PRIVATE

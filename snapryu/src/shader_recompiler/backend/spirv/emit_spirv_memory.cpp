@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <bit>
@@ -78,20 +77,79 @@ void WriteStorageByCasLoop(EmitContext& ctx, const IR::Value& binding, const IR:
 }
 } // Anonymous namespace
 
-void EmitLoadGlobalU8(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+namespace {
+std::pair<Id, Id> SplitGlobalSubwordAddress(EmitContext& ctx, Id address, u32 bit_mask) {
+    Id low_u32{};
+    Id aligned_addr{};
+    if (ctx.profile.support_int64) {
+        low_u32 = ctx.OpUConvert(ctx.U32[1], address);
+        aligned_addr = ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, ~u64{3}));
+    } else {
+        low_u32 = ctx.OpCompositeExtract(ctx.U32[1], address, 0u);
+        const Id aligned_low{ctx.OpBitwiseAnd(ctx.U32[1], low_u32, ctx.Const(~3u))};
+        const Id high_u32{ctx.OpCompositeExtract(ctx.U32[1], address, 1u)};
+        aligned_addr = ctx.OpCompositeConstruct(ctx.U32[2], aligned_low, high_u32);
+    }
+    const Id bit_offset{ctx.OpBitwiseAnd(
+        ctx.U32[1], ctx.OpShiftLeftLogical(ctx.U32[1], low_u32, ctx.Const(3u)),
+        ctx.Const(bit_mask))};
+    return {aligned_addr, bit_offset};
 }
 
-void EmitLoadGlobalS8(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id LoadGlobalSubword(EmitContext& ctx, Id address, u32 bit_mask, u32 bit_count, bool is_signed) {
+    if (!ctx.profile.support_int64 && !ctx.global_memory_without_int64) {
+        LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+        return ctx.Const(0u);
+    }
+    const auto [aligned_addr, bit_offset]{SplitGlobalSubwordAddress(ctx, address, bit_mask)};
+    const Id word{EmitLoadGlobal32(ctx, aligned_addr)};
+    return is_signed
+               ? ctx.OpBitFieldSExtract(ctx.U32[1], word, bit_offset, ctx.Const(bit_count))
+               : ctx.OpBitFieldUExtract(ctx.U32[1], word, bit_offset, ctx.Const(bit_count));
 }
 
-void EmitLoadGlobalU16(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void WriteGlobalSubword(EmitContext& ctx, Id address, Id value, u32 bit_mask, u32 bit_count) {
+    if (!ctx.profile.support_int64 && !ctx.global_memory_without_int64) {
+        LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
+        return;
+    }
+    const auto [aligned_addr, bit_offset]{SplitGlobalSubwordAddress(ctx, address, bit_mask)};
+    const Id count_id{ctx.Const(bit_count)};
+    const Id field_mask{
+        ctx.OpBitFieldInsert(ctx.U32[1], ctx.u32_zero_value, ctx.Const(0xffffffffu), bit_offset, count_id)};
+    const Id field_value{
+        ctx.OpBitFieldInsert(ctx.U32[1], ctx.u32_zero_value, value, bit_offset, count_id)};
+    if (ctx.profile.support_int64) {
+        const Id fn_and{ctx.global_atomic_funcs[static_cast<size_t>(EmitContext::GlobalAtomic::And)]};
+        const Id fn_or{ctx.global_atomic_funcs[static_cast<size_t>(EmitContext::GlobalAtomic::Or)]};
+        if (Sirit::ValidId(fn_and) && Sirit::ValidId(fn_or)) {
+            ctx.OpFunctionCall(ctx.U32[1], fn_and, aligned_addr, ctx.OpNot(ctx.U32[1], field_mask));
+            ctx.OpFunctionCall(ctx.U32[1], fn_or, aligned_addr, field_value);
+        }
+        return;
+    }
+    const Id old_word{EmitLoadGlobal32(ctx, aligned_addr)};
+    const Id merged{ctx.OpBitwiseOr(
+        ctx.U32[1], ctx.OpBitwiseAnd(ctx.U32[1], old_word, ctx.OpNot(ctx.U32[1], field_mask)),
+        field_value)};
+    EmitWriteGlobal32(ctx, aligned_addr, merged);
+}
+} // Anonymous namespace
+
+Id EmitLoadGlobalU8(EmitContext& ctx, Id address) {
+    return LoadGlobalSubword(ctx, address, 24u, 8u, false);
 }
 
-void EmitLoadGlobalS16(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+Id EmitLoadGlobalS8(EmitContext& ctx, Id address) {
+    return LoadGlobalSubword(ctx, address, 24u, 8u, true);
+}
+
+Id EmitLoadGlobalU16(EmitContext& ctx, Id address) {
+    return LoadGlobalSubword(ctx, address, 16u, 16u, false);
+}
+
+Id EmitLoadGlobalS16(EmitContext& ctx, Id address) {
+    return LoadGlobalSubword(ctx, address, 16u, 16u, true);
 }
 
 Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
@@ -118,20 +176,20 @@ Id EmitLoadGlobal128(EmitContext& ctx, Id address) {
     return ctx.Const(0u, 0u, 0u, 0u);
 }
 
-void EmitWriteGlobalU8(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void EmitWriteGlobalU8(EmitContext& ctx, Id address, Id value) {
+    WriteGlobalSubword(ctx, address, value, 24u, 8u);
 }
 
-void EmitWriteGlobalS8(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void EmitWriteGlobalS8(EmitContext& ctx, Id address, Id value) {
+    WriteGlobalSubword(ctx, address, value, 24u, 8u);
 }
 
-void EmitWriteGlobalU16(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void EmitWriteGlobalU16(EmitContext& ctx, Id address, Id value) {
+    WriteGlobalSubword(ctx, address, value, 16u, 16u);
 }
 
-void EmitWriteGlobalS16(EmitContext&) {
-    throw NotImplementedException("SPIR-V Instruction");
+void EmitWriteGlobalS16(EmitContext& ctx, Id address, Id value) {
+    WriteGlobalSubword(ctx, address, value, 16u, 16u);
 }
 
 void EmitWriteGlobal32(EmitContext& ctx, Id address, Id value) {
@@ -210,8 +268,21 @@ Id EmitLoadStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value
     return LoadStorage32(ctx, binding, offset);
 }
 
+// Offsets are relative to a binding aligned only to the device's storage buffer alignment (4 bytes
+// on AMD), so the vector view (offset >> 3 or 4) is exact only for offsets known to be multiples of
+// the access size; otherwise it reads the vector before the access.
+static bool VectorViewIsExact(EmitContext& ctx, const IR::Value& offset, u32 size) {
+    if (!ctx.profile.support_descriptor_aliasing) {
+        return false;
+    }
+    if (offset.IsImmediate()) {
+        return offset.U32() % size == 0;
+    }
+    return ctx.profile.min_ssbo_alignment >= size;
+}
+
 Id EmitLoadStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
-    if (ctx.profile.support_descriptor_aliasing) {
+    if (VectorViewIsExact(ctx, offset, sizeof(u32[2]))) {
         return LoadStorage(ctx, binding, offset, ctx.U32[2], ctx.storage_types.U32x2,
                            sizeof(u32[2]), &StorageDefinitions::U32x2);
     } else {
@@ -221,7 +292,7 @@ Id EmitLoadStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value
 }
 
 Id EmitLoadStorage128(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
-    if (ctx.profile.support_descriptor_aliasing) {
+    if (VectorViewIsExact(ctx, offset, sizeof(u32[4]))) {
         return LoadStorage(ctx, binding, offset, ctx.U32[4], ctx.storage_types.U32x4,
                            sizeof(u32[4]), &StorageDefinitions::U32x4);
     } else {
@@ -283,7 +354,7 @@ void EmitWriteStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Va
 
 void EmitWriteStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                         Id value) {
-    if (ctx.profile.support_descriptor_aliasing) {
+    if (VectorViewIsExact(ctx, offset, sizeof(u32[2]))) {
         WriteStorage(ctx, binding, offset, value, ctx.storage_types.U32x2, sizeof(u32[2]),
                      &StorageDefinitions::U32x2);
     } else {
@@ -296,7 +367,7 @@ void EmitWriteStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Va
 
 void EmitWriteStorage128(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                          Id value) {
-    if (ctx.profile.support_descriptor_aliasing) {
+    if (VectorViewIsExact(ctx, offset, sizeof(u32[4]))) {
         WriteStorage(ctx, binding, offset, value, ctx.storage_types.U32x4, sizeof(u32[4]),
                      &StorageDefinitions::U32x4);
     } else {

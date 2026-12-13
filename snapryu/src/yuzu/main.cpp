@@ -1,10 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstdio>
 #include <QApplication>
 #include <QIcon>
+#include "common/logging.h"
 #include "common/scm_rev.h"
+#include "core/nvn/nvn_layer.h"
+#include "qt_common/qt_common.h"
 #include "startup_checks.h"
+#if defined(_WIN32) && defined(HAS_NCE)
+#include "core/arm/nce/current_nce_context.h"
+#endif
 
 #if YUZU_ROOM
 #include <cstring>
@@ -79,7 +86,100 @@ static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
 #endif
 }
 
+// u1: SnapRYU started again by an earlier one (main_window.cpp BootGame after its NVN layer ran)
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <QDir>
+#include <QProcess>
+#include <QStringList>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace {
+void RefreshWindowsMuiCacheFriendlyName() {
+    if (HMODULE shell32 = LoadLibraryW(L"shell32.dll")) {
+        using SetAppIdFn = HRESULT(WINAPI*)(PCWSTR);
+        if (auto set_app_id = reinterpret_cast<SetAppIdFn>(
+                GetProcAddress(shell32, "SetCurrentProcessExplicitAppUserModelID"))) {
+            set_app_id(L"SnapRYU");
+        }
+    }
+
+    std::wstring module_path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, module_path.data(),
+                                             static_cast<DWORD>(module_path.size()));
+        if (len == 0) {
+            return;
+        }
+        if (len < module_path.size() - 1) {
+            module_path.resize(len);
+            break;
+        }
+        if (module_path.size() >= 32768) {
+            return;
+        }
+        module_path.resize(module_path.size() * 2);
+    }
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            LR"(Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache)",
+            0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        return;
+    }
+
+    constexpr wchar_t kDesiredName[] = L"SnapRYU";
+    const auto write_desired = [&](const wchar_t* name) {
+        RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(kDesiredName),
+                       static_cast<DWORD>(sizeof(kDesiredName)));
+    };
+
+    const std::wstring value_name = module_path + L".FriendlyAppName";
+    wchar_t existing[64]{};
+    DWORD type = 0;
+    DWORD bytes = sizeof(existing) - sizeof(wchar_t);
+    const LSTATUS status = RegQueryValueExW(
+        key, value_name.c_str(), nullptr, &type,
+        reinterpret_cast<LPBYTE>(existing), &bytes);
+    if (status != ERROR_SUCCESS || type != REG_SZ || bytes != sizeof(kDesiredName) ||
+        std::wcscmp(existing, kDesiredName) != 0) {
+        write_desired(value_name.c_str());
+    }
+    RegCloseKey(key);
+}
+} // namespace
+#endif
+extern QStringList g_snapryu_relaunch_args;
+
 int main(int argc, char* argv[]) {
+#if defined(_WIN32) && defined(HAS_NCE)
+    // Reserve the directly addressable slots before Qt and graphics drivers allocate TLS.
+    Core::NCE::CurrentNceContext::ReserveDirectSlots();
+#endif
+#ifdef _WIN32
+    RefreshWindowsMuiCacheFriendlyName();
+    // u1: wait until the SnapRYU that started this one has exited, before anything else, so two never run at once (argv is left as it is:
+    // the main window skips the option, and Qt keeps reading the command line as Unicode)
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--snapryu-wait-pid") == 0) {
+            const DWORD pid = static_cast<DWORD>(std::strtoul(argv[i + 1], nullptr, 10));
+            if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
+                WaitForSingleObject(h, INFINITE);
+                CloseHandle(h);
+            }
+            break;
+        }
+    }
+#endif
 #if YUZU_ROOM
     bool launch_room = false;
     for (int i = 1; i < argc; i++) {
@@ -204,10 +304,48 @@ int main(int argc, char* argv[]) {
     // generating shaders
     setlocale(LC_ALL, "C");
 
-    MainWindow main_window{has_broken_vulkan};
-    // After settings have been loaded by GMainWindow, apply the filter
-    main_window.show();
+    int rc = 0;
+    {   // u1: the window is destroyed (settings saved) before SnapRYU is started again
+        MainWindow main_window{has_broken_vulkan};
+        // After settings have been loaded by GMainWindow, apply the filter
+        main_window.show();
 
-    app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window, &MainWindow::OnAppFocusStateChanged);
-    return app.exec();
+        app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window, &MainWindow::OnAppFocusStateChanged);
+        rc = app.exec();
+    }
+    if (!g_snapryu_relaunch_args.isEmpty()) {
+        QStringList a;
+        a << QStringLiteral("--snapryu-wait-pid") << QString::number(QCoreApplication::applicationPid());
+        a << g_snapryu_relaunch_args;
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), a, QDir::currentPath());
+    }
+
+    const bool nvn_ran_in_process = Core::NvnLayer::RanInProcess();
+    if (QtCommon::emu_thread) {
+        QtCommon::emu_thread->disconnect();
+        QtCommon::emu_thread->ForceStop();
+        QtCommon::emu_thread->wait();
+        QtCommon::emu_thread.reset();
+    }
+    if (QtCommon::system && QtCommon::system->IsPoweredOn()) {
+        QtCommon::system->ShutdownMainProcess();
+    }
+    QtCommon::system.reset();
+    QtCommon::provider.reset();
+    QtCommon::vfs.reset();
+    QtCommon::rootObject = nullptr;
+    if (nvn_ran_in_process) {
+        Core::NvnLayer::PrepareProcessExit();
+    }
+    Common::Log::Stop();
+    std::fflush(nullptr);
+#ifdef _WIN32
+    if (nvn_ran_in_process) {
+        // Detached worker threads inside the modular NVN backend DLLs live for the process;
+        // all GPU, cache, save, config, and log state is already flushed and torn down above,
+        // so exit directly without running LdrShutdownProcess/static destructors under them.
+        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(rc));
+    }
+#endif
+    return rc;
 }

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <vector>
 #include <boost/container/deque.hpp>
 
 #include "common/common_types.h"
@@ -45,6 +46,13 @@ struct Frame {
     s64 original_after_ns{};
     bool generated{};
     bool discard{};
+    // bak131: a generated frame filled on the LSFG queue (vk_lsfg_arm64.cpp) signals render_ready there; the present thread waits on
+    // the CPU for this timeline value before it submits anything that waits on render_ready on the main queue, so the main queue
+    // (the game's and the compositor's work) never waits on the GPU for the generation. If it is not done half an interval after it is
+    // due, or it is discarded, its render_ready is consumed on the LSFG queue instead and it is not shown (Bak131LsfgFrame).
+    // Null when unused; cleared once handled.
+    VkSemaphore wait_timeline{};
+    u64 wait_value{};
 };
 
 class PresentManager {
@@ -61,6 +69,14 @@ public:
     bool HasFailed() const {
         return failure.load(std::memory_order_acquire) != VK_SUCCESS;
     }
+    bool IsShuttingDown() const {
+        return shutting_down.load(std::memory_order_acquire);
+    }
+    void NotifyShutdown();
+    void StopThread();
+    // Stop admission and wake waiters; keep owned frames until teardown.
+    // No submit, semaphore signal, fence reset, or frame recycling.
+    void StopForMemoryPressure() { SetFailure(VK_ERROR_OUT_OF_DEVICE_MEMORY); }
 
     /// Returns the last used presentation frame, or nullptr after failure.
     Frame* GetRenderFrame();
@@ -106,9 +122,14 @@ private:
 
     void CopyToSwapchainImpl(Frame* frame);
 
-    void RecreateSwapchain(Frame* frame);
+    void RecreateSwapchain(Frame* frame, const char* why = "unknown");
 
     void SetImageCount();
+
+    void InitOverlayResources();
+    void RebuildOverlaySwapchainResources();
+    void ClearOverlaySwapchainResources();
+    void DestroyOverlayResources();
 #if SNAPRYU_DIAGNOSTICS
     void ReportPresentationSpacing(const Frame* frame);
     std::chrono::steady_clock::time_point perf_present_window{}, perf_last_present{};
@@ -141,12 +162,43 @@ private:
     std::atomic<u64> original_presents{};
     s64 original_not_before_ns{}; ///< Present thread only.
     std::atomic<bool> reset_remote_pacing{};
+    std::atomic<bool> shutting_down{};
     std::atomic<VkResult> failure{VK_SUCCESS};
     std::jthread present_thread;
     bool blit_supported;
     bool storage_supported;
     bool use_present_thread;
     std::size_t image_count{};
+
+    // In-frame Vulkan performance overlay compositor (eliminates Win32 WS_EX_LAYERED / DWM stalls).
+    bool overlay_enabled{};
+    bool overlay_image_initialized{};
+    bool overlay_visible{};
+    u32 overlay_w{};
+    u32 overlay_h{};
+    s32 overlay_margin_x{14};
+    s32 overlay_margin_y{14};
+    u64 overlay_generation{};
+    u32 overlay_upload_slot{};
+    std::vector<u8> overlay_cpu_scratch;
+    VkFormat overlay_swapchain_format{VK_FORMAT_UNDEFINED};
+    vk::Image overlay_image;
+    vk::ImageView overlay_image_view;
+    vk::Sampler overlay_sampler;
+    vk::DescriptorSetLayout overlay_dset_layout;
+    vk::DescriptorPool overlay_dpool;
+    vk::DescriptorSets overlay_dsets;
+    VkDescriptorSet overlay_dset{};
+    vk::PipelineLayout overlay_pipeline_layout;
+    vk::ShaderModule overlay_vert_shader;
+    vk::ShaderModule overlay_frag_shader;
+    vk::RenderPass overlay_render_pass;
+    vk::Pipeline overlay_pipeline;
+    std::vector<vk::ImageView> overlay_swapchain_views;
+    std::vector<vk::Framebuffer> overlay_framebuffers;
+    VkBuffer overlay_staging_buf{};
+    VkDeviceMemory overlay_staging_mem{};
+    u8* overlay_staging_ptr{};
 };
 
 } // namespace Vulkan

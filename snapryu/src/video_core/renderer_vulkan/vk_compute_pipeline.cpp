@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <vector>
 
 #include <boost/container/small_vector.hpp>
@@ -15,6 +16,9 @@
 #include "video_core/renderer_vulkan/vk_adreno_profiler.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#if defined(SNAPRYU_NVN_HOST)
+#include "nvnh_memory_guard.h"
+#endif
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -81,6 +85,14 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
     }
 
     auto func{[this, shader_notify, pipeline_statistics] {
+#if defined(SNAPRYU_NVN_HOST)
+        if(nvnh_guard_enabled() && nvnh_memory_stopped()) {
+            spv_module.reset();
+            std::scoped_lock lock{build_mutex}; is_built=true; build_condvar.notify_all();
+            if(shader_notify) shader_notify->MarkShaderComplete();
+            return;
+        }
+#endif
         auto& profiler = AdrenoProfiler::Get();
         const auto build_start = profiler.Enabled() ? AdrenoProfiler::Now() : AdrenoProfiler::TimePoint{};
         const VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroup_size_ci{
@@ -114,8 +126,17 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             .basePipelineIndex = 0,
         };
         try {
+            const auto s67c_d0 = std::chrono::steady_clock::now();
             pipeline = device.GetLogical().CreateComputePipeline(compute_ci, *pipeline_cache);
+            const double s67c_d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s67c_d0).count();
+            if (s67c_d >= 50.0) {
+                LOG_INFO(Render_Vulkan, "s67c: {}compute shader {:016x}: driver build {:.1f} ms", s67c_d >= 1000.0 ? "SLOW " : "", shader_hash, s67c_d);
+            }
         } catch (const vk::Exception& exception) {
+#if defined(SNAPRYU_NVN_HOST)
+            if(exception.GetResult()==VK_ERROR_OUT_OF_HOST_MEMORY || exception.GetResult()==VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                nvnh_memory_latch(NVNH_STOP_DRIVER,exception.GetResult(),"compute pipeline",0);
+#endif
             if (profiler.Enabled()) {
                 profiler.RecordComputePipelineBuild(AdrenoProfiler::ElapsedNs(build_start), false);
             }
@@ -124,7 +145,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             spv_module.reset();
             std::scoped_lock lock{build_mutex};
             is_built = true;
-            build_condvar.notify_one();
+            build_condvar.notify_all();
             if (shader_notify) {
                 shader_notify->MarkShaderComplete();
             }
@@ -149,16 +170,37 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
         spv_module.reset();
         std::scoped_lock lock{build_mutex};
         is_built = true;
-        build_condvar.notify_one();
+        build_condvar.notify_all();
         if (shader_notify) {
             shader_notify->MarkShaderComplete();
         }
     }};
+    build_body = std::move(func);
     if (thread_worker) {
-        thread_worker->QueueWork(std::move(func));
+        queued_at = std::chrono::steady_clock::now();
+        thread_worker->QueueWork([this] {
+            if (!build_claimed.exchange(true)) {
+                build_body();
+            }
+        });
     } else {
-        func();
+        build_claimed = true;
+        build_body();
     }
+}
+
+bool ComputePipeline::NvnBuildNow(double* queued_ms, double* build_ms, bool* on_worker) {
+    const auto now = std::chrono::steady_clock::now();
+    *queued_ms = queued_at.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(now - queued_at).count() : 0.0;
+    *on_worker = build_claimed.exchange(true);
+    if (!*on_worker) {
+        build_body();
+        *build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
+        return NvnIsBuilt();
+    }
+    const bool built = NvnWaitForBuild();
+    *build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
+    return built;
 }
 
 bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,

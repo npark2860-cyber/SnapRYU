@@ -57,9 +57,11 @@
 
 #include "common/cityhash.h"
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/steady_clock.h"
 
 namespace Common::CGT {
 
@@ -229,13 +231,7 @@ inline thread_local u64 tl_gather_ranges = 0;
 inline thread_local u64 tl_gather_bytes = 0;
 
 [[nodiscard]] inline u64 EnvU64(const char* name, u64 fallback) {
-    const char* const value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') {
-        return fallback;
-    }
-    char* end = nullptr;
-    const unsigned long long parsed = std::strtoull(value, &end, 0);
-    return end != nullptr && *end == '\0' ? static_cast<u64>(parsed) : fallback;
+    return Common::EnvU64(name, fallback, 0);
 }
 
 [[nodiscard]] constexpr u64 Mix(u64 h, u64 v) noexcept {
@@ -254,10 +250,8 @@ inline thread_local u64 tl_gather_bytes = 0;
 
 [[nodiscard]] inline u64 NowNs() noexcept {
 #if SNAPRYU_DIAGNOSTICS
-    static const auto start = std::chrono::steady_clock::now();
-    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - start)
-                                .count());
+    static const u64 start = Common::SteadyClockNs();
+    return Common::SteadyClockNs() - start;
 #else
     return 0;
 #endif

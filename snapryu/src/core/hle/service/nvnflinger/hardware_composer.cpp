@@ -14,6 +14,9 @@
 #include "core/hle/service/nvnflinger/hardware_composer.h"
 #include "core/hle/service/nvnflinger/hwc_layer.h"
 #include "core/hle/service/nvnflinger/ui/graphic_buffer.h"
+#ifdef HAS_NCE
+#include "core/nvn/nvn_layer.h"
+#endif
 
 namespace Service::Nvnflinger {
 
@@ -137,6 +140,55 @@ u32 HardwareComposer::ComposeLocked(f32* out_speed_scale, Display& display,
             swap_interval = item_swap_interval;
         }
     }
+
+#ifdef HAS_NCE
+    // NVN path (SnapRYU_UT NVN_HOST_BRIDGE.md 4.5): the host NVN layer's presents bypass the BufferQueue (the layer, not the game's NVN
+    // driver, owns the window). On the display with the game's layer, the present whose turn has come is that layer for this frame;
+    // the last one stays in the stack when another layer brings a new buffer (the renderer keeps its own copy of it)
+    {
+        static std::optional<HwcLayer> nvn_last;
+        static const Display* nvn_display = nullptr;
+        const Layer* game_layer = nullptr;
+        for (auto& layer : display.stack.layers) {
+            if (!layer->is_overlay) {
+                game_layer = layer.get();
+                break;
+            }
+        }
+        if (game_layer != nullptr && (nvn_display == nullptr || nvn_display == &display)) {
+            if (const auto nvn = Core::NvnLayer::OutputTake(m_frame_number)) {
+                nvn_display = &display;
+                const s32* c = nvn->crop;
+                nvn_last = HwcLayer{
+                    .buffer_handle = 0,
+                    .offset = 0,
+                    .format = android::PixelFormat::Rgba8888,
+                    .width = nvn->width,
+                    .height = nvn->height,
+                    .stride = nvn->width,
+                    .z_index = game_layer->z_index,
+                    .blending = game_layer->blending,
+                    .transform = nvn->flip_v ? android::BufferTransformFlags::FlipV
+                                             : android::BufferTransformFlags::Unset,
+                    .crop_rect = c[2] > 0 && c[3] > 0 ? Common::Rectangle<int>{c[0], c[1], c[0] + c[2], c[1] + c[3]}
+                                                      : Common::Rectangle<int>{},
+                    .acquire_fence = android::Fence::NoFence(),
+                    .nvn_image = nvn->image,
+                    .nvn_format = nvn->vk_format,
+                    .nvn_ticket = nvn->ticket,
+                };
+                if (game_layer->visible) {
+                    composition_stack.push_back(*nvn_last);
+                    has_acquired_buffer = true;
+                } else {
+                    Core::NvnLayer::OutputDone(nvn->ticket); // not drawn: the texture goes back at once
+                }
+            } else if (has_acquired_buffer && nvn_last && game_layer->visible && nvn_display == &display) {
+                composition_stack.push_back(*nvn_last);
+            }
+        }
+    }
+#endif
 
     // If any new buffers were acquired, we can present.
     if (has_acquired_buffer && !composition_stack.empty()) {

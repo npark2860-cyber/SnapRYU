@@ -21,6 +21,12 @@ include(GenerateSCMRev)
 
 add_library(
     common STATIC
+    display_hdr.cpp
+    display_hdr.h
+    game_presets.h
+    spin_recursive_mutex.h
+    thread_cpu_clock.cpp
+    thread_cpu_clock.h
     address_space.cpp
     address_space.h
     algorithm.h
@@ -49,6 +55,8 @@ add_library(
     dynamic_library.cpp
     dynamic_library.h
     elf.h
+    env.cpp
+    env.h
     error.cpp
     error.h
     fiber.cpp
@@ -143,6 +151,7 @@ add_library(
     vector_math.h
     virtual_buffer.cpp
     virtual_buffer.h
+    zbic.h
     zstd_compression.cpp
     zstd_compression.h
     fs/ryujinx_compat.h fs/ryujinx_compat.cpp
@@ -245,6 +254,14 @@ if (lz4_ADDED)
 endif()
 
 target_link_libraries(common PUBLIC fmt::fmt stb::headers Threads::Threads unordered_dense::unordered_dense)
+# The ZBIC fork and the standard zstd library define overlapping internal symbols.
+add_library(snapryu_zbic SHARED zbic.c)
+set_target_properties(snapryu_zbic PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    PREFIX ""
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+install(TARGETS snapryu_zbic RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+target_link_libraries(common PRIVATE snapryu_zbic)
 target_link_libraries(common PRIVATE lz4::lz4 zstd::zstd)
 
 # Please refer to src/common/demangle.cpp

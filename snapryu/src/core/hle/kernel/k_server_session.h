@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -26,6 +25,7 @@ class SessionRequestManager;
 namespace Kernel {
 
 class KernelCore;
+class KEvent;
 class KSession;
 class KThread;
 
@@ -52,16 +52,21 @@ public:
     bool IsSignaled(KernelCore& kernel) const override;
     void OnClientClosed(KernelCore& kernel);
 
+    /// For an HLE server: sets an event to signal once the client closes, so that the server
+    /// notices the close while it holds a request deferred and does not wait on the session.
+    /// The session holds a reference to the event until it is replaced or the session dies.
+    void SetClientClosedEvent(KernelCore& kernel, KEvent* event);
+
     Result OnRequest(KernelCore& kernel, KSessionRequest* request);
     Result SendReply(KernelCore& kernel, uintptr_t server_message, uintptr_t server_buffer_size,
-                     KPhysicalAddress server_message_paddr, bool is_hle = false);
+                     KPhysicalAddress server_message_paddr, bool is_hle = false, bool session_closed = false);
     Result ReceiveRequest(KernelCore& kernel, uintptr_t server_message, uintptr_t server_buffer_size,
                           KPhysicalAddress server_message_paddr,
                           std::shared_ptr<Service::HLERequestContext>* out_context = nullptr,
                           std::weak_ptr<Service::SessionRequestManager> manager = {});
 
-    Result SendReplyHLE(KernelCore& kernel) {
-        R_RETURN(this->SendReply(kernel, 0, 0, 0, true));
+    Result SendReplyHLE(KernelCore& kernel, bool session_closed = false) {
+        R_RETURN(this->SendReply(kernel, 0, 0, 0, true, session_closed));
     }
 
     Result ReceiveRequestHLE(KernelCore& kernel, std::shared_ptr<Service::HLERequestContext>* out_context,
@@ -80,6 +85,9 @@ private:
     using RequestList = Common::IntrusiveListBaseTraits<KSessionRequest>::ListType;
     RequestList m_request_list{};
     KSessionRequest* m_current_request{};
+
+    /// Signaled once the client closes; guarded by m_lock.
+    KEvent* m_client_closed_event{};
 
     KLightLock m_lock;
 };

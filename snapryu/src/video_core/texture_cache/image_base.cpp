@@ -109,7 +109,9 @@ std::optional<SubresourceBase> ImageBase::TryFindBase(GPUVAddr other_addr) const
 }
 
 ImageViewId ImageBase::FindView(const ImageViewInfo& view_info) const noexcept {
-    const auto it = std::ranges::find(image_view_infos, view_info);
+    const auto it = std::ranges::find_if(image_view_infos, [&view_info](const ImageViewInfo& candidate) {
+        return candidate == view_info;
+    });
     if (it == image_view_infos.end()) {
         return ImageViewId{};
     }
@@ -251,6 +253,8 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
     }
     lhs.aliased_images.push_back(std::move(lhs_alias));
     rhs.aliased_images.push_back(std::move(rhs_alias));
+    lhs.newest_alias_tick = (std::max)(lhs.newest_alias_tick, rhs.modification_tick);
+    rhs.newest_alias_tick = (std::max)(rhs.newest_alias_tick, lhs.modification_tick);
     lhs.flags &= ~ImageFlagBits::IsRescalable;
     rhs.flags &= ~ImageFlagBits::IsRescalable;
     return true;

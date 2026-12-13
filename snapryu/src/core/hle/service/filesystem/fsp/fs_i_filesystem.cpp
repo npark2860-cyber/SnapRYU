@@ -4,6 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <cstdlib>
+
 #include "common/string_util.h"
 #include "core/file_sys/fssrv/fssrv_sf_path.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -12,6 +15,26 @@
 #include "core/hle/service/filesystem/fsp/fs_i_filesystem.h"
 
 namespace Service::FileSystem {
+
+namespace {
+// fsfail: name the path of a failing guest FS call at Warning level (first 64 failures only; SNAPRYU_FS_FAIL_LOG=0 turns it off).
+Result NoteFsFail(const char* op, const char* path, Result result) {
+    static const bool on = [] {
+        const char* v = std::getenv("SNAPRYU_FS_FAIL_LOG");
+        return !(v && v[0] == '0');
+    }();
+    static std::atomic<u32> count{0};
+    if (result.IsError() && on) {
+        const u32 n = count.fetch_add(1, std::memory_order_relaxed);
+        if (n < 64) {
+            LOG_WARNING(Service_FS, "fsfail: {} '{}' -> {:04}-{:04} ({:#x})", op, path,
+                        2000 + static_cast<u32>(result.GetModule()), result.GetDescription(),
+                        result.raw);
+        }
+    }
+    return result;
+}
+} // namespace
 
 IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_)
     : ServiceFramework{system_, "IFileSystem"}, backend{std::make_unique<FileSys::Fsa::IFileSystem>(
@@ -43,41 +66,41 @@ Result IFileSystem::CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_H
                                s32 option, s64 size) {
     LOG_DEBUG(Service_FS, "called. file={}, option={:#x}, size={:#08x}", path->str, option, size);
 
-    R_RETURN(backend->CreateFile(FileSys::Path(path->str), size));
+    R_RETURN(NoteFsFail("CreateFile", path->str, backend->CreateFile(FileSys::Path(path->str), size)));
 }
 
 Result IFileSystem::DeleteFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
     LOG_DEBUG(Service_FS, "called. file={}", path->str);
 
-    R_RETURN(backend->DeleteFile(FileSys::Path(path->str)));
+    R_RETURN(NoteFsFail("DeleteFile", path->str, backend->DeleteFile(FileSys::Path(path->str))));
 }
 
 Result IFileSystem::CreateDirectory(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
-    R_RETURN(backend->CreateDirectory(FileSys::Path(path->str)));
+    R_RETURN(NoteFsFail("CreateDirectory", path->str, backend->CreateDirectory(FileSys::Path(path->str))));
 }
 
 Result IFileSystem::DeleteDirectory(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
-    R_RETURN(backend->DeleteDirectory(FileSys::Path(path->str)));
+    R_RETURN(NoteFsFail("DeleteDirectory", path->str, backend->DeleteDirectory(FileSys::Path(path->str))));
 }
 
 Result IFileSystem::DeleteDirectoryRecursively(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
-    R_RETURN(backend->DeleteDirectoryRecursively(FileSys::Path(path->str)));
+    R_RETURN(NoteFsFail("DeleteDirectoryRecursively", path->str, backend->DeleteDirectoryRecursively(FileSys::Path(path->str))));
 }
 
 Result IFileSystem::CleanDirectoryRecursively(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
     LOG_DEBUG(Service_FS, "called. Directory: {}", path->str);
 
-    R_RETURN(backend->CleanDirectoryRecursively(FileSys::Path(path->str)));
+    R_RETURN(NoteFsFail("CleanDirectoryRecursively", path->str, backend->CleanDirectoryRecursively(FileSys::Path(path->str))));
 }
 
 Result IFileSystem::RenameFile(
@@ -85,7 +108,8 @@ Result IFileSystem::RenameFile(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> new_path) {
     LOG_DEBUG(Service_FS, "called. file '{}' to file '{}'", old_path->str, new_path->str);
 
-    R_RETURN(backend->RenameFile(FileSys::Path(old_path->str), FileSys::Path(new_path->str)));
+    R_RETURN(NoteFsFail("RenameFile", old_path->str,
+                        backend->RenameFile(FileSys::Path(old_path->str), FileSys::Path(new_path->str))));
 }
 
 Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
@@ -94,8 +118,9 @@ Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
     LOG_DEBUG(Service_FS, "called. file={}, mode={}", path->str, mode);
 
     FileSys::VirtualFile vfs_file{};
-    R_TRY(backend->OpenFile(&vfs_file, FileSys::Path(path->str),
-                            static_cast<FileSys::OpenMode>(mode)));
+    const auto result = backend->OpenFile(&vfs_file, FileSys::Path(path->str),
+                                          static_cast<FileSys::OpenMode>(mode));
+    R_TRY(NoteFsFail("OpenFile", path->str, result));
 
     *out_interface = std::make_shared<IFile>(system, vfs_file);
     R_SUCCEED();
@@ -107,8 +132,8 @@ Result IFileSystem::OpenDirectory(OutInterface<IDirectory> out_interface,
     LOG_DEBUG(Service_FS, "called. directory={}, mode={}", path->str, mode);
 
     FileSys::VirtualDir vfs_dir{};
-    R_TRY(backend->OpenDirectory(&vfs_dir, FileSys::Path(path->str),
-                                 static_cast<FileSys::OpenDirectoryMode>(mode)));
+    R_TRY(NoteFsFail("OpenDirectory", path->str, backend->OpenDirectory(&vfs_dir, FileSys::Path(path->str),
+                                 static_cast<FileSys::OpenDirectoryMode>(mode))));
 
     *out_interface = std::make_shared<IDirectory>(system, vfs_dir,
                                                   static_cast<FileSys::OpenDirectoryMode>(mode));
@@ -120,7 +145,7 @@ Result IFileSystem::GetEntryType(
     LOG_DEBUG(Service_FS, "called. file={}", path->str);
 
     FileSys::DirectoryEntryType vfs_entry_type{};
-    R_TRY(backend->GetEntryType(&vfs_entry_type, FileSys::Path(path->str)));
+    R_TRY(NoteFsFail("GetEntryType", path->str, backend->GetEntryType(&vfs_entry_type, FileSys::Path(path->str))));
 
     *out_type = static_cast<u32>(vfs_entry_type);
     R_SUCCEED();

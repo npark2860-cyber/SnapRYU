@@ -7,7 +7,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 
 #include "common/common_types.h"
@@ -61,6 +63,43 @@ public:
         return shader_hash;
     }
 
+    // NVN path (video_core/nvn): as GraphicsPipeline's Nvn* accessors
+    [[nodiscard]] VkPipeline NvnPipeline() const noexcept {
+        return *pipeline;
+    }
+    [[nodiscard]] VkPipelineLayout NvnPipelineLayout() const noexcept {
+        return *pipeline_layout;
+    }
+    [[nodiscard]] VkDescriptorSetLayout NvnSetLayout() const noexcept {
+        return *descriptor_set_layout;
+    }
+    [[nodiscard]] VkDescriptorUpdateTemplate NvnUpdateTemplate() const noexcept {
+        return *descriptor_update_template;
+    }
+    [[nodiscard]] bool NvnUsesPushDescriptor() const noexcept {
+        return uses_push_descriptor;
+    }
+    [[nodiscard]] bool NvnUsesDescriptorBuffer() const noexcept {
+        return uses_descriptor_buffer;
+    }
+    [[nodiscard]] const DescriptorBufferLayout& NvnDescriptorBufferLayout() const noexcept {
+        return descriptor_buffer_layout;
+    }
+    [[nodiscard]] const Shader::Info& NvnInfo() const noexcept {
+        return info;
+    }
+    bool NvnWaitForBuild() {
+        std::unique_lock lock{build_mutex};
+        return build_condvar.wait_for(lock, std::chrono::seconds{10}, [this] { return NvnIsBuilt(); });
+    }
+    [[nodiscard]] bool NvnIsBuilt() const noexcept {
+        return is_built.load(std::memory_order_acquire);
+    }
+    bool NvnBuildNow(double* queued_ms, double* build_ms, bool* on_worker);
+    [[nodiscard]] u64 NvnShaderHash() const noexcept {
+        return shader_hash;
+    }
+
 private:
     const Device& device;
     vk::PipelineCache& pipeline_cache;
@@ -85,6 +124,9 @@ private:
     std::condition_variable build_condvar;
     std::mutex build_mutex;
     std::atomic_bool is_built{false};
+    std::atomic_bool build_claimed{false};
+    std::function<void()> build_body;
+    std::chrono::steady_clock::time_point queued_at{};
 };
 
 } // namespace Vulkan

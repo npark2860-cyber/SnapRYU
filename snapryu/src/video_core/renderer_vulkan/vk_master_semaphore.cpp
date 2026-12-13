@@ -13,6 +13,7 @@
 #include <functional>
 #include "common/logging.h"
 #include "common/settings.h"
+#include "video_core/nx2.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #if SNAPRYU_DIAGNOSTICS
 #include "video_core/renderer_vulkan/vk_submit_work_trace.h"
@@ -245,6 +246,9 @@ void MasterSemaphore::Refresh() {
                   this_tick, counter, KnownGpuTick(), CurrentTick());
     }
 #endif
+    if (counter > this_tick) {
+        Tegra::Nx2PendingWake::Get().OnGpuTick(counter);
+    }
 }
 
 void MasterSemaphore::Wait(u64 tick) {
@@ -546,6 +550,7 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
             gpu_tick.store(host_tick, std::memory_order_release);
         }
         gpu_tick.notify_one();
+        Tegra::Nx2PendingWake::Get().OnGpuTick(host_tick);
     }
 }
 

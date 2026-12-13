@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <utility>
+
 #include "common/common_types.h"
 #include "core/core_timing.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -351,25 +353,7 @@ Result SixAxis::GetSixAxisFusionParameters(
 
 SixAxis::SixaxisParameters& SixAxis::GetSixaxisState(
     const Core::HID::SixAxisSensorHandle& sixaxis_handle) {
-    auto& controller = GetControllerFromHandle(sixaxis_handle);
-    switch (sixaxis_handle.npad_type) {
-    case Core::HID::NpadStyleIndex::Fullkey:
-    case Core::HID::NpadStyleIndex::Pokeball:
-        return controller.sixaxis_fullkey;
-    case Core::HID::NpadStyleIndex::Handheld:
-        return controller.sixaxis_handheld;
-    case Core::HID::NpadStyleIndex::JoyconDual:
-        if (sixaxis_handle.device_index == Core::HID::DeviceIndex::Left) {
-            return controller.sixaxis_dual_left;
-        }
-        return controller.sixaxis_dual_right;
-    case Core::HID::NpadStyleIndex::JoyconLeft:
-        return controller.sixaxis_left;
-    case Core::HID::NpadStyleIndex::JoyconRight:
-        return controller.sixaxis_right;
-    default:
-        return controller.sixaxis_unknown;
-    }
+    return const_cast<SixaxisParameters&>(std::as_const(*this).GetSixaxisState(sixaxis_handle));
 }
 
 const SixAxis::SixaxisParameters& SixAxis::GetSixaxisState(
@@ -408,12 +392,7 @@ const SixAxis::NpadControllerData& SixAxis::GetControllerFromHandle(
 }
 
 SixAxis::NpadControllerData& SixAxis::GetControllerFromNpadIdType(Core::HID::NpadIdType npad_id) {
-    if (!IsNpadIdValid(npad_id)) {
-        LOG_ERROR(Service_HID, "Invalid NpadIdType npad_id:{}", npad_id);
-        npad_id = Core::HID::NpadIdType::Player1;
-    }
-    const auto npad_index = NpadIdTypeToIndex(npad_id);
-    return controller_data[npad_index];
+    return const_cast<NpadControllerData&>(std::as_const(*this).GetControllerFromNpadIdType(npad_id));
 }
 
 const SixAxis::NpadControllerData& SixAxis::GetControllerFromNpadIdType(

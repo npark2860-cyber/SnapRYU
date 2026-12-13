@@ -630,7 +630,7 @@
     <string name="vulkan_backend_mode">Vulkan backend</string>
     <string name="vulkan_backend_mode_description">Applies at the next game start. Unsupported devices use Standard Vulkan; your selection is preserved.</string>
     <string name="vulkan_backend_standard">Standard</string>
-    <string name="vulkan_backend_adreno">Adreno (experimental)</string>
+    <string name="vulkan_backend_adreno">Adreno</string>
     <string name="vulkan_backend_requested">Requested: %1$s</string>
     <string name="vulkan_backend_fallback">Fallback: %1$s</string>
     <string name="renderer_debug">Graphics debugging</string>

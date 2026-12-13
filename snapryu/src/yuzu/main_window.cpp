@@ -72,8 +72,10 @@
 #include <QActionGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -339,6 +341,19 @@ QString GetTranslatedGameIconSize(size_t index) {
     return QCoreApplication::translate("MainWindow", default_game_icon_sizes[index].second);
 }
 
+#ifdef _WIN32
+// With GPU preemption on, long GPU work on Snapdragon can hit a driver timeout and games close
+// with vkQueueSubmit -3. Windows and driver updates can remove EnablePreemption=0. Read only.
+bool IsGpuPreemptionDisabled() {
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    const LSTATUS status = RegGetValueW(
+        HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Scheduler",
+        L"EnablePreemption", RRF_RT_REG_DWORD, nullptr, &value, &size);
+    return status == ERROR_SUCCESS && value == 0;
+}
+#endif
+
 } // namespace
 
 #ifndef _WIN32
@@ -498,6 +513,14 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         VkDeviceInfo::PopulateRecords(vk_device_records, this->window()->windowHandle());
     }
 
+#ifdef _WIN32
+    // Log only, no dialog (NPARK 2026-11-12: a Windows update brought the dialog up before every boot, and on this PC turning
+    // preemption off stalls; the modal dialog also held automated runs). show_preemption_warning is no longer read
+    if (!IsGpuPreemptionDisabled()) {
+        LOG_INFO(Frontend, "Windows GPU preemption is on (EnablePreemption under GraphicsDrivers\\Scheduler is missing or not 0)");
+    }
+#endif
+
 #if !defined(_WIN32)
     SDL_InitSubSystem(SDL_INIT_VIDEO);
 
@@ -569,6 +592,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         } else if (args[i] == QStringLiteral("-input-profile") && i < args.size() - 1) {
             auto& players = Settings::values.players.GetValue();
             players[0].profile_name = args[++i].toStdString();
+        } else if (args[i] == QStringLiteral("--snapryu-wait-pid") && i < args.size() - 1) {
+            ++i;   // u1: handled in main.cpp
         } else if (args[i] == QStringLiteral("-qlaunch")) {
             should_launch_qlaunch = true;
         } else if (args[i] == QStringLiteral("-hlaunch")) {
@@ -589,7 +614,30 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     if (should_launch_setup) {
         LaunchFirmwareApplet(u64(Service::AM::AppletProgramId::Starter), std::nullopt);
     } else {
-        if (!game_path.isEmpty()) {
+        if (!game_path.isEmpty() && Settings::values.ext_content_from_game_dirs.GetValue()) {
+            // s18: a command-line boot waits for the game list's first scan, which registers the updates and DLC found in the game
+            // folders (qt_common/game_list/worker.cpp, FillManualContentProvider). Booted before it, the game ran without its update:
+            // Bayonetta 3 ran v0 instead of 1.2.0 in every run under 2 s to PatchExeFS (runs 11a-19, once the preemption dialog was gone).
+            // At most 30 s, then it boots anyway
+            const auto booted = std::make_shared<bool>(false);
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto boot = [this, game_path, booted, t0](const char* why) {
+                if (*booted) {
+                    return;
+                }
+                *booted = true;
+                LOG_INFO(Frontend, "s18: command-line boot after {} ({} ms)", why,
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count());
+                BootGame(game_path, ApplicationAppletParameters());
+            };
+            connect(
+                game_list, &GameList::PopulatingCompleted, this,
+                [boot] { boot("the game list scan (updates and DLC in the game folders registered)"); },
+                Qt::SingleShotConnection);
+            QTimer::singleShot(30000, this, [boot] { boot("30 s without the game list scan finishing"); });
+        } else if (!game_path.isEmpty()) {
             BootGame(game_path, ApplicationAppletParameters());
         } else if (should_launch_qlaunch) {
             LaunchFirmwareApplet(u64(Service::AM::AppletProgramId::QLaunch), std::nullopt);
@@ -1441,7 +1489,7 @@ void MainWindow::RestoreUIState() {
     ui->action_Show_Performance_Overlay->setChecked(
         UISettings::values.show_perf_overlay.GetValue());
     if (perf_overlay)
-        perf_overlay->setVisible(ui->action_Show_Performance_Overlay->isChecked());
+        perf_overlay->SetOverlayActive(ui->action_Show_Performance_Overlay->isChecked());
     Debugger::ToggleConsole();
 }
 
@@ -1450,7 +1498,7 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
         state != Qt::ApplicationActive) {
         LOG_DEBUG(Frontend, "ApplicationState unusual flag: {} ", state);
     }
-    if (!emulation_running) {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
     if (SnapGo::IsRemotePlayActive()) {
@@ -1487,7 +1535,8 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
 
 void MainWindow::PollSnapGoState() {
     const auto status = SnapGo::GetStatus();
-    const bool running = emulation_running && QtCommon::emu_thread;
+    const bool running =
+        emulation_running && !stopping_async && !shutting_down_sync && QtCommon::emu_thread;
     const bool compact = running && render_window->IsLoadingComplete() && SnapGo::IsCompactActive();
     const auto presentation = SelectSnapGoModePresentation(
         status.enabled, running || go_game_loading, compact,
@@ -1786,7 +1835,7 @@ void MainWindow::SetupPrepareForSleep() {
 void MainWindow::OnPrepareForSleep(bool prepare_sleep) {
     go_os_suspended = prepare_sleep;
     SnapGo::SetSuspended(prepare_sleep);
-    if (QtCommon::emu_thread == nullptr)
+    if (QtCommon::emu_thread == nullptr || stopping_async || shutting_down_sync)
         return;
 
     if (prepare_sleep) {
@@ -1982,9 +2031,33 @@ bool MainWindow::SelectAndSetCurrentUser(
     return true;
 }
 
+#include <cstdlib>
+#include "core/nvn/nvn_layer.h"
+// u1: set when SnapRYU must start again (BootGame after the NVN layer ran in this process); main.cpp starts it once the window is gone
+QStringList g_snapryu_relaunch_args;
+
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
                           StartGameType type) {
     if(QtCommon::emu_thread)ShutdownGame();
+    // u1: the NVN layer already ran in this process and keeps its state for it (nvn_layer.cpp OnAppLoad), so this boot could not take the NVN
+    // path: SnapRYU closes and starts again with this game. DM_NVN_RELAUNCH=0: off (boots here, on the Emulation path)
+    if (Core::NvnLayer::RanInProcess()) {
+        const char* e = std::getenv("DM_NVN_RELAUNCH");
+        if (!e || std::atoi(e) != 0) {
+            QStringList a;
+            if (ui->action_Fullscreen->isChecked()) {
+                a << QStringLiteral("-f");
+            }
+            a << QStringLiteral("-g") << filename;
+            g_snapryu_relaunch_args = a;
+            LOG_INFO(Frontend, "u1: the NVN layer already ran in this process: SnapRYU restarts with {}", filename.toStdString());
+            if (!close()) {
+                g_snapryu_relaunch_args.clear();
+                LOG_INFO(Frontend, "u1: closing was cancelled, no restart");
+            }
+            return;
+        }
+    }
     if(!Settings::NpuSession::BeginLoading()) {
         LOG_WARNING(Frontend,"NPU session still loading or stopping; boot deferred");return;
     }
@@ -2032,6 +2105,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
             Settings::NpuSession::StartupRead npu_startup_read;
             QtConfig per_game_config(config_file_name, Config::ConfigType::PerGameConfig);
         }
+        Settings::SetCurrentProgramID(title_id);
         QtCommon::system->HIDCore().ReloadInputDevices();
         QtCommon::system->ApplySettings();
     }
@@ -2076,7 +2150,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         [this](std::size_t program_index_) { render_window->ExecuteProgram(program_index_); });
 
     QtCommon::system->RegisterExitCallback([this] {
-        QtCommon::emu_thread->ForceStop();
+        if (auto* emu = QtCommon::emu_thread.get()) {
+            emu->ForceStop();
+        }
         render_window->Exit();
     });
 
@@ -2175,37 +2251,51 @@ bool MainWindow::OnShutdownBegin() {
     Settings::NpuSession::Stopping();
 
     if (perf_overlay) {
-        perf_overlay->hide();
+        perf_overlay->SetOverlayActive(false);
         perf_overlay->deleteLater();
         perf_overlay = nullptr;
     }
 
     QtCommon::system->SetShuttingDown(true);
+    status_bar_update_timer.stop();
+    disconnect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
     discord_rpc->Pause();
 
     RequestGameExit();
     QtCommon::emu_thread->disconnect();
     QtCommon::emu_thread->SetRunning(true);
 
-    connect(QtCommon::emu_thread.get(), &QThread::finished, this, &MainWindow::OnEmulationStopped);
+    stopping_async = true;
+    connect(QtCommon::emu_thread.get(), &QThread::finished, this, &MainWindow::OnEmulationStopped,
+            Qt::UniqueConnection);
     emit EmulationStopping();
 
     int shutdown_time = 1000;
 
-    if (QtCommon::system->DebuggerEnabled()) {
+    if (QtCommon::system->DebuggerEnabled() || Settings::CurrentProgramIsSwitch2()) {
         shutdown_time = 0;
     } else if (QtCommon::system->GetExitLocked()) {
-        shutdown_time = 5000;
+        shutdown_time = 1500;
     }
-
-    shutdown_timer.setSingleShot(true);
-    shutdown_timer.start(shutdown_time);
-    connect(&shutdown_timer, &QTimer::timeout, this, &MainWindow::OnEmulationStopTimeExpired);
 
     // Disable everything to prevent anything from being triggered here
     ui->action_Pause->setEnabled(false);
     ui->action_Restart->setEnabled(false);
     ui->action_Stop->setEnabled(false);
+
+    if (QtCommon::emu_thread->isFinished()) {
+        OnEmulationStopped();
+        return false;
+    }
+
+    if (shutdown_time <= 0) {
+        OnEmulationStopTimeExpired();
+    } else {
+        shutdown_timer.setSingleShot(true);
+        connect(&shutdown_timer, &QTimer::timeout, this, &MainWindow::OnEmulationStopTimeExpired,
+                Qt::UniqueConnection);
+        shutdown_timer.start(shutdown_time);
+    }
 
     return true;
 }
@@ -2224,10 +2314,25 @@ void MainWindow::OnEmulationStopTimeExpired() {
 }
 
 void MainWindow::OnEmulationStopped() {
+    if (shutting_down_sync || (!emulation_running && !QtCommon::emu_thread)) {
+        return;
+    }
+    stopping_async = false;
     shutdown_timer.stop();
+    status_bar_update_timer.stop();
+    disconnect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
+    if (perf_overlay) {
+        perf_overlay->SetOverlayActive(false);
+        perf_overlay->deleteLater();
+        perf_overlay = nullptr;
+    }
     if (QtCommon::emu_thread) {
         QtCommon::emu_thread->disconnect();
-        QtCommon::emu_thread->wait();
+        shutting_down_sync = true;
+        while (QtCommon::emu_thread && !QtCommon::emu_thread->wait(10)) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 10);
+        }
+        shutting_down_sync = false;
         QtCommon::emu_thread.reset();
     }
     SnapGo::SetGameRunning(false);
@@ -2301,19 +2406,34 @@ void MainWindow::OnEmulationStopped() {
 
     Settings::NpuSession::Drained();
     Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
-    QtCommon::system->HIDCore().ReloadInputDevices();
+    if (!closing_main_window) {
+        QtCommon::system->HIDCore().ReloadInputDevices();
+    }
     UpdateStatusButtons();
 }
 
 void MainWindow::ShutdownGame() {
-    if (!emulation_running) {
+    if ((!emulation_running && !QtCommon::emu_thread) || shutting_down_sync) {
         return;
     }
 
-    // TODO(crueter): make this common as well (frontend_common?)
-    play_time_manager->Stop();
-    OnShutdownBegin();
-    OnEmulationStopTimeExpired();
+    shutting_down_sync = true;
+    status_bar_update_timer.stop();
+    disconnect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
+    if (!stopping_async) {
+        play_time_manager->Stop();
+        OnShutdownBegin();
+    }
+    shutdown_timer.stop();
+    if (QtCommon::emu_thread) {
+        disconnect(QtCommon::emu_thread.get(), &QThread::finished, this,
+                   &MainWindow::OnEmulationStopped);
+        QtCommon::emu_thread->ForceStop();
+        while (QtCommon::emu_thread && !QtCommon::emu_thread->wait(10)) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 10);
+        }
+    }
+    shutting_down_sync = false;
     OnEmulationStopped();
 }
 
@@ -3112,7 +3232,8 @@ void MainWindow::OnStartGame() {
 }
 
 void MainWindow::OnRestartGame() {
-    if (!QtCommon::system->IsPoweredOn()) {
+    if (!emulation_running || stopping_async || shutting_down_sync ||
+        !QtCommon::system->IsPoweredOn()) {
         return;
     }
 
@@ -3134,7 +3255,7 @@ void MainWindow::OnPauseGame() {
 }
 
 void MainWindow::OnPauseContinueGame() {
-    if (emulation_running) {
+    if (emulation_running && !stopping_async && !shutting_down_sync && QtCommon::emu_thread) {
         auto_paused = false;
         if (QtCommon::emu_thread->IsRunning()) {
             OnPauseGame();
@@ -3145,6 +3266,9 @@ void MainWindow::OnPauseContinueGame() {
 }
 
 void MainWindow::OnStopGame() {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
+        return;
+    }
     if (ConfirmShutdownGame()) {
         play_time_manager->Stop();
         // Update game list to show new play time
@@ -3184,7 +3308,8 @@ void MainWindow::OnLoadComplete() {
     loading_screen->OnLoadComplete();
 
     perf_overlay = new PerformanceOverlay(this, render_window);
-    perf_overlay->setVisible(ui->action_Show_Performance_Overlay->isChecked());
+    perf_overlay->SetOverlayActive(ui->action_Show_Performance_Overlay->isChecked());
+    UpdateAPIText();
 
     connect(perf_overlay, &PerformanceOverlay::closed, perf_overlay,
             [this]() { ui->action_Show_Performance_Overlay->setChecked(false); });
@@ -3200,6 +3325,13 @@ void MainWindow::OnExecuteProgram(std::size_t program_index) {
 }
 
 void MainWindow::OnExit() {
+    if (!emulation_running || shutting_down_sync) {
+        return;
+    }
+    if (stopping_async) {
+        OnEmulationStopTimeExpired();
+        return;
+    }
     ShutdownGame();
 }
 
@@ -3289,7 +3421,7 @@ void MainWindow::OnOpenFAQ() {
 }
 
 void MainWindow::ToggleFullscreen() {
-    if (!emulation_running) {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
     if (ui->action_Fullscreen->isChecked()) {
@@ -3626,7 +3758,7 @@ void MainWindow::OnConfigureTas() {
 }
 
 void MainWindow::OnTasStartStop() {
-    if (!emulation_running) {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
 
@@ -3640,7 +3772,7 @@ void MainWindow::OnTasStartStop() {
 }
 
 void MainWindow::OnTasRecord() {
-    if (!emulation_running) {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
     if (is_tas_recording_dialog_active) {
@@ -3987,7 +4119,7 @@ void MainWindow::OnToggleStatusBar() {
 
 void MainWindow::OnTogglePerfOverlay() {
     if (perf_overlay)
-        perf_overlay->setVisible(ui->action_Show_Performance_Overlay->isChecked());
+        perf_overlay->SetOverlayActive(ui->action_Show_Performance_Overlay->isChecked());
 }
 
 void MainWindow::OnGameListRefresh() {
@@ -4211,6 +4343,15 @@ void MainWindow::OnTasStateChanged() {
 }
 
 void MainWindow::UpdateStatusBar() {
+    const auto status_t0 = std::chrono::steady_clock::now();
+    SCOPE_EXIT {
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - status_t0)
+                .count();
+        if (elapsed_ms >= 10.0) {
+            LOG_WARNING(Frontend, "UpdateStatusBar took {:.2f} ms", elapsed_ms);
+        }
+    };
     const auto npu_failure=QString::fromStdString(Settings::LsfgRuntime::Failure());
     const auto old_failure=statusBar()->property("npuFailure").toString();
     if(npu_failure!=old_failure){
@@ -4218,58 +4359,100 @@ void MainWindow::UpdateStatusBar() {
         if(npu_failure.isEmpty()){if(!old_failure.isEmpty())statusBar()->clearMessage();}
         else statusBar()->showMessage(tr("LSFG unavailable; displaying original frames: %1").arg(npu_failure));
     }
-    if (QtCommon::emu_thread == nullptr || !QtCommon::system->IsPoweredOn()) {
+    if (QtCommon::emu_thread == nullptr || stopping_async || shutting_down_sync ||
+        QtCommon::system->IsShuttingDown() || !QtCommon::system->IsPoweredOn()) {
         status_bar_update_timer.stop();
         return;
     }
 
     if (Settings::values.tas_enable)
         tas_label->setText(GetTasStateDescription());
-    else
+    else if (!tas_label->text().isEmpty())
         tas_label->clear();
 
     auto results = QtCommon::system->GetAndResetPerfStats();
     auto& shader_notify = QtCommon::system->GPU().ShaderNotify();
     const int shaders_building = shader_notify.ShadersBuilding();
 
-    if (perf_overlay && perf_overlay->isVisible()) {
+    if (perf_overlay && perf_overlay->IsOverlayActive()) {
         perf_overlay->UpdateRendererStats(QtCommon::system->GPU().Renderer().GetPerformanceStats());
     }
     emit statsUpdated(results, shader_notify);
 
-    if (shaders_building > 0) {
-        shader_building_label->setText(tr("Building: %n shader(s)", "", shaders_building));
-        shader_building_label->setVisible(true);
-    } else {
-        shader_building_label->setVisible(false);
+    if (!statusBar() || !statusBar()->isVisible()) {
+        return;
     }
+
+    const auto set_text_if_changed = [](QLabel* label, const QString& text) {
+        if (label->text() != text) {
+            label->setText(text);
+        }
+    };
+    const auto set_visible_if_changed = [](QWidget* widget, bool visible) {
+        if (widget->isVisibleTo(widget->parentWidget()) != visible) {
+            widget->setVisible(visible);
+        }
+    };
 
     const auto res_info = Settings::values.resolution_info;
     const auto res_scale = res_info.up_factor;
-    res_scale_label->setText(
+    set_text_if_changed(
+        res_scale_label,
         tr("Scale: %1x", "%1 is the resolution scaling factor").arg(res_scale));
 
-    if (Settings::values.use_speed_limit.GetValue()) {
-        emu_speed_label->setText(tr("Speed: %1% / %2%")
-                                     .arg(results.emulation_speed * 100.0, 0, 'f', 0)
-                                     .arg(Settings::SpeedLimit()));
+    // In windowed mode on Windows 11 + Turnip WDDM, repainting MainWindow's statusBar()
+    // invalidates the parent HWND of the Vulkan child surface and stalls vkQueuePresentKHR
+    // for 80-95 ms (4-6 VBlanks). While LSFG is active, keep statusBar() static so MainWindow
+    // never repaints during gameplay (live stats are drawn in-frame by Vulkan PerformanceOverlay;
+    // set DM_LSFG_STATUSBAR_LIVE=1 to force live statusBar updates).
+    const bool lsfg_live = Settings::values.frame_gen.GetValue() &&
+                           !Settings::LsfgRuntime::paused.load(std::memory_order_relaxed);
+    static const bool lsfg_statusbar_live = [] {
+        const char* e = std::getenv("DM_LSFG_STATUSBAR_LIVE");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (lsfg_live && !lsfg_statusbar_live) {
+        set_visible_if_changed(shader_building_label, false);
+        set_visible_if_changed(emu_speed_label, false);
+        set_visible_if_changed(emu_frametime_label, false);
+        set_text_if_changed(game_fps_label, tr("LSFG Active"));
+        set_visible_if_changed(game_fps_label, true);
+        set_visible_if_changed(res_scale_label, true);
+        set_visible_if_changed(firmware_label, false);
+        return;
+    }
+
+    if (shaders_building > 0) {
+        set_text_if_changed(shader_building_label,
+                            tr("Building: %n shader(s)", "", shaders_building));
+        set_visible_if_changed(shader_building_label, true);
     } else {
-        emu_speed_label->setText(tr("Speed: %1%").arg(results.emulation_speed * 100.0, 0, 'f', 0));
+        set_visible_if_changed(shader_building_label, false);
+    }
+
+    if (Settings::values.use_speed_limit.GetValue()) {
+        set_text_if_changed(emu_speed_label,
+                            tr("Speed: %1% / %2%")
+                                .arg(results.emulation_speed * 100.0, 0, 'f', 0)
+                                .arg(Settings::SpeedLimit()));
+    } else {
+        set_text_if_changed(emu_speed_label,
+                            tr("Speed: %1%").arg(results.emulation_speed * 100.0, 0, 'f', 0));
     }
 
     QString fpsText = tr("Game: %1 FPS").arg(std::round(results.average_game_fps), 0, 'f', 0);
     if (!m_fpsSuffix.isEmpty())
         fpsText = fpsText % QStringLiteral(" (%1)").arg(m_fpsSuffix);
 
-    game_fps_label->setText(fpsText);
+    set_text_if_changed(game_fps_label, fpsText);
+    set_text_if_changed(emu_frametime_label,
+                        tr("Frame: %1 ms").arg(results.frametime * 1000.0, 0, 'f', 2));
 
-    emu_frametime_label->setText(tr("Frame: %1 ms").arg(results.frametime * 1000.0, 0, 'f', 2));
-
-    res_scale_label->setVisible(true);
-    emu_speed_label->setVisible(!Settings::values.use_multi_core.GetValue());
-    game_fps_label->setVisible(true);
-    emu_frametime_label->setVisible(true);
-    firmware_label->setVisible(false);
+    set_visible_if_changed(res_scale_label, true);
+    set_visible_if_changed(emu_speed_label, !Settings::values.use_multi_core.GetValue());
+    set_visible_if_changed(game_fps_label, true);
+    set_visible_if_changed(emu_frametime_label, true);
+    set_visible_if_changed(firmware_label, false);
 }
 
 void MainWindow::UpdateGPUAccuracyButton() {
@@ -4295,6 +4478,9 @@ void MainWindow::UpdateAPIText() {
         ConfigurationShared::renderer_backend_texts_map.find(api)->second;
     renderer_status_button->setText(renderer_status_text.toUpper());
     renderer_status_button->setToolTip({});
+    if (perf_overlay) {
+        perf_overlay->SetDriverText({});
+    }
     if (api != Settings::RendererBackend::Vulkan || !emulation_running) {
         return;
     }
@@ -4306,6 +4492,9 @@ void MainWindow::UpdateAPIText() {
     const auto effective = QString::fromStdString(status.effective);
     const auto driver = QString::fromStdString(status.driver);
     renderer_status_button->setText(tr("Vulkan · %1 · %2").arg(effective, driver));
+    if (perf_overlay) {
+        perf_overlay->SetDriverText(QStringLiteral("%1 \u00B7 %2").arg(effective, driver));
+    }
     auto details = tr("Requested Vulkan backend: %1\nApplied Vulkan backend: %2")
                        .arg(requested, effective);
     if (!status.fallback_reason.empty()) {
@@ -4370,7 +4559,7 @@ void MainWindow::UpdateUISettings() {
 }
 
 void MainWindow::UpdateInputDrivers() {
-    if (!input_subsystem)
+    if (!input_subsystem || shutting_down_sync || closing_main_window)
         return;
     input_subsystem->PumpEvents();
 }
@@ -4385,12 +4574,16 @@ void MainWindow::HideMouseCursor() {
 }
 
 void MainWindow::ShowMouseCursor() {
-    render_window->unsetCursor();
+    render_window->SetCursorHidden(false);
     if (QtCommon::emu_thread != nullptr && UISettings::values.hide_mouse)
         mouse_hide_timer.start();
 }
 
 void MainWindow::OnMouseActivity() {
+    if (QtCommon::system->HIDCore().IsNmouseInUse()) {
+        render_window->SetCursorHidden(true);
+        return;
+    }
     if (!Settings::values.mouse_panning) {
         ShowMouseCursor();
     }
@@ -4580,10 +4773,23 @@ bool MainWindow::ConfirmClose() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (closing_main_window) {
+        event->ignore();
+        return;
+    }
+    if (shutting_down_sync) {
+        event->ignore();
+        QTimer::singleShot(0, this, &QWidget::close);
+        return;
+    }
     if (!ConfirmClose()) {
         event->ignore();
         return;
     }
+
+    closing_main_window = true;
+    update_input_timer.stop();
+    status_bar_update_timer.stop();
 
     UpdateUISettings();
     game_list->SaveInterfaceLayout();

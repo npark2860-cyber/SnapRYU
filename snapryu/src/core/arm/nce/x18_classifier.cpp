@@ -49,8 +49,7 @@ constexpr u32 X18 = 18;
 [[nodiscard]] bool KnownDecoderDisabledAtomicTouchesX18(u32 instruction) {
     // These masks come directly from the decoder-disabled ARMv8.1 patterns in tools/gendynarm.cpp.
     // Keep this list bounded to the families explicitly deferred to IMP-007.
-    const bool casp = (instruction & 0xBFA07C00u) == 0x08207C00u;
-    if (casp) {
+    if (IsCaspInstruction(instruction)) {
         return IsX18(GetRn(instruction)) || PairTouchesX18(GetRs(instruction)) ||
                PairTouchesX18(GetRt(instruction));
     }

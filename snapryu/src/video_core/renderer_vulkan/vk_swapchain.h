@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 
 #include "common/common_types.h"
@@ -35,6 +36,10 @@ public:
         VkSurfaceKHR_T* surface,
         u32 width,
         u32 height);
+
+    void NotifyShutdown() {
+        shutting_down.store(true, std::memory_order_release);
+    }
 
     /// Acquires the next image in the swapchain, waits as needed.
     bool AcquireNextImage();
@@ -110,6 +115,10 @@ public:
         return extent;
     }
 
+    VkPresentModeKHR GetPresentMode() const {
+        return present_mode;
+    }
+
 private:
     void CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities);
     void CreateSemaphores();
@@ -148,6 +157,7 @@ private:
 
     bool is_outdated{};
     bool is_suboptimal{};
+    std::atomic<bool> shutting_down{};
 };
 
 } // namespace Vulkan

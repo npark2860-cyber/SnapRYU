@@ -94,7 +94,10 @@ size_t KSystemControl::Init::GetIntendedMemorySize() {
     case Smc::MemorySize_10GB:
         return 10_GiB;
     case Smc::MemorySize_12GB:
-        return 12_GiB;
+        // Switch 2 only: room for the graphics server's own memory (Nx2GraphicsServerMemorySize).
+        return 12_GiB + (Settings::CurrentProgramIsSwitch2()
+                             ? KSystemControl::Nx2GraphicsServerMemorySize
+                             : 0);
     }
 }
 
@@ -110,6 +113,31 @@ KPhysicalAddress KSystemControl::Init::GetKernelPhysicalBaseAddress(KPhysicalAdd
 
 bool KSystemControl::Init::ShouldIncreaseThreadResourceLimit() {
     return true;
+}
+
+namespace {
+u64 g_application_program_id{};
+
+// The Duskbloods network test's CSMemory heap "M" asks for more than the 12 GB arrangement
+// leaves (playDB-CNT issue 2). playDB-CNT measured the growth it needs, 1152 MiB, and the
+// game also asks for remote memory (InfoType 31), which the application pool backs.
+constexpr u64 DuskbloodsNetworkTestProgramId = 0x0400D1D02399A000ULL;
+constexpr size_t DuskbloodsPoolGrowth = 1152_MiB;
+constexpr size_t DuskbloodsRemoteMemorySize = 512_MiB;
+} // Anonymous namespace
+
+void KSystemControl::SetApplicationProgramId(u64 program_id) {
+    g_application_program_id = program_id;
+}
+
+size_t KSystemControl::DedicatedNx2AddressRegionSize() {
+    // BF2 (Xenoblade Chronicles 2 S2E) requests a 60 GiB arena in addition to SDK address reservations.
+    return g_application_program_id == 0x0400E95004038001ULL ? 64_GiB : 0;
+}
+
+size_t KSystemControl::Nx2RemoteMemorySize() {
+    return g_application_program_id == DuskbloodsNetworkTestProgramId ? DuskbloodsRemoteMemorySize
+                                                                      : 0;
 }
 
 std::size_t KSystemControl::Init::GetApplicationPoolSize() {
@@ -138,7 +166,14 @@ std::size_t KSystemControl::Init::GetApplicationPoolSize() {
     }();
 
     // Return (possibly) adjusted size.
-    return base_pool_size;
+    return base_pool_size + GetApplicationPoolGrowth();
+}
+
+std::size_t KSystemControl::Init::GetApplicationPoolGrowth() {
+    if (g_application_program_id != DuskbloodsNetworkTestProgramId) {
+        return 0;
+    }
+    return DuskbloodsPoolGrowth + KSystemControl::Nx2RemoteMemorySize();
 }
 
 size_t KSystemControl::Init::GetAppletPoolSize() {

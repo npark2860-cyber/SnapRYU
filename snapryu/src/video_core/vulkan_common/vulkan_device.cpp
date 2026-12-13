@@ -9,6 +9,7 @@
 #include <bitset>
 #include <chrono>
 #include <cstdlib>
+#include <array>   // bak131
 #include <optional>
 #include <thread>
 #include <ankerl/unordered_dense.h>
@@ -18,6 +19,7 @@
 #include <fmt/format.h>
 
 #include "common/assert.h"
+#include "common/env.h"
 #include "common/literals.h"
 #include <ranges>
 #include "common/settings.h"
@@ -28,6 +30,10 @@
 #include "video_core/vulkan_common/vulkan_capability_snapshot.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
+#if defined(SNAPRYU_NVN_HOST)
+#include "core/nvn/nvn_layer.h"
+#include "video_core/vulkan_common/nvn_memory_coordinator.h"
+#endif
 
 #if defined(__ANDROID__) && defined(ARCHITECTURE_arm64)
 #include <adrenotools/bcenabler.h>
@@ -39,8 +45,7 @@ namespace Vulkan {
 namespace {
 // Diagnostic switches for GPU rendering-artifact bisection (e.g. Adreno on Windows).
 [[nodiscard]] bool GpuDebugEnv(const char* name) {
-    const char* const value = std::getenv(name);
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
+    return Common::EnvBool(name, false);
 }
 
 std::vector<DiagnosticValue> CollectOutputDiagnostics() {
@@ -71,9 +76,11 @@ std::vector<DiagnosticValue> CollectOutputDiagnostics() {
         "EDEN_SPV_NO_GLOBAL_EMU",
         "EDEN_INVARIANT_POSITION",
         "EDEN_SHADER_BISECT",
+#if SNAPRYU_DIAGNOSTICS
         "EDEN_DEPTH_EQUAL_RELAX",
         "EDEN_NO_DEPTH_COMPARE_TWIN",
         "EDEN_DROP_DEPTH_COMPARE",
+#endif
         "EDEN_KEEP_MINMAX",
         "EDEN_GPU_GUEST_CONDITIONAL",
         "EDEN_GPU_COND_SYNC_TARGETED",
@@ -86,6 +93,10 @@ std::vector<DiagnosticValue> CollectOutputDiagnostics() {
     };
     for (const char* name : names) {
         if (const char* value = std::getenv(name)) {
+            // TU_DEBUG=bos alone: Turnip's buffer-object statistics (TU_DEBUG_BOS_FILE), which change no output
+            if (name == names[0] && value[0] == 'b' && value[1] == 'o' && value[2] == 's' && value[3] == '\0') {
+                continue;
+            }
             result.push_back({name, value});
         }
     }
@@ -528,6 +539,10 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                const vk::InstanceDispatch& dld_)
     : instance{instance_}, dld{dld_}, physical{physical_},
     format_properties(GetFormatProperties(physical)) {
+#if defined(SNAPRYU_NVN_HOST)
+    // The renderer's device (it has a surface) on a boot that takes the NVN path (nce_gpu_path)
+    nvn_host_device = surface != VkSurfaceKHR{} && Core::NvnLayer::Wanted();
+#endif
     // Get suitability and device properties.
     const bool is_suitable = GetSuitability(surface != VkSurfaceKHR{});
 
@@ -907,14 +922,67 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                                       fmt::format("{:#x}", diagnostics_nv.flags)});
     }
 
+    if (nvn_host_device) {
+        // NVN host layer: zero-copy memory pools (gfx_vk_core.c pool_zero_copy). Loaded after the snapshots above: it
+        // changes no shader output, so the policy digest stays the Maxwell path's (shared pipeline cache)
+        if (supported_extensions.contains(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+            loaded_extensions.insert(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        }
+        LOG_INFO(Render_Vulkan,
+                 "NVN host device: dynamic rendering {}, imageless framebuffers {}, external memory host {}",
+                 nvn_dynamic_rendering.dynamicRendering != VK_FALSE,
+                 nvn_imageless_framebuffer.imagelessFramebuffer != VK_FALSE,
+                 loaded_extensions.contains(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME));
+    }
+
+    const bool has_bary_khr =
+        supported_extensions.contains(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    const bool has_bary_nv =
+        !has_bary_khr &&
+        supported_extensions.contains(VK_NV_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    if (has_bary_khr || has_bary_nv) {
+        fragment_shader_barycentric = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
+            .pNext = nullptr,
+        };
+        VkPhysicalDeviceFeatures2 bary_support{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &fragment_shader_barycentric,
+        };
+        physical.GetFeatures2(bary_support);
+        if (fragment_shader_barycentric.fragmentShaderBarycentric != VK_FALSE) {
+            loaded_extensions.insert(has_bary_khr
+                                         ? VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME
+                                         : VK_NV_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+            fragment_shader_barycentric.pNext = const_cast<void*>(first_next);
+            first_next = &fragment_shader_barycentric;
+            has_fragment_shader_barycentric = true;
+            has_nv_fragment_shader_barycentric_only = has_bary_nv;
+        }
+    }
+
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
 
     graphics_queue = logical.GetQueue(graphics_family);
     present_queue = logical.GetQueue(present_family);
+    if (lsfg_queue_wanted) {   // bak131
+        dld.vkGetDeviceQueue(*logical, graphics_family, 1, &lsfg_queue);
+    }
+    LOG_INFO(Render_Vulkan, "bak131: LSFG queue {}", lsfg_queue ? "graphics family queue 1 (its own GPU context; DM_LSFG_QUEUE2=0 shares queue 0)"
+                                                    : "none: LSFG shares the main graphics queue (one queue in the family, or DM_LSFG_QUEUE2=0)");
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr = dld.vkGetInstanceProcAddr;
     functions.vkGetDeviceProcAddr = dld.vkGetDeviceProcAddr;
+
+#if defined(SNAPRYU_NVN_HOST)
+    if (nvn_host_device && Settings::CurrentProgramIsSwitch2() && NvnMemoryCoordinator::Enabled()) {
+        nvn_memory = NvnMemoryCoordinator::Create(physical, *logical,
+            dld.vkGetPhysicalDeviceMemoryProperties2, dld.vkAllocateMemory,
+            dld.vkFreeMemory, extensions.memory_budget);
+        if (nvn_memory) nvn_memory->ConfigureVma(functions);
+    }
+#endif
 
     VmaAllocatorCreateFlags flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT;
     if (extensions.memory_budget) {
@@ -1043,6 +1111,9 @@ DeviceCapabilitySnapshot Device::CaptureCapabilities(bool output) const {
 Device::~Device() {
     ShutdownGPULogging();
     vmaDestroyAllocator(allocator);
+    // Native bridge readers detached in RendererVulkan. VMA frees are now done;
+    // stop the sampler/dispatch adapter before logical device destruction.
+    nvn_memory.reset();
 }
 
 VkFormat Device::GetSupportedFormat(VkFormat wanted_format, VkFormatFeatureFlags wanted_usage,
@@ -1333,6 +1404,20 @@ bool Device::GetSuitability(bool requires_swapchain) {
 
 #undef EXT_FEATURE
 #undef FEATURE
+
+    // NVN host layer (NVN_HOST_BRIDGE.md 4.3): it begins its passes with dynamic rendering, else with imageless
+    // framebuffers. Both are core here (1.3, 1.2), so no extension is loaded for them; the capability snapshots skip
+    // both structures (CaptureFeatureChain), so the policy digest is unchanged.
+    if (nvn_host_device) {
+        if (instance_version >= VK_API_VERSION_1_2) {
+            nvn_imageless_framebuffer.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES;
+            SetNext(next, nvn_imageless_framebuffer);
+        }
+        if (instance_version >= VK_API_VERSION_1_3) {
+            nvn_dynamic_rendering.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+            SetNext(next, nvn_dynamic_rendering);
+        }
+    }
 
     // Perform the feature test.
     physical.GetFeatures2(features2);
@@ -1655,6 +1740,19 @@ void Device::RemoveUnsuitableExtensions() {
     RemoveExtensionFeatureIfUnsuitable(extensions.shader_atomic_int64, features.shader_atomic_int64,
                                        VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME);
 
+    // VK_EXT_shader_atomic_float: native float atomic add (RED/ATOM .ADD.F32).
+    extensions.shader_atomic_float = features.shader_atomic_float.shaderBufferFloat32AtomicAdd;
+    features.shader_atomic_float.shaderBufferFloat64Atomics = VK_FALSE;
+    features.shader_atomic_float.shaderBufferFloat64AtomicAdd = VK_FALSE;
+    features.shader_atomic_float.shaderSharedFloat64Atomics = VK_FALSE;
+    features.shader_atomic_float.shaderSharedFloat64AtomicAdd = VK_FALSE;
+    features.shader_atomic_float.shaderImageFloat32Atomics = VK_FALSE;
+    features.shader_atomic_float.shaderImageFloat32AtomicAdd = VK_FALSE;
+    features.shader_atomic_float.sparseImageFloat32Atomics = VK_FALSE;
+    features.shader_atomic_float.sparseImageFloat32AtomicAdd = VK_FALSE;
+    RemoveExtensionFeatureIfUnsuitable(extensions.shader_atomic_float, features.shader_atomic_float,
+                                       VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+
     // VK_EXT_shader_demote_to_helper_invocation
     extensions.shader_demote_to_helper_invocation =
         features.shader_demote_to_helper_invocation.shaderDemoteToHelperInvocation;
@@ -1684,6 +1782,15 @@ void Device::RemoveUnsuitableExtensions() {
     RemoveExtensionFeatureIfUnsuitable(extensions.vertex_input_dynamic_state,
                                        features.vertex_input_dynamic_state,
                                        VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+
+    // VK_EXT_mesh_shader (Lichii 02504aeb): Switch 2 titles draw some geometry with task and
+    // mesh programs. Only the two stages are used; multiview, shading rate and queries are off.
+    features.mesh_shader.multiviewMeshShader = VK_FALSE;
+    features.mesh_shader.primitiveFragmentShadingRateMeshShader = VK_FALSE;
+    features.mesh_shader.meshShaderQueries = VK_FALSE;
+    extensions.mesh_shader = features.mesh_shader.taskShader && features.mesh_shader.meshShader;
+    RemoveExtensionFeatureIfUnsuitable(extensions.mesh_shader, features.mesh_shader,
+                                       VK_EXT_MESH_SHADER_EXTENSION_NAME);
 
     // VK_KHR_pipeline_executable_properties
     if (Settings::values.renderer_shader_feedback.GetValue()) {
@@ -1745,6 +1852,11 @@ void Device::RemoveUnsuitableExtensions() {
     extensions.synchronization2 = features.synchronization2.synchronization2;
     RemoveExtensionFeatureIfUnsuitable(extensions.synchronization2, features.synchronization2,
                                        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+
+    // VK_KHR_cooperative_matrix
+    extensions.cooperative_matrix = features.cooperative_matrix.cooperativeMatrix;
+    RemoveExtensionFeatureIfUnsuitable(extensions.cooperative_matrix, features.cooperative_matrix,
+                                       VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 }
 
 void Device::SetupFamilies(VkSurfaceKHR surface) {
@@ -1776,6 +1888,8 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
     }
     if (graphics) {
         graphics_family = *graphics;
+        graphics_family_sparse_binding =
+            (queue_family_properties[*graphics].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
     }
     if (present) {
         present_family = *present;
@@ -1812,6 +1926,18 @@ u64 Device::GetDeviceMemoryUsage() const {
     u64 result{};
     for (const size_t heap : valid_heap_memory) {
         result += budget.heapUsage[heap];
+    }
+    return result;
+}
+
+u64 Device::GetDeviceMemoryBudget() const {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    budget.pNext = nullptr;
+    physical.GetMemoryProperties(&budget);
+    u64 result{};
+    for (const size_t heap : valid_heap_memory) {
+        result += budget.heapBudget[heap];
     }
     return result;
 }
@@ -1882,6 +2008,14 @@ void Device::CollectToolingInfo() {
 
 std::vector<VkDeviceQueueCreateInfo> Device::GetDeviceQueueCreateInfos() const {
     static constexpr float QUEUE_PRIORITY = 1.0f;
+    // bak131 (12-07): the graphics family gets a second queue for LSFG when it has one (Turnip WDDM: 2, each its own D3DKMT context),
+    // so frame generation no longer runs in line on the queue the game and the compositor use. DM_LSFG_QUEUE2=0 keeps one queue.
+    static constexpr std::array<float, 2> QUEUE_PRIORITIES{1.0f, 1.0f};
+    const char* const q2_env = std::getenv("DM_LSFG_QUEUE2");
+    const bool q2_allowed = !(q2_env && *q2_env == '0');
+    const auto family_props = physical.GetQueueFamilyProperties();
+    const bool q2 = q2_allowed && graphics_family < family_props.size() && family_props[graphics_family].queueCount >= 2;
+    const_cast<Device*>(this)->lsfg_queue_wanted = q2;
 
     ankerl::unordered_dense::set<u32> unique_queue_families{graphics_family, present_family};
     std::vector<VkDeviceQueueCreateInfo> queue_cis;
@@ -1897,6 +2031,10 @@ std::vector<VkDeviceQueueCreateInfo> Device::GetDeviceQueueCreateInfos() const {
             .pQueuePriorities = nullptr,
         });
         ci.pQueuePriorities = &QUEUE_PRIORITY;
+        if (q2 && queue_family == graphics_family) {   // bak131
+            ci.queueCount = 2;
+            ci.pQueuePriorities = QUEUE_PRIORITIES.data();
+        }
     }
 
     return queue_cis;

@@ -1,7 +1,6 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <numeric>
@@ -329,6 +328,22 @@ void IREmitter::SetPatch(Patch patch, const F32& value) {
     Inst(Opcode::SetPatch, patch, value);
 }
 
+U32 IREmitter::IsbeRead(const U32& address) {
+    return Inst<U32>(Opcode::IsbeRead, address);
+}
+
+void IREmitter::IsbeWriteAttribute(const U32& address, const U32& value) {
+    Inst(Opcode::IsbeWriteAttribute, address, value);
+}
+
+void IREmitter::IsbeWriteMapU8(const U32& address, const U32& value) {
+    Inst(Opcode::IsbeWriteMapU8, address, value);
+}
+
+void IREmitter::IsbeWriteMapU32(const U32& address, const U32& value) {
+    Inst(Opcode::IsbeWriteMapU32, address, value);
+}
+
 void IREmitter::SetFragColor(u32 index, u32 component, const F32& value) {
     Inst(Opcode::SetFragColor, Imm32(index), Imm32(component), value);
 }
@@ -413,32 +428,32 @@ U32 IREmitter::LaneId() {
     return Inst<U32>(Opcode::LaneId);
 }
 
-U32 IREmitter::LoadGlobalU8(const U64& address) {
-    return Inst<U32>(Opcode::LoadGlobalU8, address);
+U32 IREmitter::LoadGlobalU8(const U64& address, bool coherent) {
+    return Inst<U32>(Opcode::LoadGlobalU8, Flags{coherent}, address);
 }
 
-U32 IREmitter::LoadGlobalS8(const U64& address) {
-    return Inst<U32>(Opcode::LoadGlobalS8, address);
+U32 IREmitter::LoadGlobalS8(const U64& address, bool coherent) {
+    return Inst<U32>(Opcode::LoadGlobalS8, Flags{coherent}, address);
 }
 
-U32 IREmitter::LoadGlobalU16(const U64& address) {
-    return Inst<U32>(Opcode::LoadGlobalU16, address);
+U32 IREmitter::LoadGlobalU16(const U64& address, bool coherent) {
+    return Inst<U32>(Opcode::LoadGlobalU16, Flags{coherent}, address);
 }
 
-U32 IREmitter::LoadGlobalS16(const U64& address) {
-    return Inst<U32>(Opcode::LoadGlobalS16, address);
+U32 IREmitter::LoadGlobalS16(const U64& address, bool coherent) {
+    return Inst<U32>(Opcode::LoadGlobalS16, Flags{coherent}, address);
 }
 
-U32 IREmitter::LoadGlobal32(const U64& address) {
-    return Inst<U32>(Opcode::LoadGlobal32, address);
+U32 IREmitter::LoadGlobal32(const U64& address, bool coherent) {
+    return Inst<U32>(Opcode::LoadGlobal32, Flags{coherent}, address);
 }
 
-Value IREmitter::LoadGlobal64(const U64& address) {
-    return Inst<Value>(Opcode::LoadGlobal64, address);
+Value IREmitter::LoadGlobal64(const U64& address, bool coherent) {
+    return Inst<Value>(Opcode::LoadGlobal64, Flags{coherent}, address);
 }
 
-Value IREmitter::LoadGlobal128(const U64& address) {
-    return Inst<Value>(Opcode::LoadGlobal128, address);
+Value IREmitter::LoadGlobal128(const U64& address, bool coherent) {
+    return Inst<Value>(Opcode::LoadGlobal128, Flags{coherent}, address);
 }
 
 void IREmitter::WriteGlobalU8(const U64& address, const U32& value) {
@@ -553,6 +568,16 @@ F16F32F64 IREmitter::FPAdd(const F16F32F64& a, const F16F32F64& b, FpControl con
     default:
         ThrowInvalidType(a.Type());
     }
+}
+
+Value IREmitter::TensorMulAdd(const Value& a, const Value& b, const Value& c, u32 depth) {
+    if (a.Type() != Type::U32x4 || b.Type() != Type::U32x2 || c.Type() != Type::U32x2 ||
+        (depth != 8 && depth != 16)) {
+        throw InvalidArgument("Invalid software matrix operands");
+    }
+    const Value result = Inst(Opcode::TensorMulAdd, a, b, c);
+    result.Inst()->SetFlags<u32>(depth);
+    return result;
 }
 
 Value IREmitter::CompositeConstruct(const Value& e1, const Value& e2) {
@@ -851,6 +876,10 @@ F32 IREmitter::FPSin(const F32& value) {
 
 F32 IREmitter::FPExp2(const F32& value) {
     return Inst<F32>(Opcode::FPExp2, value);
+}
+
+F32 IREmitter::FPTanh(const F32& value) {
+    return Inst<F32>(Opcode::FPTanh, value);
 }
 
 F32 IREmitter::FPLog2(const F32& value) {
@@ -1528,6 +1557,12 @@ U32U64 IREmitter::GlobalAtomicExchange(const U64& pointer_offset, const U32U64& 
     }
 }
 
+/// Stores value at the address if the word there equals comparator; returns the old word.
+U32 IREmitter::GlobalAtomicCompareExchange(const U64& pointer_offset, const U32& comparator,
+                                           const U32& value) {
+    return Inst<U32>(Opcode::GlobalAtomicCompareExchange32, pointer_offset, comparator, value);
+}
+
 F32 IREmitter::GlobalAtomicF32Add(const U64& pointer_offset, const Value& value,
                                   const FpControl control) {
     return Inst<F32>(Opcode::GlobalAtomicAddF32, Flags{control}, pointer_offset, value);
@@ -2098,6 +2133,14 @@ U32 IREmitter::ShuffleDown(const IR::U32& value, const IR::U32& index, const IR:
 U32 IREmitter::ShuffleButterfly(const IR::U32& value, const IR::U32& index, const IR::U32& clamp,
                                 const IR::U32& seg_mask) {
     return Inst<U32>(Opcode::ShuffleButterfly, value, index, clamp, seg_mask);
+}
+
+U32 IREmitter::QuadBroadcast(const IR::U32& value, const IR::U32& lane) {
+    return Inst<U32>(Opcode::QuadBroadcast, value, lane);
+}
+
+U32 IREmitter::QuadSwap(const IR::U32& value, const IR::U32& direction) {
+    return Inst<U32>(Opcode::QuadSwap, value, direction);
 }
 
 F32 IREmitter::FSwizzleAdd(const F32& a, const F32& b, const U32& swizzle, FpControl control) {

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "audio_core/audio_core.h"
@@ -39,6 +38,12 @@ void Manager::ReleaseSessionId(const size_t session_id) {
     free_session_id = (free_session_id + 1) % MaxInSessions;
     sessions[session_id].reset();
     applet_resource_user_ids[session_id] = 0;
+}
+
+Manager::~Manager() {
+    if (linked_to_manager) {
+        system.AudioCore().GetAudioManager().ClearManager(Event::Type::AudioInManager);
+    }
 }
 
 Result Manager::LinkToManager() {

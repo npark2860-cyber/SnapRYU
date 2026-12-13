@@ -43,7 +43,9 @@ constexpr VkDeviceSize MAX_STREAM_BUFFER_SIZE = 256_MiB;
 
 size_t GetStreamBufferSize(const Device& device) {
     if (!device.HasDebuggingToolAttached()) {
-        return MAX_STREAM_BUFFER_SIZE;
+        // An integrated GPU's device memory is system RAM shared with the guest: half the stream
+        // buffer (larger uploads take pool buffers anyway).
+        return device.IsIntegrated() ? MAX_STREAM_BUFFER_SIZE / 2 : MAX_STREAM_BUFFER_SIZE;
     }
 
     VkDeviceSize size{0};
@@ -142,10 +144,58 @@ void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
 void StagingBufferPool::TickFrame() {
     std::scoped_lock pool_lock{pool_mutex};
     current_delete_level = (current_delete_level + 1) % NUM_LEVELS;
+    ++frame_count;
 
     ReleaseCache(MemoryUsage::DeviceLocal);
     ReleaseCache(MemoryUsage::Upload);
     ReleaseCache(MemoryUsage::Download);
+
+    // The round robin above visits a level once every NUM_LEVELS frames. A 32 MiB or larger
+    // buffer kept that long holds memory a unified-memory GPU shares with the whole system
+    // (Mario Kart World kept 2 GiB of idle upload buffers while loading), so release those once
+    // they have been idle for a few frames.
+    for (StagingBuffersCache* const cache : {&device_local_cache, &upload_cache, &download_cache}) {
+        for (size_t log2 = LARGE_LEVEL; log2 < NUM_LEVELS; ++log2) {
+            auto& staging = (*cache)[log2];
+            auto& entries = staging.entries;
+            if (entries.empty()) {
+                continue;
+            }
+            const u64 idle_frames = log2 >= HUGE_LEVEL ? HUGE_IDLE_FRAMES : LARGE_IDLE_FRAMES;
+            const auto is_idle = [this, idle_frames](const StagingBuffer& entry) {
+                return !entry.deferred && entry.last_frame + idle_frames <= frame_count &&
+                       scheduler.IsFree(entry.tick);
+            };
+            entries.erase(std::remove_if(entries.begin(), entries.end(), is_idle), entries.end());
+            if (staging.delete_index >= entries.size()) {
+                staging.delete_index = 0;
+            }
+            if (staging.iterate_index > entries.size()) {
+                staging.iterate_index = 0;
+            }
+        }
+    }
+}
+
+VkDeviceSize StagingBufferPool::TrimFree() {
+    std::scoped_lock pool_lock{pool_mutex};
+    VkDeviceSize freed = 0;
+    for (StagingBuffersCache* const cache : {&device_local_cache, &upload_cache, &download_cache}) {
+        for (auto& staging : *cache) {
+            auto& entries = staging.entries;
+            const auto is_free = [this, &freed](const StagingBuffer& entry) {
+                if (entry.deferred || !scheduler.IsFree(entry.tick)) {
+                    return false;
+                }
+                freed += entry.size;
+                return true;
+            };
+            entries.erase(std::remove_if(entries.begin(), entries.end(), is_free), entries.end());
+            staging.delete_index = 0;
+            staging.iterate_index = 0;
+        }
+    }
+    return freed;
 }
 
 StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
@@ -205,8 +255,8 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
                                                                         bool deferred) {
     StagingBuffers& cache_level = GetCache(usage)[Common::Log2Ceil(size)];
 
-    const auto is_free = [this](const StagingBuffer& entry) {
-        return !entry.deferred && scheduler.IsFree(entry.tick);
+    const auto is_free = [this, size](const StagingBuffer& entry) {
+        return !entry.deferred && entry.size >= size && scheduler.IsFree(entry.tick);
     };
     auto& entries = cache_level.entries;
     const auto hint_it = entries.begin() + cache_level.iterate_index;
@@ -219,6 +269,7 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
     }
     cache_level.iterate_index = std::distance(entries.begin(), it) + 1;
     it->tick = deferred ? (std::numeric_limits<u64>::max)() : scheduler.CurrentTick();
+    it->last_frame = frame_count;
     ASSERT(!it->deferred);
     it->deferred = deferred;
     return it->Ref();
@@ -226,11 +277,16 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
 
 StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred) {
     auto const log2_size = Common::Log2Ceil<u32>(u32(size));
+    // Large buffers are sized in eighths of their level instead of the full power of two: a
+    // 341 MiB texture upload took a 512 MiB buffer. Reuse checks the entry size.
+    const VkDeviceSize buffer_size =
+        log2_size >= LARGE_LEVEL ? Common::AlignUp(u64{size}, u64{1} << (log2_size - 3))
+                                 : u64{1} << log2_size;
     VkBufferCreateInfo buffer_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
-        .size = 1ULL << log2_size,
+        .size = buffer_size,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
@@ -244,6 +300,8 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
     if (device.IsBufferDeviceAddressSupported()) {
         buffer_ci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
+    // An allocation that does not fit frees the idle staging buffers (TrimFree, installed as the
+    // allocator's out-of-memory handler by RasterizerVulkan) and is retried there.
     vk::Buffer buffer = memory_allocator.CreateBuffer(buffer_ci, usage);
     if (device.HasDebuggingToolAttached()) {
         ++buffer_index;
@@ -262,6 +320,8 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
         .log2_level = log2_size,
         .index = unique_ids++,
         .tick = deferred ? (std::numeric_limits<u64>::max)() : scheduler.CurrentTick(),
+        .size = buffer_size,
+        .last_frame = frame_count,
         .deferred = deferred,
     });
     return entry.Ref();

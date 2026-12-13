@@ -56,3 +56,20 @@ Only on the Adreno X1-85 (Surface Pro, Snapdragon X) with Windows on ARM.
 ## License
 
 Same as the files they change: Mesa's licenses (mostly MIT). See `docs/license.rst` in Mesa.
+
+## SnapRYU 2.0 (`snapryu-2.0-on-2f2d81c8.patch`)
+
+The Turnip driver bundled in SnapRYU 2.0 (`turnip\vulkan_freedreno.dll`,
+SHA-256 `4e30ae22db3f0ed46f0ac5aca8a5cb4d3c1bb2c93f968a1eeec65d2c6dabe3c6`, 13,682,176 bytes, ARM64 static CRT) is built on top of
+`https://github.com/npark2860-cyber/mesa_turnip` commit `2f2d81c8bba60d9e8cb7afb31a5b40e8c352abef`
+(strongtz/mesa WDDM + SnapRYU 0001-0007 base).
+
+`snapryu-2.0-on-2f2d81c8.patch` exports the SnapRYU 2.0 WDDM/Turnip/ir3/WSI changes on top of
+`2f2d81c8bba60d9e8cb7afb31a5b40e8c352abef`, including Windows WDDM sparse residency,
+`VK_EXT_external_memory_host`, `VK_KHR_shader_quad_control`, tessellation/mesh/ir3 fixes,
+and Win32 native tiled WSI updates.
+
+```bash
+git checkout 2f2d81c8bba60d9e8cb7afb31a5b40e8c352abef
+git apply snapryu-2.0-on-2f2d81c8.patch
+```

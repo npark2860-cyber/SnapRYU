@@ -270,6 +270,22 @@ struct FixedPipelineState {
         return !operator==(rhs);
     }
 
+    void NormalizeUnusedState() noexcept {
+        // Older Maxwell recipes stored the engine hint here. Neither shader
+        // translation nor Vulkan pipeline creation consumes it.
+        app_stage.Assign(Tegra::Engines::Maxwell3D::EngineHint::None);
+        if (!depth_enabled) {
+            depth_format.Assign(0);
+        }
+        // The fragment emitter returns before reading the reference for Always.
+        // Disabled alpha testing must not bake an animated, unused value into
+        // thousands of otherwise identical pipeline keys. Active tests retain
+        // the exact bits, including their NaN and signed-zero behavior.
+        if (alpha_test_func.Value() == PackComparisonOp(Maxwell::ComparisonOp::Always_GL)) {
+            alpha_test_ref = 0;
+        }
+    }
+
     size_t Size() const noexcept {
         if (xfb_enabled) {
             // When transform feedback is enabled, use the whole struct

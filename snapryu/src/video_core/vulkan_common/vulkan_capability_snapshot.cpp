@@ -320,6 +320,13 @@ void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDev
     out.values.push_back({"VkPhysicalDeviceDepthClipControlFeaturesEXT.depthClipControl", static_cast<u64>(value.depthClipControl)});
 }
 
+void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceShaderAtomicFloatFeaturesEXT& value) {
+    out.values.push_back({"VkPhysicalDeviceShaderAtomicFloatFeaturesEXT.shaderBufferFloat32Atomics", static_cast<u64>(value.shaderBufferFloat32Atomics)});
+    out.values.push_back({"VkPhysicalDeviceShaderAtomicFloatFeaturesEXT.shaderBufferFloat32AtomicAdd", static_cast<u64>(value.shaderBufferFloat32AtomicAdd)});
+    out.values.push_back({"VkPhysicalDeviceShaderAtomicFloatFeaturesEXT.shaderSharedFloat32Atomics", static_cast<u64>(value.shaderSharedFloat32Atomics)});
+    out.values.push_back({"VkPhysicalDeviceShaderAtomicFloatFeaturesEXT.shaderSharedFloat32AtomicAdd", static_cast<u64>(value.shaderSharedFloat32AtomicAdd)});
+}
+
 void AppendCapabilitySnapshot(DeviceCapabilitySnapshot& out, const VkPhysicalDeviceDescriptorBufferFeaturesEXT& value) {
     out.values.push_back({"VkPhysicalDeviceDescriptorBufferFeaturesEXT.descriptorBuffer", static_cast<u64>(value.descriptorBuffer)});
     out.values.push_back({"VkPhysicalDeviceDescriptorBufferFeaturesEXT.descriptorBufferCaptureReplay", static_cast<u64>(value.descriptorBufferCaptureReplay)});
@@ -622,6 +629,9 @@ DeviceCapabilitySnapshot CaptureFeatureChain(const VkPhysicalDeviceFeatures2& fe
             break;
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT:
             AppendCapabilitySnapshot(out, *reinterpret_cast<const VkPhysicalDeviceDepthClipControlFeaturesEXT*>(entry));
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT:
+            AppendCapabilitySnapshot(out, *reinterpret_cast<const VkPhysicalDeviceShaderAtomicFloatFeaturesEXT*>(entry));
             break;
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT:
             AppendCapabilitySnapshot(out, *reinterpret_cast<const VkPhysicalDeviceDescriptorBufferFeaturesEXT*>(entry));

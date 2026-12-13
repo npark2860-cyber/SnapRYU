@@ -42,11 +42,13 @@
 #include "core/arm/nce/windows_exception_context.h"
 #include "core/arm/nce/windows_nce_transition.h"
 #include "core/arm/nce/windows_nce_stats.h"
+#include "core/nvn/nvn_layer.h"
 #include "core/arm/nce/windows_nce_r2a_trace.h"
 #include "core/arm/nce/windows_patch_code_metadata.h"
 #include "core/arm/nce/windows_patch_recovery_metadata.h"
 #include "core/arm/nce/windows_x18_fallback_runner.h"
 #include "core/arm/nce/windows_x18_fallback_trap.h"
+#include "core/arm/nce/nx2_probe_trap.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "core/hardware_properties.h"
@@ -1307,6 +1309,35 @@ LONG CALLBACK WindowsNceVectoredExceptionHandler(PEXCEPTION_POINTERS exception) 
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    // NVN path, step 4 (NVN_HOST_BRIDGE.md 4.2): a write to a page the NVN layer write-protects to watch it, from any thread
+    // (guest code, the NVN gate's host code, an emulator thread). The layer marks the page written and makes it writable, and
+    // the write runs again at once, as in the native host's own fault handler: no trip through RunThread for these pages.
+    // Atomics and VirtualProtect only. With too little stack left (a guest stack) the usual path reaches Memory::InvalidateNCE,
+    // which asks the layer the same question
+    if (NCE::WindowsExceptionContext::GetAccessType(*exception->ExceptionRecord) ==
+        NCE::WindowsExceptionContext::AccessType::Write) {
+        const auto* const tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+        const u64 sp = exception->ContextRecord->Sp;
+        const u64 stack_limit = reinterpret_cast<u64>(tib->StackLimit);
+        constexpr u64 WatchedWriteStackHeadroom = 16 * 1024;
+        // s25: on a host thread's own stack the room is measured to the bottom of its reservation (GetCurrentThreadStackLimits), less a guard margin:
+        // TIB StackLimit is only as low as the thread has ever reached, so a thread with a shallow stack (the Vulkan completion thread copying a pool
+        // back into the game's memory) had less than the headroom above it and its write to a watched page went unhandled (run 30, 11-12). A guest
+        // stack (outside those limits) as before
+        ULONG_PTR stack_low = 0;
+        ULONG_PTR stack_high = 0;
+        GetCurrentThreadStackLimits(&stack_low, &stack_high);
+        constexpr u64 HostStackGuard = 64 * 1024;
+        const bool host_stack = sp > stack_low && sp <= stack_high;
+        const u64 room = host_stack ? (sp - stack_low > HostStackGuard ? sp - stack_low - HostStackGuard : 0)
+                                    : (sp > stack_limit ? sp - stack_limit : 0);
+        if (room >= WatchedWriteStackHeadroom &&
+            Core::NvnLayer::OnWatchedWrite(reinterpret_cast<u64>(
+                NCE::WindowsExceptionContext::GetFaultAddress(*exception->ExceptionRecord)))) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
     auto* const guest = NCE::WindowsExceptionContext::CurrentGuestContext();
     if (guest == nullptr || guest->parent == nullptr || guest->parent->m_running_thread == nullptr) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -2085,6 +2116,12 @@ HaltReason ArmNce::RunThread(Kernel::KThread* thread) {
                     const auto step =
                         m_windows_x18_runner->ExecuteDirect(thread, m_guest_ctx, instruction);
                     SNAPRYU_R2A(NCE::R2a::StorePhase(m_r2a_phase, NCE::R2a::Phase::HostReturn);)
+                    if (True(step.halt_reason & HaltReason::PrefetchAbort)) {
+                        m_guest_ctx.pc = faulting_pc;
+                        abort_site = "fault-fallback-exception";
+                        hr = step.halt_reason;
+                        break;
+                    }
                     if (step.completed) {
                         NCE::Stats::Add(NCE::Stats::FaultEmulated);
                         static std::atomic<u32> emulated_logged{};
@@ -2102,6 +2139,9 @@ HaltReason ArmNce::RunThread(Kernel::KThread* thread) {
                                         m_guest_ctx.cpu_registers[2], m_guest_ctx.sp,
                                         GetInteger(pt.GetCodeRegionStart()),
                                         GetInteger(pt.GetAliasRegionStart()));
+                        }
+                        if (NCE::Nx2Probe::g_state.enabled) [[unlikely]] {
+                            NCE::Nx2Probe::DumpRecent(thread->GetThreadId(), faulting_pc);
                         }
                         // The instruction retired (GuestContext::pc advanced). Honour any halt it
                         // raised instead of re-running or skipping it.
@@ -2158,6 +2198,10 @@ HaltReason ArmNce::RunThread(Kernel::KThread* thread) {
 
         const u64 stats_fallback_t0 = NCE::Stats::Now();
         SNAPRYU_R2A(NCE::R2a::StorePhase(m_r2a_phase, NCE::R2a::Phase::Fallback);)
+        if (NCE::Nx2Probe::g_state.enabled &&
+            static_cast<u64>(hr) == NCE::WindowsX18FallbackTrap::ReturnMarker) [[unlikely]] {
+            NCE::Nx2Probe::OnTrap(m_guest_ctx, thread->GetThreadId()); // SNAPRYU_NX2_PROBE
+        }
         const auto fallback = m_windows_x18_runner->Dispatch(
             static_cast<u64>(hr), thread, m_guest_ctx, process->GetPostHandlers(),
             private_stack_base,

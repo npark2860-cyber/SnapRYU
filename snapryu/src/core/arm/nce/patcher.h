@@ -51,6 +51,16 @@ using ModuleTextAddress = u64;
 using PatchTextAddress = u64;
 using EntryTrampolines = ankerl::unordered_dense::map<ModuleTextAddress, PatchTextAddress>;
 
+// NVN path (core/nvn/nvn_gate.cpp; SnapRYU_UT docs NVN_HOST_BRIDGE.md 4.1, design decision D-22): a function definition the first pass takes over.
+// Its first instruction becomes a branch to the patch section, which jumps on to target (LDR x16, literal; BR x16). The first instruction is
+// skipped by every other rewrite of the first pass. When it can run at another address, the patch section also gets the definition's
+// original start (that instruction, then a branch back to the next one), whose guest address RelocateAndCopy stores in *orig_out (else 0)
+struct EntryHook {
+    u32 text_offset; ///< the definition's first instruction, in bytes from the start of .text
+    u64 target;      ///< absolute address the patch section jumps to (an entry of the NVN gate block)
+    u64* orig_out;   ///< receives the guest address of the original start, or is left alone when there is none
+};
+
 class Patcher {
 public:
     void SetModuleID(const ModuleID& id) {
@@ -58,7 +68,8 @@ public:
     }
     explicit Patcher();
     ~Patcher();
-    bool PatchText(std::span<const u8> program_image, const Kernel::CodeSet::Segment& code);
+    bool PatchText(std::span<const u8> program_image, const Kernel::CodeSet::Segment& code,
+                   std::span<const EntryHook> hooks = {});
     bool RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::CodeSet::Segment& code, std::vector<u8>& program_image, EntryTrampolines* out_trampolines
 #if defined(_WIN32)
                          , WindowsPatchRecoveryTable* out_recovery = nullptr
@@ -167,6 +178,13 @@ private:
         std::vector<Relocation> m_write_module_pc_relocations{};
         std::vector<Relocation> m_write_module_pc_relocations_pre{};
         std::vector<ModuleTextAddress> m_exclusives{};
+        // EntryHook original starts: where each one is in its patch buffer, and where its guest address goes
+        struct HookStart {
+            ptrdiff_t patch_offset;
+            bool pre_buffer;
+            u64* out;
+        };
+        std::vector<HookStart> m_hook_starts{};
     };
 
     oaknut::VectorCodeGenerator c;

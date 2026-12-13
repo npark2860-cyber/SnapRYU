@@ -46,6 +46,7 @@ enum class FileType {
     NAX,
     KIP,
     DeconstructedRomDirectory,
+    NUP, ///< Switch 2 NUP (NX Package) container: loose ExeFS/RomFS trees, base + updates
 };
 
 /**
@@ -155,6 +156,8 @@ enum class ResultStatus : u16 {
     ErrorINITooManyKIPs,
     ErrorIntegrityVerificationNotImplemented,
     ErrorIntegrityVerificationFailed,
+    ErrorNUPBadFormat,
+    ErrorNUPNoBasePackage,
 };
 
 std::string GetResultStatusString(ResultStatus status);

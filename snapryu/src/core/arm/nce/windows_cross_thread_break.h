@@ -17,8 +17,10 @@
 #include <windows.h>
 
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/hang_diag.h"
 #include "common/logging.h"
+#include "common/steady_clock.h"
 #include "video_core/renderer_vulkan/vk_hang_watch.h"
 
 namespace Core::NCE {
@@ -234,10 +236,7 @@ inline SRWLOCK g_register_lock = SRWLOCK_INIT;
 
 [[nodiscard]] inline bool Enabled() noexcept {
 #if SNAPRYU_DIAGNOSTICS
-    static const bool enabled = [] {
-        const char* const value = std::getenv("EDEN_NCE_BREAK_RESCUE");
-        return value == nullptr || !(value[0] == '0' && value[1] == '\0');
-    }();
+    static const bool enabled = Common::EnvBool("EDEN_NCE_BREAK_RESCUE", true);
     return enabled;
 #else
     return true;
@@ -245,9 +244,7 @@ inline SRWLOCK g_register_lock = SRWLOCK_INIT;
 }
 
 [[nodiscard]] inline s64 SteadyNs() noexcept {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return Common::SteadyClockSignedNs();
 }
 
 struct Kick {

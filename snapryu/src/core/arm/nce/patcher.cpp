@@ -1,11 +1,19 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <numeric>
 #include <bit>
 #include <optional>
+#include <atomic>   // s39
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
 #include "common/cpu_features.h"
+#include "common/env.h"
+#include "common/logging.h"
 #include "common/alignment.h"
 #include "common/literals.h"
 #include "core/arm/nce/arm_nce.h"
@@ -35,6 +43,25 @@ using namespace oaknut::util;
 using NativeExecutionParameters = Kernel::KThread::NativeExecutionParameters;
 
 constexpr size_t MaxRelativeBranch = 128_MiB;
+
+// EntryHook (patcher.h): whether a definition's first instruction does the same at another address, so the patch section can hold the
+// definition's original start. Not PC-relative, not a branch, system instruction or exception, and no register field that may be x18 (the
+// Windows platform register): conservative, an immediate whose bits look like register 18 counts too
+[[nodiscard]] constexpr bool EntryHookCanMoveInstruction(u32 inst) noexcept {
+    if ((inst & 0x7C000000U) == 0x14000000U || (inst & 0xFF000010U) == 0x54000000U || // B, BL; B.cond
+        (inst & 0x7E000000U) == 0x34000000U || (inst & 0x7E000000U) == 0x36000000U || // CBZ, CBNZ; TBZ, TBNZ
+        (inst & 0x1F000000U) == 0x10000000U || (inst & 0x3B000000U) == 0x18000000U || // ADR, ADRP; LDR/LDRSW/PRFM literal
+        (inst & 0xFF000000U) == 0xD4000000U || (inst & 0xFFC00000U) == 0xD5000000U || // SVC, BRK, ...; MRS, MSR, hints, barriers
+        (inst & 0xFE000000U) == 0xD6000000U) {                                         // BR, BLR, RET, ...
+        return false;
+    }
+    for (const u32 shift : {0U, 5U, 10U, 16U}) {
+        if (((inst >> shift) & 0x1FU) == 18U) {
+            return false;
+        }
+    }
+    return true;
+}
 constexpr u32 ModuleCodeIndex = 0x24 / sizeof(u32);
 constexpr u32 NzcvMask = 0xF0000000U;
 
@@ -242,7 +269,8 @@ Patcher::Patcher() : c(m_patch_instructions), c_pre(m_patch_instructions_pre) {
 
 Patcher::~Patcher() = default;
 
-bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet::Segment& code) {
+bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet::Segment& code,
+                        std::span<const EntryHook> hooks) {
     // If we have patched modules but cannot reach the new module, then it needs its own patcher.
     const size_t image_size = program_image.size();
 
@@ -1016,6 +1044,35 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
             return next_offset;
         };
 
+        // NVN path: a definition taken over (EntryHook). The jump on to the gate entry, then (when it can move) the original start
+        if (!hooks.empty()) {
+            const u32 this_offset = i * static_cast<u32>(sizeof(u32));
+            const auto hook = std::ranges::find(hooks, this_offset, &EntryHook::text_offset);
+            if (hook != hooks.end()) {
+                bool pre_buffer = false;
+                const auto next_offset = AddRelocations(pre_buffer);
+                auto& cg = pre_buffer ? c_pre : c;
+                if ((cg.offset() & 7) != 0) {
+                    cg.NOP(); // the literal 8-byte aligned (patch sections start on a page)
+                }
+                oaknut::Label target;
+                cg.LDR(X16, target);
+                cg.BR(X16);
+                cg.l(target);
+                cg.dx(hook->target);
+                if (hook->orig_out != nullptr && EntryHookCanMoveInstruction(inst)) {
+                    curr_patch->m_hook_starts.push_back({cg.offset(), pre_buffer, hook->orig_out});
+                    cg.dw(inst);
+                    if (pre_buffer) {
+                        this->BranchToModulePre(next_offset);
+                    } else {
+                        this->BranchToModule(next_offset);
+                    }
+                }
+                continue;
+            }
+        }
+
         // SVC
         if (auto svc = SVC{inst}; svc.Verify()) {
             bool pre_buffer = false;
@@ -1077,8 +1134,9 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
         }
 #endif
 
-        // MRS Xn, CNTPCT_EL0
-        if (auto mrs = MRS{inst}; mrs.Verify() && mrs.GetSystemReg() == CntpctEl0) {
+        // Both guest counters advance at the frequency reported by guest CNTFRQ_EL0.
+        if (auto mrs = MRS{inst}; mrs.Verify() &&
+            (mrs.GetSystemReg() == CntpctEl0 || mrs.GetSystemReg() == CntvctEl0)) {
             bool pre_buffer = false;
             auto ret = AddRelocations(pre_buffer);
             if (pre_buffer) {
@@ -1150,9 +1208,17 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
             if (WindowsLseTouchesRegister(inst, GuestX18Register)) {
                 const auto plan = BuildWindowsX18LsePlan(inst);
                 if (!plan) {
-                    // Never allow a recognized LSE touching guest x18 to execute with physical
-                    // Windows x18 when a bounded non-conflicting rewrite cannot be constructed.
-                    return false;
+                    // No bounded rewrite exists (e.g. CASP with an odd register pair, which is
+                    // architecturally UNDEFINED and therefore inline data inside .text). Leave the
+                    // word untouched; returning false here would read as "out of branch range" and
+                    // cause nso.cpp's PatchText loop to retry forever.
+                    static u32 unplannable_x18_lse = 0;
+                    if (unplannable_x18_lse++ < 8) {
+                        LOG_WARNING(Core_ARM,
+                                    "NCE x18 LSE without a bounded rewrite at text+{:#x} ({:#010x}): left as data",
+                                    i * sizeof(u32), inst);
+                    }
+                    continue;
                 }
 
                 bool pre_buffer = false;
@@ -1397,6 +1463,13 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
         for (const Trampoline& rel : patch.m_trampolines) {
             out_trampolines->insert({RebasePc(rel.module_offset), RebasePatch(rel.patch_offset)});
         }
+    }
+
+    // EntryHook original starts: their guest addresses, with the section bases the Windows recovery export uses below
+    for (const auto& start : patch.m_hook_starts) {
+        *start.out = mode == PatchMode::Split
+            ? GetInteger(load_base) + (start.pre_buffer ? 0 : pre_patch_size + image_size) + start.patch_offset
+            : RebasePatch(start.patch_offset);
     }
 
 #if defined(_WIN32)
@@ -1899,7 +1972,19 @@ void Patcher::WriteCtrEl0Handler(ModuleDestLabel module_dest, oaknut::XReg dest_
         this->BranchToModule(module_dest);
 }
 
+// The guest counter's rate, logged when it changes (once per boot kind): "NCE counter: <Hz>"
+static void LogNceCounter() {
+    static std::atomic<u64> logged{0};
+    const u64 frequency = Common::g_wall_clock.GetGuestCNTFRQ();
+    if (logged.exchange(frequency, std::memory_order_relaxed) != frequency) {
+        LOG_INFO(Core_ARM, "NCE counter: {} Hz", frequency);
+    }
+}
+
 void Patcher::WriteCntfrqHandler(ModuleDestLabel module_dest, oaknut::XReg dest_reg, oaknut::VectorCodeGenerator& cg) {
+    // CNTFRQ_EL0 answers the boot's guest counter rate (see WriteCntpctHandler), 19.2 MHz for Switch 1 as before
+    const u64 cntfrq = Common::g_wall_clock.GetGuestCNTFRQ();
+    LogNceCounter();
 #if defined(_WIN32)
     if (dest_reg.index() == GuestX18Register) {
         // P3D: X18 is the Windows TEB platform register. CNTFRQ_EL0 -> X18 must update the
@@ -1907,15 +1992,15 @@ void Patcher::WriteCntfrqHandler(ModuleDestLabel module_dest, oaknut::XReg dest_
         cg.STP(X0, X1, SP, PRE_INDEXED, -16);
         WriteWindowsCurrentNceParametersLookup(cg, X0);
         cg.LDR(X0, X0, offsetof(NativeExecutionParameters, native_context));
-        cg.MOV(X1, Common::WallClock::CNTFRQ);
+        cg.MOV(X1, cntfrq);
         cg.STR(X1, X0,
                offsetof(GuestContext, cpu_registers) + sizeof(u64) * GuestX18Register);
         cg.LDP(X0, X1, SP, POST_INDEXED, 16);
     } else {
-        cg.MOV(dest_reg, Common::WallClock::CNTFRQ);
+        cg.MOV(dest_reg, cntfrq);
     }
 #else
-    cg.MOV(dest_reg, Common::WallClock::CNTFRQ);
+    cg.MOV(dest_reg, cntfrq);
 #endif
 
     // Jump back to the instruction after the emulated MRS.
@@ -1927,7 +2012,12 @@ void Patcher::WriteCntfrqHandler(ModuleDestLabel module_dest, oaknut::XReg dest_
 
 void Patcher::WriteCntpctHandler(ModuleDestLabel module_dest, oaknut::XReg dest_reg, oaknut::VectorCodeGenerator& cg) {
 #if defined(HAS_NCE)
-    static Common::WallClock clock(false, 1);
+    // The guest counter's rate is the one the boot set (core.cpp: 31.25 MHz for Switch 2 titles, whose SDK converts cntpct_el0 ticks with it; 19.2 MHz for
+    // Switch 1). A clock of its own here kept 19.2 MHz for every title: a Switch 2 game measured each tick span 1.63 times too short and ran as in slow
+    // motion (HWAoI 11-15 run 4; host_nx2 dm/host/hle_os.c:57-60, Donkey Kong Bananza held at 20 fps). g_wall_clock is the same WallClock(false, 1) as that
+    // clock was, so the factor has the same fixed-point form; read at patch time, after the boot's SetGuestCNTFRQ
+    const auto& clock = Common::g_wall_clock;
+    LogNceCounter();
 #else
     static Common::WallClock clock(true, 1);
 #endif
@@ -1984,11 +2074,32 @@ void Patcher::WriteCntpctHandler(ModuleDestLabel module_dest, oaknut::XReg dest_
     cg.dx(raw_factor[1]);
 }
 
+// s39 (SnapRYU lane A, TotK boot freezes pid 23344 / 12388, 2026-11-13): a running guest thread's parameter lock can only be held briefly by
+// the break worker (it gives it back right after resuming the thread when SetThreadContext failed); one still taken after ~8M tries (tens of
+// ms) was left taken, and the thread spun here forever (12388: its SVC trampoline, no other thread involved). The spinner now takes it over,
+// counts it and goes on; the usual exit path releases it. NZCV untouched (TBZ). DM_S39=0 at boot: the old unbounded spin
+std::atomic<u64> g_s39_nce_steals{0};
+static bool S39On() {
+    static const bool on = [] {
+        const bool v = Common::EnvBool("DM_S39", true);
+        if (!v) {
+            LOG_WARNING(Core_ARM, "s39: off (DM_S39=0): NCE LockContext spins are unbounded");
+        }
+        return v;
+    }();
+    return on;
+}
+
 void Patcher::LockContext(oaknut::VectorCodeGenerator& cg) {
-    oaknut::Label retry;
+    oaknut::Label retry, busy, done;
+    const bool s39 = S39On();
 
     // Save scratches.
     cg.STP(X0, X1, SP, PRE_INDEXED, -16);
+    if (s39) {
+        cg.STP(X2, X3, SP, PRE_INDEXED, -16);   // s39: x2 counts the tries
+        cg.MOV(X2, XZR);
+    }
 
     // Reload lock pointer.
     cg.l(retry);
@@ -2005,14 +2116,28 @@ void Patcher::LockContext(oaknut::VectorCodeGenerator& cg) {
     // Load-linked with acquire ordering.
     cg.LDAXR(W1, X0);
 
-    // If the value was SpinLockLocked, clear monitor and retry.
-    cg.CBZ(W1, retry);
+    // If the value was SpinLockLocked, clear monitor and retry (s39: count the try first).
+    cg.CBZ(W1, s39 ? busy : retry);
 
     // Store-conditional SpinLockLocked with relaxed ordering.
     cg.STXR(W1, WZR, X0);
 
     // If we failed to store, retry.
     cg.CBNZ(W1, retry);
+
+    if (s39) {
+        cg.B(done);
+        cg.l(busy);
+        cg.ADD(X2, X2, 1);
+        cg.TBZ(X2, 23, retry);
+        cg.CLREX();   // taken over: the lock stays SpinLockLocked, now this thread's
+        cg.MOV(X3, reinterpret_cast<u64>(&g_s39_nce_steals));
+        cg.LDR(X2, X3);
+        cg.ADD(X2, X2, 1);
+        cg.STR(X2, X3);
+        cg.l(done);
+        cg.LDP(X2, X3, SP, POST_INDEXED, 16);
+    }
 
     // We succeeded! Reload scratches.
     cg.LDP(X0, X1, SP, POST_INDEXED, 16);

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "audio_core/renderer/effect/biquad_filter.h"
@@ -9,31 +8,13 @@
 namespace AudioCore::Renderer {
 
 void BiquadFilterInfo::Update(BehaviorInfo::ErrorInfo& error_info,
-                              const InParameterVersion1& in_params, const PoolMapper& pool_mapper) {
-    auto in_specific{reinterpret_cast<const ParameterVersion1*>(in_params.specific.data())};
-    auto params{reinterpret_cast<ParameterVersion1*>(parameter.data())};
-
-    std::memcpy(params, in_specific, sizeof(ParameterVersion1));
-    mix_id = in_params.mix_id;
-    process_order = in_params.process_order;
-    enabled = in_params.enabled;
-
-    error_info.error_code = ResultSuccess;
-    error_info.address = CpuAddr(0);
+                              const InParameterVersion1& in_params, const PoolMapper&) {
+    UpdateUnbufferedEffect<ParameterVersion1>(error_info, in_params);
 }
 
 void BiquadFilterInfo::Update(BehaviorInfo::ErrorInfo& error_info,
-                              const InParameterVersion2& in_params, const PoolMapper& pool_mapper) {
-    auto in_specific{reinterpret_cast<const ParameterVersion2*>(in_params.specific.data())};
-    auto params{reinterpret_cast<ParameterVersion2*>(parameter.data())};
-
-    std::memcpy(params, in_specific, sizeof(ParameterVersion2));
-    mix_id = in_params.mix_id;
-    process_order = in_params.process_order;
-    enabled = in_params.enabled;
-
-    error_info.error_code = ResultSuccess;
-    error_info.address = CpuAddr(0);
+                              const InParameterVersion2& in_params, const PoolMapper&) {
+    UpdateUnbufferedEffect<ParameterVersion2>(error_info, in_params);
 }
 
 void BiquadFilterInfo::UpdateForCommandGeneration() {

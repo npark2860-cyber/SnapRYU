@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 #include <variant>
@@ -43,11 +45,26 @@ private:
     /// Maximum number of file descriptors
     static constexpr size_t MAX_FD = 128;
 
+    /// EventFd descriptor counter state (bsd.cpp EventFd)
+    struct EventFdState {
+        std::mutex m;
+        std::condition_variable cv;
+        u64 counter = 0;
+        bool semaphore = false;
+        bool nonblock = false;
+    };
+
     struct FileDescriptor {
         std::shared_ptr<Network::SocketBase> socket;
         s32 flags = 0;
         bool is_connection_based = false;
+        std::shared_ptr<EventFdState> event; ///< Set for an EventFd descriptor (no socket)
     };
+
+    std::pair<s32, Errno> EventFdPoll(std::vector<u8>& write_buffer, std::vector<PollFD>& fds,
+                                      s32 timeout);
+    std::pair<s32, Errno> EventFdRead(EventFdState& e, s32 fd_flags, std::vector<u8>& out);
+    std::pair<s32, Errno> EventFdWrite(EventFdState& e, std::span<const u8> in);
 
     struct PollWork {
         void Execute(BSD* bsd);

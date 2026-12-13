@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 #include <optional>
 #include <set>
 #include <span>
@@ -66,10 +67,12 @@ VK_DEFINE_HANDLE(VmaAllocator)
     FEATURE(EXT, 4444Formats, 4444_FORMATS, format_a4b4g4r4)                                       \
     FEATURE(EXT, IndexTypeUint8, INDEX_TYPE_UINT8, index_type_uint8)                               \
     FEATURE(EXT, LineRasterization, LINE_RASTERIZATION, line_rasterization)                        \
+    FEATURE(EXT, MeshShader, MESH_SHADER, mesh_shader)                                             \
     FEATURE(EXT, PrimitiveTopologyListRestart, PRIMITIVE_TOPOLOGY_LIST_RESTART,                    \
             primitive_topology_list_restart)                                                       \
     FEATURE(EXT, ProvokingVertex, PROVOKING_VERTEX, provoking_vertex)                              \
     FEATURE(EXT, Robustness2, ROBUSTNESS_2, robustness2)                                           \
+    FEATURE(EXT, ShaderAtomicFloat, SHADER_ATOMIC_FLOAT, shader_atomic_float)                      \
     FEATURE(EXT, TransformFeedback, TRANSFORM_FEEDBACK, transform_feedback)                        \
     FEATURE(EXT, VertexInputDynamicState, VERTEX_INPUT_DYNAMIC_STATE, vertex_input_dynamic_state)  \
     FEATURE(KHR, Maintenance5, MAINTENANCE_5, maintenance5)                                        \
@@ -77,7 +80,8 @@ VK_DEFINE_HANDLE(VmaAllocator)
     FEATURE(KHR, PipelineExecutableProperties, PIPELINE_EXECUTABLE_PROPERTIES,                     \
             pipeline_executable_properties)                                                        \
     FEATURE(KHR, WorkgroupMemoryExplicitLayout, WORKGROUP_MEMORY_EXPLICIT_LAYOUT,                  \
-            workgroup_memory_explicit_layout)
+            workgroup_memory_explicit_layout)                                                      \
+    FEATURE(KHR, CooperativeMatrix, COOPERATIVE_MATRIX, cooperative_matrix)
 
 
 // Define miscellaneous extensions which may be used by the implementation here.
@@ -205,6 +209,7 @@ VK_DEFINE_HANDLE(VmaAllocator)
     FEATURE_NAME(bit8_storage, uniformAndStorageBuffer8BitAccess)
 
 namespace Vulkan {
+class NvnMemoryCoordinator;
 
 class NsightAftermathTracker;
 
@@ -226,6 +231,7 @@ enum class NvidiaArchitecture {
 /// Handles data specific to a physical device.
 class Device {
 public:
+    NvnMemoryCoordinator* GetNvnMemoryCoordinator() const { return nvn_memory.get(); }
     explicit Device(VkInstance instance, vk::PhysicalDevice physical, VkSurfaceKHR surface,
                     const vk::InstanceDispatch& dld);
     ~Device();
@@ -279,6 +285,12 @@ public:
     }
 
     /// Returns the main present queue.
+    /// bak131: a second queue of the graphics family for LSFG frame generation (its own GPU context on Turnip WDDM), or null when the
+    /// family has one queue or DM_LSFG_QUEUE2=0. Submissions to it hold the scheduler's submit_mutex like the main queue's.
+    VkQueue GetLsfgQueue() const {
+        return lsfg_queue;
+    }
+
     vk::Queue GetPresentQueue() const {
         return present_queue;
     }
@@ -448,6 +460,11 @@ FN_MAX_LIMIT_LIST
         return features.shader_float16_int8.shaderInt8;
     }
 
+    /// Returns true if the device supports cooperative matrix (Tensor Cores) natively.
+    bool IsCooperativeMatrixSupported() const {
+        return extensions.cooperative_matrix && features.cooperative_matrix.cooperativeMatrix;
+    }
+
     /// Returns true if the device allows 8-bit integer members in uniform/storage buffers.
     bool IsUniformAndStorageBuffer8BitAccessSupported() const {
         return features.bit8_storage.uniformAndStorageBuffer8BitAccess;
@@ -562,6 +579,14 @@ FN_MAX_LIMIT_LIST
         return extensions.geometry_shader_passthrough;
     }
 
+    bool IsFragmentShaderBarycentricSupported() const {
+        return has_fragment_shader_barycentric;
+    }
+
+    bool IsNvFragmentShaderBarycentricOnly() const {
+        return has_nv_fragment_shader_barycentric_only;
+    }
+
     /// Returns true if the device supports VK_KHR_uniform_buffer_standard_layout.
     bool IsKhrUniformBufferStandardLayoutSupported() const {
         return extensions.uniform_buffer_standard_layout;
@@ -602,6 +627,55 @@ FN_MAX_LIMIT_LIST
         return extensions.workgroup_memory_explicit_layout &&
                features.workgroup_memory_explicit_layout.workgroupMemoryExplicitLayout16BitAccess &&
                features.features.shaderInt16;
+    }
+
+    /// Sparse binding on the graphics queue (the texture cache binds there).
+    /// True for an integrated GPU, whose device memory is system RAM.
+    bool IsIntegrated() const {
+        return is_integrated;
+    }
+
+    bool IsSparseBindingSupported() const {
+        return features.features.sparseBinding && graphics_family_sparse_binding;
+    }
+
+    /// 2D images whose memory can be bound in parts, on the graphics queue.
+    bool IsSparseResidencyImage2DSupported() const {
+        return IsSparseBindingSupported() && features.features.sparseResidencyImage2D;
+    }
+
+    /// Sparse-binding images (no residency) may be used with parts of their memory unbound, which
+    /// then read as zero: our Turnip WDDM backend maps every unbound sparse page to its zero page
+    /// (Protection.Zero). Arrays are bound layer by layer as opaque ranges there, also where the
+    /// driver offers image residency (Turnip r3 does), which only single 2D images use.
+    bool UnboundSparseImageReadsZero() const {
+#ifdef _WIN32
+        return IsSparseBindingSupported() && GetDriverID() == VK_DRIVER_ID_MESA_TURNIP;
+#else
+        return false;
+#endif
+    }
+
+    /// Whether images with no memory bound may be sampled and used (Lichii): not on AMD's
+    /// drivers, whose GPU hangs after the first such draw. EDEN_NX2_SPARSE_UNBACKED=1 allows them
+    /// on any driver, =0 on none.
+    bool CanUseUnbackedSparseImages() const {
+        static const char forced = [] {
+            const char* value = std::getenv("EDEN_NX2_SPARSE_UNBACKED");
+            return value == nullptr ? '\0' : value[0];
+        }();
+        if (forced == '0' || forced == '1') {
+            return forced == '1';
+        }
+        const VkDriverIdKHR id = GetDriverID();
+        return id != VK_DRIVER_ID_AMD_PROPRIETARY && id != VK_DRIVER_ID_AMD_OPEN_SOURCE &&
+               id != VK_DRIVER_ID_MESA_RADV;
+    }
+
+    /// Returns true if the device supports task and mesh shaders (VK_EXT_mesh_shader).
+    bool IsExtMeshShaderSupported() const {
+        return extensions.mesh_shader && features.mesh_shader.taskShader &&
+               features.mesh_shader.meshShader;
     }
 
     /// Returns true if the device supports VK_KHR_image_format_list.
@@ -891,6 +965,20 @@ FN_MAX_LIMIT_LIST
                features.shader_atomic_int64.shaderSharedInt64Atomics;
     }
 
+    /// Returns true if storage buffers support native 32-bit float atomic add
+    /// (VK_EXT_shader_atomic_float shaderBufferFloat32AtomicAdd).
+    bool IsBufferFloat32AtomicAddSupported() const {
+        return extensions.shader_atomic_float &&
+               features.shader_atomic_float.shaderBufferFloat32AtomicAdd;
+    }
+
+    /// Returns true if shared memory supports native 32-bit float atomic add
+    /// (VK_EXT_shader_atomic_float shaderSharedFloat32AtomicAdd).
+    bool IsSharedFloat32AtomicAddSupported() const {
+        return extensions.shader_atomic_float &&
+               features.shader_atomic_float.shaderSharedFloat32AtomicAdd;
+    }
+
     bool IsExtConditionalRendering() const {
         return extensions.conditional_rendering;
     }
@@ -957,6 +1045,22 @@ FN_MAX_LIMIT_LIST
         return supported_extensions;
     }
 
+    /// Returns the extensions the logical device was created with.
+    const std::set<std::string, std::less<>>& GetLoadedExtensions() const {
+        return loaded_extensions;
+    }
+
+    /// Returns the feature chain the logical device was created with (the feature bits as enabled).
+    const VkPhysicalDeviceFeatures2& GetEnabledFeatures2() const {
+        return features2;
+    }
+
+    /// Whether the device was also made for the NVN host layer (NVN_HOST_BRIDGE.md 4.3): it then has dynamic rendering,
+    /// imageless framebuffers and VK_EXT_external_memory_host as well, where the GPU has them.
+    bool IsNvnHostDevice() const {
+        return nvn_host_device;
+    }
+
     u64 GetDeviceLocalMemory() const {
         return device_access_memory;
     }
@@ -966,6 +1070,9 @@ FN_MAX_LIMIT_LIST
     }
 
     u64 GetDeviceMemoryUsage() const;
+
+    /// Sum of the driver's current budget (VK_EXT_memory_budget) over the heaps usage counts.
+    u64 GetDeviceMemoryBudget() const;
 
     u32 GetSetsPerPool() const {
         return sets_per_pool;
@@ -1156,10 +1263,17 @@ private:
     vk::DeviceDispatch dld;      ///< Device function pointers.
     vk::PhysicalDevice physical; ///< Physical device.
     vk::Device logical;          ///< Logical device.
+    // Declared unconditionally: this header is also used outside video_core's
+    // private SNAPRYU_NVN_HOST definition. Shared_ptr permits an incomplete type
+    // on builds without that target; the Device remains the sole owner.
+    std::shared_ptr<NvnMemoryCoordinator> nvn_memory;
     vk::Queue graphics_queue;    ///< Main graphics queue.
     vk::Queue present_queue;     ///< Main present queue.
+    VkQueue lsfg_queue{};        ///< bak131: graphics family queue 1 for LSFG, or null.
+    bool lsfg_queue_wanted{};    ///< bak131: queue 1 requested at device creation.
     u32 instance_version{};      ///< Vulkan instance version.
     u32 graphics_family{};       ///< Main graphics queue family index.
+    bool graphics_family_sparse_binding{}; ///< The graphics queue family can bind sparse memory.
     u32 present_family{};        ///< Main present queue family index.
 
     struct Extensions {
@@ -1221,6 +1335,15 @@ private:
 
     VkPhysicalDeviceFeatures2 features2{};
     VkPhysicalDeviceProperties2 properties2{};
+
+    /// NVN host layer extras (NVN_HOST_BRIDGE.md 4.3), on its boots only. Outside the FOR_EACH_VK_* lists so that the
+    /// output policy digest (the pipeline cache directory) is the same with and without them: none changes shader output.
+    bool nvn_host_device{};
+    VkPhysicalDeviceImagelessFramebufferFeatures nvn_imageless_framebuffer{};
+    VkPhysicalDeviceDynamicRenderingFeatures nvn_dynamic_rendering{};
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragment_shader_barycentric{};
+    bool has_fragment_shader_barycentric{};
+    bool has_nv_fragment_shader_barycentric_only{};
 
     // Misc features
     bool is_optimal_astc_supported{};          ///< Support for all guest ASTC formats.

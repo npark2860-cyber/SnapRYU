@@ -57,7 +57,8 @@ std::unique_ptr<EmuThread> emu_thread = nullptr;
 
 const QStringList supported_file_extensions = {QStringLiteral("nro"), QStringLiteral("nso"),
                                                QStringLiteral("nca"), QStringLiteral("xci"),
-                                               QStringLiteral("nsp"), QStringLiteral("kip")};
+                                               QStringLiteral("nsp"), QStringLiteral("kip"),
+                                               QStringLiteral("nup")};
 
 Core::Frontend::WindowSystemType GetWindowSystemType() {
     // Determine WSI type based on Qt platform.
@@ -231,8 +232,12 @@ void Init(QWidget* root) {
     const auto branch_name = std::string(Common::g_scm_branch);
     const auto description = std::string(Common::g_scm_desc);
     const auto build_id = std::string(Common::g_build_id);
+    const auto fullname = std::string(Common::g_build_fullname);
 
-    const auto yuzu_build = fmt::format("SnapRYU Development Build | {}-{}", branch_name, description);
+    const auto yuzu_build =
+        (!Common::g_is_dev_build && !fullname.empty())
+            ? fullname
+            : fmt::format("SnapRYU Development Build | {}-{}", branch_name, description);
     const auto override_build =
         fmt::format(fmt::runtime(std::string(Common::g_title_bar_format_idle)), build_id);
     const auto yuzu_build_version = override_build.empty() ? yuzu_build : override_build;

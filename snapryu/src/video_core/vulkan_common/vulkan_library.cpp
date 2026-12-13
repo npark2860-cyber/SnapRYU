@@ -14,6 +14,7 @@
 #ifdef _WIN32
 #include <filesystem>
 #include <optional>
+#include "common/env.h"
 #include "common/settings.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -29,30 +30,34 @@ namespace Vulkan {
 #ifdef _WIN32
 namespace {
 
-std::optional<std::wstring> ReadEnvironment(const wchar_t* name) {
-    const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
-    if (size == 0) {
-        return std::nullopt;
+// An isolated candidate can carry its own ICD without changing the portable
+// configuration or the driver selected by other executables in this directory.
+std::filesystem::path TurnipManifest() {
+    std::wstring executable(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, executable.data(),
+                                           static_cast<DWORD>(executable.size()));
+    if (length > 0 && length < executable.size()) {
+        executable.resize(length);
+        auto candidate = std::filesystem::path(executable);
+        candidate.replace_extension(L".turnip.json");
+        std::error_code error;
+        if (std::filesystem::is_regular_file(candidate, error)) {
+            return candidate;
+        }
     }
-    std::wstring value(size, L'\0');
-    value.resize(GetEnvironmentVariableW(name, value.data(), size));
-    return value;
-}
-
-void WriteEnvironment(const wchar_t* name, const std::optional<std::wstring>& value) {
-    SetEnvironmentVariableW(name, value ? value->c_str() : nullptr);
+    return Common::FS::GetExeDirectory() / "turnip" / "turnip_icd.json";
 }
 
 /// Points the Vulkan loader at the bundled Turnip driver, or back at what the process started with.
 /// The loader reads these variables whenever it scans for drivers (each instance creation), so the value
 /// of the game being started is used.
 void SelectDriver() {
-    static const std::optional<std::wstring> start_driver_files = ReadEnvironment(L"VK_DRIVER_FILES");
-    static const std::optional<std::wstring> start_icd_filenames = ReadEnvironment(L"VK_ICD_FILENAMES");
+    static const std::optional<std::wstring> start_driver_files = Common::EnvWStr(L"VK_DRIVER_FILES");
+    static const std::optional<std::wstring> start_icd_filenames = Common::EnvWStr(L"VK_ICD_FILENAMES");
     std::optional<std::wstring> driver_files = start_driver_files;
     std::optional<std::wstring> icd_filenames = start_icd_filenames;
     if (Settings::values.vulkan_driver.GetValue() == Settings::VulkanDriver::Turnip) {
-        const auto manifest = Common::FS::GetExeDirectory() / "turnip" / "turnip_icd.json";
+        const auto manifest = TurnipManifest();
         std::error_code error;
         if (std::filesystem::is_regular_file(manifest, error)) {
             driver_files = icd_filenames = manifest.wstring();
@@ -67,8 +72,8 @@ void SelectDriver() {
                  driver_files ? Common::FS::PathToUTF8String(std::filesystem::path(*driver_files))
                               : std::string("unset, loader default"));
     }
-    WriteEnvironment(L"VK_DRIVER_FILES", driver_files);
-    WriteEnvironment(L"VK_ICD_FILENAMES", icd_filenames);
+    Common::SetEnvWStr(L"VK_DRIVER_FILES", driver_files);
+    Common::SetEnvWStr(L"VK_ICD_FILENAMES", icd_filenames);
 }
 
 } // Anonymous namespace

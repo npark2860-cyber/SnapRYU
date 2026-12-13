@@ -26,6 +26,7 @@
 #include "video_core/gpu.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2.h"
 #include "video_core/query_cache/bank_base.h"
 #include "video_core/query_cache/payload_order.h"
 #include "video_core/query_cache/query_base.h"
@@ -236,6 +237,8 @@ void QueryCacheBase<Traits>::BindToChannel(s32 id) {
 template <typename Traits>
 void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type,
                                            QueryPropertiesFlags flags, u32 payload, u32 subreport) {
+    // nx2 port (Lichii): a Switch 2 semaphore release the guest polls through a mirror (Nx2Mirror)
+    const bool mirrored = True(flags & QueryPropertiesFlags::Nx2Mirror);
     g_query_report_generation.fetch_add(1, std::memory_order_relaxed);
     if constexpr (requires { impl->runtime.RecordGuestReport(); }) {
         impl->runtime.RecordGuestReport();
@@ -294,7 +297,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     bool is_synced = (Settings::IsGPUFenceBehaviorDefault() ? !Settings::IsGPULevelHigh() : !Settings::IsGPUFenceBehaviorBalanced() && !Settings::IsGPUFenceBehaviorAccurate() && !Settings::IsGPUFenceBehaviorStrict()) && is_fence;
     std::function<void()> operation([this, is_synced, streamer, query_base = query, query_location,
                                      pointer, pointer_timestamp, trace_sequence, cpu_addr,
-                                     cgt_request] {
+                                     cgt_request, mirrored, addr, counter_type] {
         if (True(query_base->flags & QueryFlagBits::IsInvalidated)) {
             if (cgt_request != 0) [[unlikely]] {
                 Common::CGT::ReportPublish(0, cpu_addr, 0, static_cast<u32>(query_base->flags), 3,
@@ -323,7 +326,12 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         // EDEN_CGT: the record uses the same local copies as the write (no second read).
         const u64 cgt_op = cgt_request != 0 ? Common::CGT::BeginOp() : 0;
         const u32 cgt_flags = cgt_op != 0 ? static_cast<u32>(query_base->flags) : 0;
-        if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
+        auto& shadow = Tegra::Nx2MirrorShadow::Get();
+        if (mirrored && shadow.Diverts(cpu_addr)) {
+            u32 guest;
+            std::memcpy(&guest, pointer, sizeof(guest));
+            shadow.Set(cpu_addr, static_cast<u32>(query_base->value), guest);
+        } else if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
             u64 timestamp = impl->gpu.GetTicks();
             const u64 value = query_base->value;
             std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
@@ -343,6 +351,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         }
         PredicateTrace::Publish(trace_sequence, trace_raw, query_base->value - trace_raw,
                                 query_base->value, static_cast<u32>(query_base->flags));
+        if (!mirrored && counter_type == QueryType::Payload) {
+            shadow.NoteDirectRelease(cpu_addr, addr);
+        }
+        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(cpu_addr, static_cast<u32>(query_base->value));
         if (!is_synced) [[likely]] {
             impl->pending_unregister.push_back(query_location);
         }
@@ -379,7 +391,12 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         if (counter_type == QueryType::Payload &&
             (!Settings::IsGPULevelHigh() || PayloadOrder::WriteNow(has_older_unpublished))) {
             const u64 cgt_op = cgt_request != 0 ? Common::CGT::BeginOp() : 0;
-            if (has_timestamp) {
+            auto& shadow = Tegra::Nx2MirrorShadow::Get();
+            if (mirrored && shadow.Diverts(cpu_addr)) {
+                u32 guest;
+                std::memcpy(&guest, pointer, sizeof(guest));
+                shadow.Set(cpu_addr, payload, guest);
+            } else if (has_timestamp) {
                 u64 timestamp = impl->gpu.GetTicks();
                 u64 value = static_cast<u64>(payload);
                 std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
@@ -399,6 +416,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             }
             PredicateTrace::Publish(trace_sequence, payload, 0, payload,
                                     static_cast<u32>(query->flags), 1);
+            if (!mirrored) {
+                shadow.NoteDirectRelease(cpu_addr, addr);
+            }
+            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(cpu_addr, payload);
             streamer->Free(new_query_id);
             return;
         }

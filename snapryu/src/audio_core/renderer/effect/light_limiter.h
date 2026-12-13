@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -133,6 +132,11 @@ public:
      * @return Address of the buffer.
      */
     CpuAddr GetWorkbuffer(s32 index) override;
+
+private:
+    template <typename InParameter>
+    void UpdateParameters(BehaviorInfo::ErrorInfo& error_info, const InParameter& in_params,
+                          const PoolMapper& pool_mapper);
 };
 
 } // namespace AudioCore::Renderer

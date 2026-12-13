@@ -4,19 +4,27 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include "common/logging.h"
 #include "common/random.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/device_memory.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/romfs.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/deconstructed_rom_directory.h"
+#ifdef HAS_NCE
+#include "core/nvn/nvn_layer.h"
+#endif
 #include "core/loader/nso.h"
 
 #ifdef HAS_NCE
@@ -74,6 +82,7 @@ struct PatchCollection {
 AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys::VirtualFile file_, bool override_update_)
     : AppLoader(std::move(file_))
     , override_update(override_update_)
+    , register_process(true)
 {
     const auto file_dir = file->GetContainingDirectory();
 
@@ -125,10 +134,11 @@ AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(FileSys
 }
 
 AppLoader_DeconstructedRomDirectory::AppLoader_DeconstructedRomDirectory(
-    FileSys::VirtualDir directory, bool override_update_)
+    FileSys::VirtualDir directory, bool override_update_, bool apply_installed_update_)
     : AppLoader(directory->GetFile("main"))
     , dir(std::move(directory))
     , override_update(override_update_)
+    , apply_installed_update(apply_installed_update_)
 {}
 
 FileType AppLoader_DeconstructedRomDirectory::IdentifyType(const FileSys::VirtualFile& dir_file) {
@@ -167,7 +177,7 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
     if (override_update) {
         const FileSys::PatchManager patch_manager(
             metadata.GetTitleID(), system.GetFileSystemController(), system.GetContentProvider());
-        dir = patch_manager.PatchExeFS(dir);
+        dir = patch_manager.PatchExeFS(dir, apply_installed_update);
     }
 
     // Reread in case PatchExeFS affected the main.npdm
@@ -187,6 +197,18 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
         metadata.GetAddressSpaceType() == FileSys::ProgramAddressSpaceType::Is39Bit;
     const bool is_application = metadata.GetPoolPartition() == FileSys::PoolPartition::Application;
     Settings::SetNceEnabled(is_39bit);
+    if (is_application) {
+        Settings::SetCurrentProgramID(metadata.GetTitleID());
+        Settings::UpdateRescalingInfo();
+    }
+#ifdef HAS_NCE
+    if (is_application) {
+        Core::NvnLayer::OnAppLoad(metadata.GetTitleID());
+        Core::NvnLayer::SetTitleId(metadata.GetTitleID()); // s31: per-title profile defaults
+        Core::NvnLayer::SetGuestMemory(process.GetMemory()); // s23: pool imports through the backing (NVN boots only)
+        Core::NvnLayer::SetBackingMemory(system.DeviceMemory().buffer); // s28: a range across views as one view of its backing pages
+    }
+#endif
 
     const std::array static_modules = {"rtld",    "main",    "subsdk0", "subsdk1", "subsdk2",
                                        "subsdk3", "subsdk4", "subsdk5", "subsdk6", "subsdk7",
@@ -196,6 +218,10 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
 
     // Define an nce patch context for each potential module.
     PatchCollection patch_ctx{is_application};
+
+    // titleplan (nso.cpp): the NSO patches (IPS / IPSwitch mods) go in on the planning pass too, so the NCE patch plan is made from the text the game runs
+    const FileSys::PatchManager plan_pm{metadata.GetTitleID(), system.GetFileSystemController(),
+                                        system.GetContentProvider()};
 
     // Use the NSO module loader to figure out the code layout
     for (size_t i = 0; i < static_modules.size(); i++) {
@@ -207,8 +233,8 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
 
         const bool should_pass_arguments = std::strcmp(module, "rtld") == 0;
         const auto tentative_next_load_addr = AppLoader_NSO::LoadModule(
-            process, system, *module_file, code_size, should_pass_arguments, false, {},
-            patch_ctx.GetPatchers(), patch_ctx.GetLastIndex());
+            process, system, *module_file, code_size, should_pass_arguments, false, plan_pm,
+            patch_ctx.GetPatchers(), patch_ctx.GetLastIndex(), metadata.GetTitleID());   // titleplan (nso.cpp)
         if (!tentative_next_load_addr) {
             return {ResultStatus::ErrorLoadingNSO, {}};
         }
@@ -216,6 +242,11 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
         patch_ctx.SaveIndex(i);
         code_size = *tentative_next_load_addr;
     }
+#ifdef HAS_NCE
+    if (is_application) {
+        Core::NvnLayer::OnModulesPlanned();
+    }
+#endif
 
     // Enable direct memory mapping in case of NCE.
     const u64 fastmem_base = [&]() -> size_t {
@@ -264,6 +295,59 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
         next_load_addr = *tentative_next_load_addr;
         modules.insert_or_assign(load_addr, module);
         LOG_DEBUG(Loader, "loaded module {} @ {:#x}", module, load_addr);
+    }
+
+    // dirfs: a loose exefs/main boot has no NCA/NSP/NUP loader above this one to register the
+    // process with the FS controller, so the game's fsp SetCurrentProcess got 2002-1002
+    // (TargetNotFound) and it terminated itself (Fire Emblem Fortune's Weave). Register it
+    // here with the dump's RomFS: a ".romfs" file in the exefs folder, else a "romfs" folder
+    // beside it. SNAPRYU_DIRFS=0 keeps the old behaviour (no registration).
+    if (register_process) {
+        const char* dirfs_env = std::getenv("SNAPRYU_DIRFS");
+        if (dirfs_env && dirfs_env[0] == '0') {
+            LOG_WARNING(Loader, "dirfs: off (SNAPRYU_DIRFS=0): the process is not registered with FS");
+        } else {
+            const auto start = std::chrono::steady_clock::now();
+            const char* source = "none";
+            if (romfs == nullptr) {
+                const auto& files = dir->GetFiles();
+                const auto it = std::find_if(files.begin(), files.end(), [](const auto& f) {
+                    return f != nullptr && f->GetExtension() == "romfs";
+                });
+                if (it != files.end()) {
+                    romfs = *it;
+                    source = ".romfs file";
+                }
+            }
+            if (romfs == nullptr && file != nullptr) {
+                const auto exefs_dir = file->GetContainingDirectory();
+                const auto parent = exefs_dir ? exefs_dir->GetParentDirectory() : nullptr;
+                const auto romfs_dir = parent ? parent->GetSubdirectory("romfs") : nullptr;
+                if (romfs_dir != nullptr) {
+                    romfs = FileSys::CreateRomFS(romfs_dir);
+                    source = romfs ? "romfs folder" : "romfs folder (build failed)";
+                }
+            }
+            system.GetFileSystemController().RegisterProcess(
+                process.GetProcessId(), metadata.GetTitleID(),
+                std::make_shared<FileSys::RomFSFactory>(*this, system.GetContentProvider(),
+                                                        system.GetFileSystemController()));
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+            if (romfs != nullptr) {
+                LOG_INFO(Loader,
+                         "dirfs: process {} registered with FS for {:016X}; RomFS from the {} "
+                         "({} bytes, {} ms; SNAPRYU_DIRFS=0 off)",
+                         process.GetProcessId(), metadata.GetTitleID(), source, romfs->GetSize(),
+                         ms);
+            } else {
+                LOG_WARNING(Loader,
+                            "dirfs: process {} registered with FS for {:016X} without a RomFS ({}; "
+                            "no .romfs file and no romfs folder beside exefs)",
+                            process.GetProcessId(), metadata.GetTitleID(), source);
+            }
+        }
     }
 
     is_loaded = true;

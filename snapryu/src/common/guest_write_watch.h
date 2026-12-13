@@ -14,7 +14,9 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/hang_diag.h"
+#include "common/steady_clock.h"
 
 // Guest memory write record, diagnostic only (EDEN_HANG_CPU_DIAG=1; off by default). Writes that
 // the emulator makes to guest DRAM on behalf of emulated hardware or HLE (Core::Memory writes,
@@ -106,19 +108,14 @@ struct Record {
 };
 
 [[nodiscard]] inline s64 NowNs() noexcept {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return Common::SteadyClockSignedNs();
 }
 
 [[nodiscard]] inline bool EnabledByEnvironment() noexcept {
     if constexpr (!Common::HangDiag::COMPILED) {
         return false;
     }
-    static const bool value = [] {
-        const char* const text = std::getenv("EDEN_HANG_CPU_DIAG");
-        return text != nullptr && text[0] == '1' && text[1] == '\0';
-    }();
+    static const bool value = Common::EnvBool("EDEN_HANG_CPU_DIAG", false);
     return value;
 }
 

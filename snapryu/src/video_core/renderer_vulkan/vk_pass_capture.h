@@ -58,6 +58,7 @@
 #include <fmt/format.h>
 
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
@@ -100,31 +101,16 @@ struct Config {
     std::string focus_text;
 };
 
-inline u64 EnvNumber(const char* name, u64 fallback, u64 low, u64 high) {
-    const char* const value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') {
-        return fallback;
-    }
-    char* end{};
-    const unsigned long long parsed = std::strtoull(value, &end, 10);
-    if (end == value) {
-        return fallback;
-    }
-    return std::clamp<u64>(parsed, low, high);
-}
-
 inline const Config& GetConfig() {
     static const Config config = [] {
         Config result;
-        const char* const value = std::getenv("EDEN_PASS_CAPTURE");
-        result.enabled = value != nullptr && value[0] != '\0' && value[0] != '0';
-        result.frames = static_cast<u32>(EnvNumber("EDEN_PASS_CAPTURE_FRAMES", 2, 1, 4));
-        result.max_captures = static_cast<u32>(EnvNumber("EDEN_PASS_CAPTURE_MAX", 3, 1, 8));
-        result.focus_max = static_cast<u32>(EnvNumber("EDEN_PASS_CAPTURE_FOCUS_MAX", 4, 1, 1024));
-        result.budget = EnvNumber("EDEN_PASS_CAPTURE_MB", 16384, 64, 262144) << 20;
-        result.spill = EnvNumber("EDEN_PASS_CAPTURE_SPILL_MB", 1024, 64, 8192) << 20;
-        const char* const focus = std::getenv("EDEN_PASS_CAPTURE_FOCUS");
-        const std::string list = focus != nullptr ? focus : "9e71b54b624b118a";
+        result.enabled = Common::EnvBool("EDEN_PASS_CAPTURE", false);
+        result.frames = static_cast<u32>(Common::EnvClampedU64("EDEN_PASS_CAPTURE_FRAMES", 2, 1, 4));
+        result.max_captures = static_cast<u32>(Common::EnvClampedU64("EDEN_PASS_CAPTURE_MAX", 3, 1, 8));
+        result.focus_max = static_cast<u32>(Common::EnvClampedU64("EDEN_PASS_CAPTURE_FOCUS_MAX", 4, 1, 1024));
+        result.budget = Common::EnvClampedU64("EDEN_PASS_CAPTURE_MB", 16384, 64, 262144) << 20;
+        result.spill = Common::EnvClampedU64("EDEN_PASS_CAPTURE_SPILL_MB", 1024, 64, 8192) << 20;
+        const std::string list{Common::EnvStr("EDEN_PASS_CAPTURE_FOCUS", "9e71b54b624b118a")};
         size_t begin = 0;
         while (begin < list.size()) {
             size_t end = list.find_first_of(", ;", begin);

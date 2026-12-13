@@ -116,6 +116,8 @@ public:
 
     bool IsLoadingComplete() const;
 
+    void SetCursorHidden(bool hidden);
+
     void CaptureScreenshot(const QString& screenshot_path);
 
     /**
@@ -184,6 +186,7 @@ private:
 #endif
 
     QTimer mouse_constrain_timer;
+    bool nmouse_captured = false;   // Switch 2 mouse: the cursor is held at the window's centre
 
 protected:
     void showEvent(QShowEvent* event) override;

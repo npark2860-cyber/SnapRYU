@@ -8,12 +8,16 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/svc.h"
+#include "core/s49_probe.h"
+#include "core/hle/kernel/k_readable_event.h"
+#include "core/hle/service/kernel_helpers.h"
 
 namespace Kernel::Svc {
 
@@ -1636,7 +1640,7 @@ static void SvcWrap_GetThreadContext364(Core::System& system, std::span<uint64_t
 static void SvcWrap_WaitForAddress64(Core::System& system, std::span<uint64_t, 8> args) {
     uint64_t address = Convert<uint64_t>(GetArg64(args, 0));
     ArbitrationType arb_type = Convert<ArbitrationType>(GetArg64(args, 1));
-    int32_t value = Convert<int32_t>(GetArg64(args, 2));
+    int64_t value = Convert<int64_t>(GetArg64(args, 2));
     int64_t timeout_ns = Convert<int64_t>(GetArg64(args, 3));
     Result ret = WaitForAddress64(system, address, arb_type, value, timeout_ns);
     SetArg64(args, 0, Convert<uint64_t>(ret));
@@ -2503,6 +2507,7 @@ void Call(Core::System& system, u32 imm) {
     auto& process = GetCurrentProcess(kernel);
     std::array<uint64_t, 8> args;
     kernel.CurrentPhysicalCore().SaveSvcArguments(process, args);
+    GetCurrentThread(kernel).SetEnteredKernel();
     LOG_TRACE(Kernel_SVC, "{} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x} [4]={:#x} [5]={:#x} [6]={:#x}",
         imm, GetArg32(args, 0), GetArg32(args, 1), GetArg32(args, 2),
         GetArg32(args, 3), GetArg32(args, 4), GetArg32(args, 5), GetArg32(args, 6));
@@ -2529,10 +2534,46 @@ void Call(Core::System& system, u32 imm) {
             break;
         }
     }
-    if (process.Is64Bit())
+    // s49 (measurement only, SNAPRYU_S49=0 off): wall time of every SVC per id, blocking ones included; SleepThread's requested time by bucket
+    const bool s49 = S49::On();
+    const uint64_t s49_t0 = s49 ? S49::Now() : 0;
+    const bool s49_sleep = s49 && imm == static_cast<u32>(SvcId::SleepThread);
+    const int64_t s49_sleep_ns = !s49_sleep ? 0 : process.Is64Bit() ? static_cast<int64_t>(args[0]) : static_cast<int64_t>((args[0] & 0xffffffffull) | (args[1] << 32));
+    if (imm == 0x80 && process.IsSwitch2()) {
+        // nx2 port (Lichii), Switch 2 only: svcSetGpuMemoryAttribute(address, size, mask, attr). nn::gpu::sdk and
+        // nn::gs native memory set the new "GPU accessible" attribute (0x20) before registering
+        // memory with the GPU and clear it on destruction; NVN can see it through QueryMemory.
+        // Same checks as svcSetMemoryAttribute, restricted to that bit (as in changes.patch).
+        const u64 address = GetArg64(args, 0);
+        const u64 size = GetArg64(args, 1);
+        const u32 mask = static_cast<u32>(GetArg64(args, 2));
+        const u32 attr = static_cast<u32>(GetArg64(args, 3));
+        constexpr u32 Supported = static_cast<u32>(Svc::MemoryAttribute::GpuAccessible);
+        auto& page_table = process.GetPageTable();
+        Result result = ResultSuccess;
+        if (!Common::IsAligned(address, PageSize)) {
+            result = ResultInvalidAddress;
+        } else if (size == 0 || !Common::IsAligned(size, PageSize)) {
+            result = ResultInvalidSize;
+        } else if ((attr & ~mask) != 0 || ((mask | attr) & ~Supported) != 0) {
+            result = ResultInvalidCombination;
+        } else if (address + size <= address || !page_table.Contains(address, size)) {
+            result = ResultInvalidCurrentMemory;
+        } else {
+            result = page_table.SetMemoryAttribute(address, size,
+                                                   static_cast<KMemoryAttribute>(mask),
+                                                   static_cast<KMemoryAttribute>(attr));
+        }
+        LOG_DEBUG(Kernel_SVC, "Switch 2 svc 0x80 addr={:#x} size={:#x} mask={:#x} attr={:#x} -> {:#x}",
+                  address, size, mask, attr, result.raw);
+        args[0] = result.raw;
+    } else if (process.Is64Bit()) {
         Call64(system, imm, args);
-    else
+    } else {
         Call32(system, imm, args);
+    }
+    if (s49)
+        S49::SvcDone(imm, s49_t0, s49_sleep_ns, s49_sleep);
     if (trace_this) {
         LOG_WARNING(Kernel_SVC,
                     "SVC_TRACE {:#x} in=[{:#x} {:#x} {:#x} {:#x} {:#x}] out=[{:#x} {:#x} {:#x}]",

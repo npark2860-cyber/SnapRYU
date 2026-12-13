@@ -139,15 +139,20 @@ ENUM(GpuAccuracy, Low, High);
 ENUM(DmaAccuracy, Default, Unsafe, Safe);
 ENUM(GpuFenceBehavior, Default, Immediate, Balanced, Accurate, Strict);
 ENUM(CpuBackend, Dynarmic, Nce);
+ENUM(NceGpuPath, Emulation, Nvn);
 ENUM(CpuAccuracy, Auto, Accurate, Unsafe, Paranoid, Debugging);
 ENUM(CpuClock, Normal, Boost, Overclock)
+ENUM(NativeAsyncDraws, Wait, Bounded, Skip);
+ENUM(PrecacheShaders, Off, Ask, Always);
 ENUM(MemoryLayout, Memory_4Gb, Memory_6Gb, Memory_8Gb, Memory_10Gb, Memory_12Gb);
 ENUM(ConfirmStop, Ask_Always, Ask_Based_On_Game, Ask_Never);
 ENUM(FullscreenMode, Borderless, Exclusive);
 ENUM(NvdecEmulation, Off, Cpu, Gpu);
 ENUM(ResolutionSetup, Res1_4X, Res1_2X, Res3_4X, Res1X, Res5_4X, Res3_2X, Res2X, Res3X, Res4X, Res5X, Res6X, Res7X, Res8X);
-ENUM(ScalingFilter, NearestNeighbor, Bilinear, Bicubic, Gaussian, Lanczos, ScaleForce, Fsr, Area, ZeroTangent, BSpline, Mitchell, Spline1, Mmpx, Sgsr, SgsrEdge);
+ENUM(ScalingFilter, NearestNeighbor, Bilinear, Bicubic, Gaussian, Lanczos, ScaleForce, Fsr, Area, ZeroTangent, BSpline, Mitchell, Spline1, Mmpx, Sgsr, SgsrEdge, Fsr4Npu);
 ENUM(AntiAliasing, None, Fxaa, Smaa);
+ENUM(Fsr4Quality, Auto, P720, P1080, P1440);
+ENUM(Fsr4NpuPerf, Burst, HighPerformance, Balanced, SustainedHighPerformance);
 ENUM(AspectRatio, R16_9, R4_3, R21_9, R16_10, Stretch);
 ENUM(ConsoleMode, Handheld, Docked);
 ENUM(AppletMode, HLE, LLE);
@@ -165,6 +170,9 @@ ENUM(VulkanBackendMode, Standard, Adreno);
 static_assert(static_cast<u32>(VulkanBackendMode::Standard) == 0);
 static_assert(static_cast<u32>(VulkanBackendMode::Adreno) == 1);
 ENUM(VulkanDriver, System, Turnip);
+// nx2 port (Lichii): what the Switch 2 GPU service tells the game about HDR (nx2_gsv, display_hdr)
+ENUM(HdrMode, Off, On, Auto);
+ENUM(HdrSwapchain, Hdr10, Scrgb);
 
 template <typename Type>
 inline std::string_view CanonicalizeEnum(Type id) {

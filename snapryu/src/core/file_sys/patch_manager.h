@@ -66,7 +66,8 @@ public:
 
     // Currently tracked ExeFS patches:
     // - Game Updates
-    [[nodiscard]] VirtualDir PatchExeFS(VirtualDir exefs) const;
+    // apply_update=false (Switch 2 NUP): the container carries its own updated program.
+    [[nodiscard]] VirtualDir PatchExeFS(VirtualDir exefs, bool apply_update = true) const;
 
     // Currently tracked NSO patches:
     // - IPS

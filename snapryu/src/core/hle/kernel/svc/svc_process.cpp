@@ -6,19 +6,45 @@
 
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_scheduler.h"
+#include "core/hle/kernel/k_thread.h"
+#include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/svc.h"
 
 namespace Kernel::Svc {
 
 /// Exits the current process
 void ExitProcess(Core::System& system) {
-    auto* current_process = GetCurrentProcessPointer(system.Kernel());
+    auto& kernel = system.Kernel();
+    auto* current_process = GetCurrentProcessPointer(kernel);
+    auto* current_thread = GetCurrentThreadPointer(kernel);
 
     LOG_INFO(Kernel_SVC, "Process {} exiting", current_process->GetProcessId());
     ASSERT_MSG(current_process->GetState() == KProcess::State::Running,
                "Process has already exited");
 
+    {
+        KScopedLightLock proc_lk{current_process->GetListLock()};
+        for (auto& thread : current_process->GetThreadList()) {
+            if (std::addressof(thread) != current_thread &&
+                thread.GetState() != ThreadState::Terminated) {
+                thread.RequestSuspend(kernel, SuspendType::System);
+            }
+        }
+    }
+    {
+        KScopedSchedulerLock sl{kernel};
+        if (current_process->GetPinnedThread(GetCurrentCoreId(kernel)) == current_thread) {
+            current_process->UnpinCurrentThread(kernel);
+        }
+    }
+
     system.Exit();
+
+    // Never return into guest code after svcExitProcess: nnSdk places UDF/BRK immediately after
+    // the noreturn SVC, which faults natively under Windows ARM64 NCE.
+    system.GlobalSchedulerContext().RemoveThread(current_thread);
+    current_thread->Exit(kernel);
 }
 
 /// Gets the ID of the specified process or a specified thread's owning process.

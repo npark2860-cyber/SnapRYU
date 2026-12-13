@@ -33,6 +33,7 @@
 #include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
 #include "common/common_types.h"
+#include "common/env.h"
 #include "common/logging.h"
 
 namespace VideoCommon::CondPop {
@@ -84,8 +85,7 @@ struct State {
 };
 
 inline bool EnvOn(const char* name) {
-    const char* const value = std::getenv(name);
-    return value != nullptr && value[0] == '1' && value[1] == '\0';
+    return Common::EnvBool(name, false);
 }
 
 inline State& Get() {

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -163,21 +164,39 @@ protected:
 
 private:
     void SignalFenceImpl(std::function<void()>&& func, bool require_completion) {
-        const bool delay_fence = require_completion ||
+        bool delay_fence = require_completion ||
             (Settings::IsGPUFenceBehaviorDefault() ? Settings::IsGPULevelHigh()
              : Settings::IsGPUFenceBehaviorBalanced() || Settings::IsGPUFenceBehaviorAccurate() ||
                    Settings::IsGPUFenceBehaviorStrict());
-        const bool should_flush = ShouldFlush();
+        bool should_flush = ShouldFlush();
         if constexpr (!can_async_check) {
             TryReleasePendingFences<false>();
         }
         CommitAsyncFlushes();
+        // s57: a fence carrying eager write-backs completes them (PopAsyncFlushes writes guest memory) before its func
+        // (syncpoint increment / semaphore release) runs, whatever the fence behaviour; while one is in flight later
+        // fences are delayed too, so their funcs cannot overtake it. Such a fence is never a stub.
+        bool s57_eager = false;
+        {
+            std::scoped_lock lock{texture_cache.mutex};
+            const bool s57_trailing = s57_inflight.load(std::memory_order_acquire) != 0;
+            s57_eager = texture_cache.S57TakeEagerFence(delay_fence, s57_trailing);
+            if (s57_eager || s57_trailing) {
+                delay_fence = true;
+            }
+        }
+        should_flush = should_flush || s57_eager;
         TFence new_fence = CreateFence(!should_flush);
         if constexpr (can_async_check) {
             guard.lock();
         }
         if (delay_fence) {
             uncommitted_operations.emplace_back(std::move(func));
+        }
+        if (s57_eager) {
+            s57_inflight.fetch_add(1, std::memory_order_acq_rel);
+            uncommitted_operations.emplace_back(
+                [this] { s57_inflight.fetch_sub(1, std::memory_order_acq_rel); });
         }
         // Reuse completion only AFTER all flushes and this batch's CPU callbacks.
         // Keep the marker inside the FIFO even when guest fences are Immediate.
@@ -293,6 +312,7 @@ private:
 
     std::queue<TFence> fences;
     std::deque<std::function<void()>> uncommitted_operations;
+    std::atomic<u32> s57_inflight{0}; // s57: queued fences carrying eager write-backs whose ops have not run
     std::deque<std::deque<std::function<void()>>> pending_operations;
 
     std::mutex guard;

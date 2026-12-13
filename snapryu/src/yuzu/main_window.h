@@ -533,6 +533,12 @@ private:
 
     // Whether emulation is currently running in yuzu.
     bool emulation_running = false;
+    // Whether UI-initiated async stop (QThread::finished -> OnEmulationStopped) is active.
+    bool stopping_async = false;
+    // Whether synchronous ShutdownGame / OnEmulationStopped wait is pumping events on the UI thread.
+    bool shutting_down_sync = false;
+    // Whether MainWindow::closeEvent has accepted teardown and is closing the application window.
+    bool closing_main_window = false;
     // Copy startup policy status before the worker can release the renderer.
     VideoCore::VulkanBackendStatus vulkan_backend_status{};
     // The path to the game currently running

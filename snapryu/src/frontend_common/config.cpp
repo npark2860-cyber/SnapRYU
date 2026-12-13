@@ -19,6 +19,25 @@
 #include "common/string_util.h"
 #endif
 
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <thread>
+#ifdef _WIN32
+#include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#undef LoadString   // (windows.h's macro; Settings::BasicSetting::LoadString below)
+#else
+#include <unistd.h>
+#endif
+
 #include <boost/algorithm/string/replace.hpp>
 
 #include "common/assert.h"
@@ -75,25 +94,52 @@ void Config::WriteToIni() const {
         config_type = "Input Profile";
         break;
     }
+    if (save_disabled) {
+        LOG_ERROR(Frontend, "[RED] {} configuration not saved to {}: the file could not be read at start, so it is kept as it is", config_type, config_loc);
+        return;
+    }
     LOG_INFO(Config, "Writing {} configuration to: {}", config_type, config_loc);
+    // SnapRYU: written to <file>.tmp, flushed to disk, then moved over the file, so a process that ends mid-save leaves the old file, not an empty one
+    // (writing the file itself with "wb" emptied it first)
+    const std::string tmp_loc = config_loc + ".tmp";
     FILE* fp = nullptr;
 #ifdef _WIN32
-    fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb");
+    fp = _wfopen(Common::UTF8ToUTF16W(tmp_loc).data(), L"wb");
 #else
-    fp = fopen(config_loc.c_str(), "wb");
+    fp = fopen(tmp_loc.c_str(), "wb");
 #endif
 
     if (fp == nullptr) {
-        LOG_ERROR(Frontend, "Config file could not be saved!");
+        LOG_ERROR(Frontend, "Config file could not be saved! ({} could not be created, errno {}; {} kept as it was)", tmp_loc, errno, config_loc);
         return;
     }
 
     CSimpleIniA::FileWriter writer(fp);
     const SI_Error rc = config->Save(writer, false);
-    if (rc < 0) {
-        LOG_ERROR(Frontend, "Config file could not be saved!");
+    bool ok = rc >= 0 && fflush(fp) == 0;
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(fp)) == 0;
+#else
+    ok = ok && fsync(fileno(fp)) == 0;
+#endif
+    const int err = errno;
+    ok = fclose(fp) == 0 && ok;
+    if (!ok) {
+        LOG_ERROR(Frontend, "Config file could not be saved! (writing {} failed: save {}, errno {}; {} kept as it was)", tmp_loc, static_cast<int>(rc), err, config_loc);
+        std::remove(tmp_loc.c_str());
+        return;
     }
-    fclose(fp);
+#ifdef _WIN32
+    if (!MoveFileExW(Common::UTF8ToUTF16W(tmp_loc).data(), Common::UTF8ToUTF16W(config_loc).data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        LOG_ERROR(Frontend, "Config file could not be saved! ({} could not replace it, error {}; {} kept as it was)", tmp_loc, GetLastError(), config_loc);
+        _wremove(Common::UTF8ToUTF16W(tmp_loc).data());
+    }
+#else
+    if (std::rename(tmp_loc.c_str(), config_loc.c_str()) != 0) {
+        LOG_ERROR(Frontend, "Config file could not be saved! ({} could not replace it, errno {}; {} kept as it was)", tmp_loc, errno, config_loc);
+        std::remove(tmp_loc.c_str());
+    }
+#endif
 }
 
 void Config::SetUpIni() {
@@ -101,18 +147,39 @@ void Config::SetUpIni() {
     config->SetUnicode(true);
     config->SetSpaces(false);
 
+    // SnapRYU: an existing file is never emptied here. A read open that failed (the file held by another process: a second SnapRYU, an indexer, antivirus)
+    // fell through to "wb", which emptied it, and Reload() then saved the defaults over it (11-16 08:38: qt-config.ini lost its game dirs and per-game
+    // settings). Retried 5 times 100 ms apart; still unreadable: this run reads the defaults and does not save the file
+    std::error_code ec;
+    const std::filesystem::path path{FS::ToU8String(config_loc)};
+    const bool existed = std::filesystem::exists(path, ec);
+    const std::uintmax_t size = existed ? std::filesystem::file_size(path, ec) : 0;
     FILE* fp = nullptr;
+    int err = 0;
+    for (int attempt = 0; attempt < (existed ? 5 : 1) && fp == nullptr; ++attempt) {
+        if (attempt != 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
 #ifdef _WIN32
-    _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
-    if (fp == nullptr) {
-        fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
-    }
+        err = _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
 #else
-    fp = fopen(config_loc.c_str(), "rb");
-    if (fp == nullptr) {
-        fp = fopen(config_loc.c_str(), "wb");
-    }
+        fp = fopen(config_loc.c_str(), "rb");
+        err = fp == nullptr ? errno : 0;
 #endif
+    }
+    if (fp == nullptr && existed) {
+        save_disabled = true;
+        LOG_ERROR(Frontend, "[RED] Config file {} exists but could not be read after 5 tries (errno {}): the defaults are used and it is not saved this run",
+                  config_loc, err);
+        return;
+    }
+    if (fp == nullptr) {   // no file yet: created, as before
+#ifdef _WIN32
+        fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
+#else
+        fp = fopen(config_loc.c_str(), "wb");
+#endif
+    }
 
     if (fp == nullptr) {
         LOG_ERROR(Frontend, "Config file could not be loaded!");
@@ -123,6 +190,21 @@ void Config::SetUpIni() {
         LOG_ERROR(Frontend, "Config file could not be loaded!");
     }
     fclose(fp);
+    if (existed) {
+        std::size_t keys = 0;
+        CSimpleIniA::TNamesDepend sections;
+        config->GetAllSections(sections);
+        for (const auto& section : sections) {
+            CSimpleIniA::TNamesDepend names;
+            config->GetAllKeys(section.pItem, names);
+            keys += names.size();
+        }
+        if (size == 0) {
+            LOG_ERROR(Frontend, "[RED] Config file {} is 0 bytes at start: its settings were lost before this run, the defaults are used", config_loc);
+        } else {
+            LOG_INFO(Config, "Config file {}: {} bytes, {} keys", config_loc, size, keys);
+        }
+    }
 }
 
 bool Config::IsCustomConfig() const {

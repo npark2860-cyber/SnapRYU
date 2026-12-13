@@ -3,6 +3,10 @@
 
 #include "process_utilization.h"
 
+#include "common/env.h"
+#include "common/lsfg_runtime.h"
+#include "common/thread.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -171,9 +175,12 @@ ProcessUtilizationSnapshot ProcessUtilization::Read() const {
 
 void ProcessUtilization::Run(std::stop_token stop) {
     try {
+        Common::SetCurrentThreadName("ProcessUtil");
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
 #ifdef _WIN32
         GpuCounter gpu;
         const auto processor_count = std::max<DWORD>(1, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+        const bool allow_lsfg_pdh_gpu = Common::EnvBool("DM_LSFG_PDH_GPU", false);
 #endif
         while (!stop.stop_requested()) {
             {
@@ -188,13 +195,17 @@ void ProcessUtilization::Run(std::stop_token stop) {
             std::uint64_t previous_cpu = 0;
             bool previous_valid = ReadCpuTime(previous_cpu);
             auto previous_time = Clock::now();
-            gpu.Open();
+            const bool lsfg_initial = Settings::LsfgRuntime::active.load(std::memory_order_relaxed);
+            if (!lsfg_initial || allow_lsfg_pdh_gpu) {
+                gpu.Open();
+            }
             auto retry_at = previous_time + 30s;
 #endif
             while (!stop.stop_requested() && clients.load(std::memory_order_relaxed) > 0) {
+                const bool lsfg_active = Settings::LsfgRuntime::active.load(std::memory_order_relaxed);
                 {
                     std::unique_lock lock{wait_mutex};
-                    wake.wait_for(lock, stop, 1s,
+                    wake.wait_for(lock, stop, lsfg_active ? 2s : 1s,
                                   [this] { return clients.load(std::memory_order_relaxed) <= 0; });
                 }
                 if (stop.stop_requested() || clients.load(std::memory_order_relaxed) <= 0) {
@@ -223,11 +234,18 @@ void ProcessUtilization::Run(std::stop_token stop) {
                 previous_cpu = current_cpu;
                 previous_valid = current_valid;
                 previous_time = now;
-                if (!gpu.IsOpen() && now >= retry_at) {
-                    gpu.Open();
-                    retry_at = now + 30s;
-                } else {
-                    gpu_value = gpu.Sample();
+                // Wildcard PDH \GPU Engine(*) queries enumerate all OS WDDM engines and trigger
+                // periodic GPU preemption spikes while LSFG saturates the GPU. Skip during active
+                // LSFG unless DM_LSFG_PDH_GPU=1.
+                const bool sample_gpu =
+                    allow_lsfg_pdh_gpu || !Settings::LsfgRuntime::active.load(std::memory_order_relaxed);
+                if (sample_gpu) {
+                    if (!gpu.IsOpen() && now >= retry_at) {
+                        gpu.Open();
+                        retry_at = now + 30s;
+                    } else if (gpu.IsOpen()) {
+                        gpu_value = gpu.Sample();
+                    }
                 }
 #endif
                 cpu_percent.store(cpu_value, std::memory_order_relaxed);
@@ -244,6 +262,17 @@ void ProcessUtilization::Run(std::stop_token stop) {
         // Optional UI telemetry must not terminate emulation if allocation/provider setup fails.
         sampled_at_ms.store(0, std::memory_order_release);
     }
+}
+
+std::int64_t TotalPhysicalMemoryBytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return static_cast<std::int64_t>(status.ullTotalPhys);
+    }
+#endif
+    return -1;
 }
 
 } // namespace Frontend

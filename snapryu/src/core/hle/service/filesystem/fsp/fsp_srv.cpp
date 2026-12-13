@@ -18,6 +18,7 @@
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/loader/nup.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fs_directory.h"
@@ -487,6 +488,13 @@ Result FSP_SRV::OpenDataStorageByDataId(OutInterface<IStorage> out_interface,
     auto data = romfs_controller->OpenRomFS(title_id, storage_id, FileSys::ContentRecordType::Data);
 
     if (!data) {
+        auto& loader = system.GetAppLoader();
+        if (loader.GetFileType() == Loader::FileType::NUP) {
+            if (auto addon = static_cast<Loader::AppLoader_NUP&>(loader).OpenAddon(title_id)) {
+                *out_interface = std::make_shared<IStorage>(system, std::move(addon));
+                R_SUCCEED();
+            }
+        }
         const auto archive = FileSys::SystemArchive::SynthesizeSystemArchive(title_id);
 
         if (archive != nullptr) {

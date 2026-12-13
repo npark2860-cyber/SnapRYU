@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // DO NOT REORDER
 
+// ARMv8.3 RCpc LDAPRB/LDAPRH/LDAPR (Switch 2 code). Decoded so NCE on Windows sees the x18 forms
+// and sends them to the x18 fallback (an undecoded LDAPR touching x18 ran natively on the TEB).
+INST(LDAPR_sz, "LDAPRB, LDAPRH, LDAPR", "zz11100010111111110000nnnnnttttt")
+
 INST(FMOV_3, "FMOV (vector, immediate)", "0Q00111100000abc111111defghddddd")
 INST(FMOV_2, "FMOV (vector, immediate)", "0Qo0111100000abc111101defghddddd")
 INST(MOVI, "MOVI, MVNI, ORR, BIC (vector, immediate)", "0Qo0111100000abcmmmm01defghddddd")

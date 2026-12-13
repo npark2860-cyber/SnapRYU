@@ -68,7 +68,7 @@ void nvdisp_disp0::Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers
 
     for (auto& layer : sorted_layers) {
         output_layers.emplace_back(Tegra::FramebufferConfig{
-            .address = nvmap.GetHandleAddress(layer.buffer_handle),
+            .address = layer.nvn_image != 0 ? 0 : nvmap.GetHandleAddress(layer.buffer_handle),
             .offset = layer.offset,
             .width = layer.width,
             .height = layer.height,
@@ -77,6 +77,9 @@ void nvdisp_disp0::Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers
             .transform_flags = layer.transform,
             .crop_rect = layer.crop_rect,
             .blending = ConvertBlending(layer.blending),
+            .nvn_image = layer.nvn_image,
+            .nvn_format = layer.nvn_format,
+            .nvn_ticket = layer.nvn_ticket,
         });
 
         for (size_t i = 0; i < layer.acquire_fence.num_fences; i++) {

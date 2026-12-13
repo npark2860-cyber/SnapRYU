@@ -4,20 +4,37 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <thread>
+
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc.h"
+#include "core/hle/kernel/thread_startup_policy.h"
 
 namespace Kernel::Svc {
 namespace {
 
 constexpr bool IsValidVirtualCoreId(int32_t core_id) {
     return (0 <= core_id && core_id < static_cast<int32_t>(Core::Hardware::NUM_CPU_CORES));
+}
+
+// Switch 2 hardware has eight cores. Six are emulated (the most an application is given), so
+// fold any id past them back onto the low cores, both in core ids and in affinity masks.
+constexpr int32_t FoldExtraCoreId(int32_t core_id) {
+    constexpr auto num_cores = static_cast<int32_t>(Core::Hardware::NUM_CPU_CORES);
+    return core_id >= num_cores && core_id < 2 * num_cores ? core_id - num_cores : core_id;
+}
+
+constexpr u64 FoldExtraCoreMask(u64 mask) {
+    constexpr u64 low = (1ULL << Core::Hardware::NUM_CPU_CORES) - 1;
+    return (mask & low) | ((mask >> Core::Hardware::NUM_CPU_CORES) & low);
 }
 
 } // Anonymous namespace
@@ -36,6 +53,7 @@ Result CreateThread(Core::System& system, Handle* out_handle, u64 entry_point, u
     if (core_id == IdealCoreUseProcessValue) {
         core_id = process.GetIdealCoreId();
     }
+    core_id = FoldExtraCoreId(core_id);
 
     // Validate arguments.
     R_UNLESS(IsValidVirtualCoreId(core_id), ResultInvalidCoreId);
@@ -73,6 +91,14 @@ Result CreateThread(Core::System& system, Handle* out_handle, u64 entry_point, u
 
     // Register the new thread.
     KThread::Register(kernel, thread);
+    {   // s52 (lane A): the game's threads, their priority and cores (the first 200)
+        static std::atomic<int> s52_n{0};
+        static const bool s52_log = [] { const char* e = std::getenv("SNAPRYU_S49"); return e && e[0] == '1'; }();   // s54: only with the s49 measurement
+        if (s52_log && s52_n.fetch_add(1, std::memory_order_relaxed) < 200) {
+            LOG_INFO(Kernel_SVC, "s52: thread created id={} priority={} ideal core={} core mask={:#x} entry={:#x}", thread->GetThreadId(), priority, core_id,
+                     thread->GetAffinityMask().GetAffinityMask(), entry_point);
+        }
+    }
 
     // Add the thread to the handle table.
     R_TRY(process.GetHandleTable().Add(system.Kernel(), out_handle, thread));
@@ -93,6 +119,44 @@ Result StartThread(Core::System& system, Handle thread_handle) {
 
     // Try to start the thread.
     R_TRY(thread->Run(system.Kernel()));
+
+    if (GetCurrentProcess(system.Kernel()).GetProgramId() == MarioTennisFeverProgramId) {
+        KScopedSchedulerLock sl{system.Kernel()};
+        KThread& caller = GetCurrentThread(system.Kernel());
+        if (NeedsStartupGrace(MarioTennisFeverProgramId, caller.GetActiveCore(), caller.GetPriority(),
+                              thread->GetActiveCore(), thread->GetPriority())) {
+            caller.RecordStartupThread(system.Kernel(), thread.GetPointerUnsafe());
+        }
+    }
+
+    // On hardware a started thread that can run begins within microseconds. An emulated core takes
+    // longer (wake-up, JIT), so let the thread reach its first SVC before the caller carries on.
+    // Mario Tennis Fever's boot stub reuses the stack arguments it gave its threads right after
+    // starting them.
+    auto& kernel = system.Kernel();
+    const s32 core = thread->GetActiveCore();
+    if (core == GetCurrentCoreId(kernel) || !kernel.IsMulticore()) {
+        // Sleeping lets this core run the new thread; in single-core mode the idle core passes
+        // control to the next one.
+        for (int i = 0; i < 10 && !thread->HasEnteredKernel() && !thread->IsTerminationRequested();
+             ++i) {
+            const s64 timeout = kernel.HardwareTimer().GetTick() + 100'000 + 2;
+            static_cast<void>(GetCurrentThread(kernel).Sleep(kernel, timeout));
+        }
+    } else if (core >= 0 && core < static_cast<s32>(Core::Hardware::NUM_CPU_CORES)) {
+        const KThread* const running = kernel.Scheduler(core).GetSchedulerCurrentThread();
+        const bool preempts = running == nullptr || running == thread.GetPointerUnsafe() ||
+                              running == kernel.Scheduler(core).GetIdleThread() ||
+                              thread->GetPriority() < running->GetPriority();
+        if (preempts) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+            while (!thread->HasEnteredKernel() && !thread->IsTerminationRequested() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+        }
+    }
 
     R_SUCCEED();
 }
@@ -261,6 +325,10 @@ Result SetThreadCoreMask(Core::System& system, Handle thread_handle, s32 core_id
         R_UNLESS((affinity_mask | process_core_mask) == process_core_mask, ResultInvalidCoreId);
         R_UNLESS(affinity_mask != 0, ResultInvalidCombination);
 
+        // Validated against the real mask above; fold to the emulated cores from here on.
+        affinity_mask = FoldExtraCoreMask(affinity_mask);
+        core_id = FoldExtraCoreId(core_id);
+
         // Validate the core id.
         if (IsValidVirtualCoreId(core_id)) {
             R_UNLESS(((1ULL << core_id) & affinity_mask) != 0, ResultInvalidCombination);
@@ -276,6 +344,13 @@ Result SetThreadCoreMask(Core::System& system, Handle thread_handle, s32 core_id
     R_UNLESS(thread.IsNotNull(), ResultInvalidHandle);
 
     // Set the core mask.
+    {   // s52 (lane A): the first 200
+        static std::atomic<int> s52_n{0};
+        static const bool s52_log = [] { const char* e = std::getenv("SNAPRYU_S49"); return e && e[0] == '1'; }();   // s54: only with the s49 measurement
+        if (s52_log && s52_n.fetch_add(1, std::memory_order_relaxed) < 200) {
+            LOG_INFO(Kernel_SVC, "s52: SetThreadCoreMask id={} ideal core={} core mask={:#x}", thread->GetThreadId(), core_id, affinity_mask);
+        }
+    }
     R_RETURN(thread->SetCoreMask(system.Kernel(), core_id, affinity_mask));
 }
 

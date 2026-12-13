@@ -45,6 +45,8 @@ public:
 public:
     Event& GetSystemEvent();
     Event& GetOperationModeChangedSystemEvent();
+    /// Switch 2 titles (am 210): signaled with every operation/performance mode change.
+    Event& GetOperationModeRefreshEvent();
     Event& GetHDCPStateChangedEvent();
 
 public:
@@ -151,6 +153,7 @@ private:
 private:
     Event m_system_event;
     Event m_operation_mode_changed_system_event;
+    Event m_operation_mode_refresh_event;
     Event m_hdcp_state_changed_event;
 
     std::list<AppletMessage> m_unordered_messages{};
