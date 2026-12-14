@@ -3852,6 +3852,7 @@ static void sleep_until_ns(uint64_t dl) {   // absolute time on the monotonic cl
 // DM_PRESENT_HZ=0 (uncapped frame rate) serves only as an explicit performance profiling switch: some of the game's UI logic counts frames (with the same save, uncapped gives
 // 4181 SaveIndicatorPanel entries and capped at 60 fps gives 0, which matches the ground truth), so uncapped is a semantically wrong way to run and must not be used as a criterion / cross-check / default. Unit tests set it directly with nvn_present_config
 static _Atomic int g_hz = -1, g_display_mode;
+static int g_manual_pacing; // published by the release store to g_hz
 static _Atomic int g_game_itv = 1;   // when pacing by the game's interval, the interval the game currently sets (in game mode 2 = 30 fps; nvn_game_fps reports it to the graphics layer, which sets the display link from it)
 void nvn_present_config(int hz, int display_mode) { atomic_store_explicit(&g_display_mode, display_mode, memory_order_relaxed); atomic_store_explicit(&g_hz, hz, memory_order_release); }
 static _Atomic uint64_t g_itv2_since;   // start of the game's current run of even intervals >= 2 (now_ns; 0 = it is 1 or odd now)
@@ -3968,6 +3969,7 @@ static void present_cfg(const win_t *o) {
     if (!hz) LOG("[nvn] [WARNING] DM_PRESENT_HZ=0: frame rate uncapped, frame pacing unlike the device, UI logic may drift (for profiling only, not for verdicts / cross-checks)");
     const char *m = getenv("DM_PRESENT_INTERVAL");
     const int dmode = m ? !strcmp(m, "display") : DM_GAME_PRESENT_DISPLAY;
+    g_manual_pacing = e != NULL || m != NULL;
     atomic_store_explicit(&g_display_mode, dmode, memory_order_relaxed);
     atomic_store_explicit(&g_hz, hz, memory_order_release);
     pthread_mutex_unlock(&mu);
@@ -3993,15 +3995,24 @@ static int lsfg_min_itv(void) {
 #else
 static int lsfg_min_itv(void) { return 0; }
 #endif
-// bak123 (12-07): the hold above is off by default. DK picks its own interval by its own clock and the hold did not change the visible stutter;
-// DM_LSFG_ITV2=1 restores it. Logs which way once.
+static int bananza_turnip(void) {
+#if defined(DM_SNAPRYU) && defined(_WIN32)
+    extern int g_vk_turnip;
+    return g_vk_turnip && nvnh_title_id() == 0x040074A01BF12000ULL;
+#else
+    return 0;
+#endif
+}
+// A faster interval requested by Bananza is still reported to the guest.
+// Only the host's frame cadence is limited, and only while LSFG is active.
 static int lsfg_hold_on(void) {
     static _Atomic int on = -1;
     int v = atomic_load(&on);
     if (v < 0) {
-        const char *e = getenv("DM_LSFG_ITV2"); v = e && atoi(e) != 0;
+        const char *e = getenv("DM_LSFG_ITV2");
+        v = e ? atoi(e) != 0 : bananza_turnip() && !g_manual_pacing && !dm_detclock_enabled();
         atomic_store(&on, v);
-        LOG("[nvn] bak123: present interval hold while LSFG is on: %s", v ? "on (DM_LSFG_ITV2=1, bak122's hold at 2)" : "off, the game's own interval (DM_LSFG_ITV2=1 restores bak122's hold at 2)");
+        LOG("[nvn] minimum interval 2 while LSFG is active: %s (%s)", v ? "on" : "off", e ? "DM_LSFG_ITV2" : "automatic");
     }
     return v;
 }
@@ -4009,7 +4020,7 @@ static int win_itv_eff(int v) {
     const int game = v > 0 ? v : 1, min = lsfg_hold_on() ? lsfg_min_itv() : 0, eff = game < min ? min : game;
     static _Atomic int told = -1;
     const int held = eff != game;
-    if (atomic_exchange(&told, held) != held) LOG("[nvn] bak122: %s", held ? "LSFG on: present interval held at 2 (the game asks for 1)" : "present interval as the game asks (LSFG off or paused)");
+    if (atomic_exchange(&told, held) != held) LOG("[nvn] bak122: %s", held ? "LSFG on: present interval held at 2 (the game asks for 1)" : "present interval as requested");
     return eff;
 }
 static int present_itv(const win_t *o) { int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : win_itv_eff(o->interval); }   // vsyncs per frame that presentation follows (bak122: win_itv_eff)
@@ -4045,6 +4056,31 @@ static int link_wait(const win_t *o, uint64_t timeout_ns) {
     pthread_mutex_unlock(&g_acq_mu);
     return mtl_link_wait_tick(present_itv(o), timeout_ns);
 }
+// Bananza on Turnip: keep interval 2 at its native 30 Hz by default.
+// Allow a lower test limit only while LSFG is active.
+static int bananza_lsfg_pacing(int itv, int hz) {
+#if defined(DM_SNAPRYU) && defined(_WIN32)
+    if (itv != 2 || hz != 60 || !bananza_turnip() || !lsfg_hold_on()) return 0;
+    if (g_manual_pacing || dm_detclock_enabled() || fps_present_cap()) return 0;
+    static _Atomic long gen_seen = -1;
+    static _Atomic int rate = 30;
+    const long gen = dm_env_gen;
+    if (gen != atomic_load_explicit(&gen_seen, memory_order_acquire)) {
+        const int r = dm_env_int("DM_VK_DK_LSFG_HZ", 30);
+        atomic_store(&rate, r >= 20 && r <= 30 ? r : 30);
+        atomic_store_explicit(&gen_seen, gen, memory_order_release);
+    }
+    const int target = lsfg_min_itv() == 2 ? atomic_load(&rate) : 0;
+    static _Atomic int logged = -1;
+    if (atomic_exchange(&logged, target) != target)
+        LOG("[nvn] Bananza Turnip interval 2: %s at %d Hz", target ? "LSFG pair pacing" : "normal pacing", target ? target : 30);
+    return target;
+#else
+    (void)itv;
+    (void)hz;
+    return 0;
+#endif
+}
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
     int was = atomic_load(&g_game_itv), want = win_itv_eff(o->interval);   // bak122
@@ -4054,6 +4090,8 @@ static uint64_t present_period(const win_t *o) {
         else if (was < 2 || was % 2) atomic_store(&g_itv2_since, now_ns() | 1);   // | 1: the start is never 0
     }
     int itv = present_itv(o), hz = g_hz;
+    const int fg_hz = bananza_lsfg_pacing(itv, hz);
+    if (fg_hz) hz = 2 * fg_hz;
     return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
 }
 // The period the acquire thread declares to the scheduler (set_time_constraint): the present period, except that a hold the frame step raised for late frames keeps the cap's deadline.

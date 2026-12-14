@@ -4273,20 +4273,24 @@ void MainWindow::UpdateWindowTitle(std::string_view title_name, std::string_view
 
     const auto override_title =
         fmt::format(fmt::runtime(std::string(Common::g_title_bar_format_idle)), build_id);
-    const auto window_title = override_title.empty() ? yuzu_title : override_title;
-
     if (title_name.empty()) {
-        setWindowTitle(QString::fromStdString(window_title));
-    } else {
-        const auto run_title = [window_title, title_name, title_version, gpu_vendor]() {
-            if (title_version.empty()) {
-                return fmt::format("{} | {} | {}", window_title, title_name, gpu_vendor);
-            }
-            return fmt::format("{} | {} | {} | {}", window_title, title_name, title_version,
-                               gpu_vendor);
-        }();
-        setWindowTitle(QString::fromStdString(run_title));
+        setWindowTitle(QString::fromStdString(override_title.empty() ? yuzu_title : override_title));
+        return;
     }
+
+    // Qt on Windows already adds the application display name to the game caption.
+#ifdef _WIN32
+    const auto& prefix = override_title;
+#else
+    const auto& prefix = override_title.empty() ? yuzu_title : override_title;
+#endif
+    auto run_title = title_version.empty()
+                         ? fmt::format("{} | {}", title_name, gpu_vendor)
+                         : fmt::format("{} | {} | {}", title_name, title_version, gpu_vendor);
+    if (!prefix.empty()) {
+        run_title = fmt::format("{} | {}", prefix, run_title);
+    }
+    setWindowTitle(QString::fromStdString(run_title));
 }
 
 std::string MainWindow::CreateTASFramesString(

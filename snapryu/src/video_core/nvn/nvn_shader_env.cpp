@@ -8,6 +8,7 @@
 #include <string_view>   // NVN2
 
 #include "common/logging.h"
+#include "common/settings.h"
 #include "video_core/nvn/nvn_shader_env.h"
 #include "video_core/surface.h"
 
@@ -275,7 +276,11 @@ NvnEnvironment::NvnEnvironment(const NvnShaderSource& source, const nvn_eden_que
     start_address = 0;
     texture_bound = 2;   // NVN's handle tables are c[2] (host dmsh_abi.h DMSH_C2_*)
     is_proprietary_driver = true;   // as GraphicsEnvironment / FileEnvironment derive it from texture_bound == 2
-    has_hle_engine_state = false;   // c0 0x640/0x644/0x648 are written by the replay (S4 §3.5)
+    // Z-A's instanced vertex programs add c0[0x644] to the local instance ID.
+    // Only the GPU knows the firstInstance of an indirect draw. The CPU-side
+    // driver segment has zero for it, causing unrelated meshes to share a transform.
+    nvn_base_instance = nvn_stage == 0 && Settings::GetCurrentProgramID() == 0x0100F43008C44000ULL;
+    has_hle_engine_state = nvn_base_instance;
     viewport_transform_state = 1;
 
     stage = StageFromNvn(nvn_stage);
@@ -417,7 +422,8 @@ std::optional<Shader::ReplaceConstant> NvnEnvironment::GetReplaceConstBuffer(u32
     // The indirect record is GPU-written: the replay's c0 holds zero for its base
     // instance. Vulkan's draw built-ins carry the actual record. Vertex only;
     // compute's c0 has a different layout. Record replacements for cached recipes.
-    if (!nvn2_draw_parameters || nvn_stage != 0 || bank != 0) {
+    if (nvn_stage != 0 || bank != 0 ||
+        (!nvn2_draw_parameters && !(nvn_base_instance && offset == 0x644))) {
         return std::nullopt;
     }
     Shader::ReplaceConstant value;

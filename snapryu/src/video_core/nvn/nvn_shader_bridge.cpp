@@ -237,6 +237,12 @@ u64 PrepareProgram(nvn_eden_shader& shader, NvnEnvironment& env) {
                         reinterpret_cast<const char*>(&primitive), sizeof(primitive),
                         configuration ^ static_cast<u64>(shader.source.nvn_stage));
                 }
+                // Old NVN recipes read zero from the host's driver segment.
+                // Keep their keys separate without evicting unrelated programs.
+                if (env.UsesNvnBaseInstance()) {
+                    constexpr std::string_view tag{"NVN.BaseInstance.v1"};
+                    shader.hash = Common::CityHash64WithSeed(tag.data(), tag.size(), *shader.hash);
+                }
                 shader.analyzed_size = env.CachedSizeBytes();
             } else {
                 LOG_ERROR(Shader, "NVN shader (stage {}): no code hash", shader.source.nvn_stage);
@@ -1083,6 +1089,12 @@ int nvn_eden_resolution_x2(void) {
 // bak122 (12-07): LSFG frame generation is wanted now (the setting on and not paused by the hotkey, main_window.cpp:1437-1447).
 // The NVN host holds the game's present interval at 2 then (hle_nvn.c win_itv_eff), so the game makes an even 30 fps for LSFG to double.
 int nvn_eden_lsfg_on(void) {
+    // Bananza uses the callback to pace the second present. A missing or
+    // inactive generation library has no second present to reserve time for.
+    if (Settings::GetCurrentProgramID() == 0x040074A01BF12000ULL &&
+        !Settings::LsfgRuntime::active.load(std::memory_order_relaxed)) {
+        return 0;
+    }
     return Settings::values.frame_gen.GetValue() && !Settings::LsfgRuntime::paused.load(std::memory_order_relaxed) ? 1 : 0;
 }
 

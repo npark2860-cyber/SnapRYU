@@ -116,7 +116,9 @@ vk::Image Image(MemoryAllocator& allocator, VkExtent2D extent, VkFormat format) 
 }
 // bak131: the commands of Transfer, also recorded into the LSFG queue's own command buffers.
 void RecordTransfer(vk::CommandBuffer cmd, VkImage src, VkImage dst, VkExtent2D extent,
-                    bool initialized, bool copy) {
+                    bool initialized, bool copy, VkExtent2D dest = {}) {
+        if (!dest.width) dest = extent;
+        const bool resize = dest.width != extent.width || dest.height != extent.height;
         const std::array before{
             Barrier(src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
@@ -127,15 +129,16 @@ void RecordTransfer(vk::CommandBuffer cmd, VkImage src, VkImage dst, VkExtent2D 
         cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                             0, {}, {}, before);
         constexpr VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        if (copy) {
+        if (copy && !resize) {
             const VkImageCopy region{layer, {}, layer, {}, {extent.width, extent.height, 1}};
             cmd.CopyImage(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
         } else {
             const VkImageBlit region{layer, {{0,0,0},{s32(extent.width),s32(extent.height),1}},
-                                     layer, {{0,0,0},{s32(extent.width),s32(extent.height),1}}};
+                                     layer, {{0,0,0},{s32(dest.width),s32(dest.height),1}}};
             cmd.BlitImage(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region, VK_FILTER_NEAREST);
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region,
+                          resize ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
         }
         const std::array after{
             Barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
@@ -146,9 +149,11 @@ void RecordTransfer(vk::CommandBuffer cmd, VkImage src, VkImage dst, VkExtent2D 
                             0, {}, {}, after);
 }
 void Transfer(Scheduler& scheduler, VkImage src, VkImage dst, VkExtent2D extent,
-              bool initialized, bool copy) {
+              bool initialized, bool copy, VkExtent2D dest = {}) {
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([=](vk::CommandBuffer cmd) { RecordTransfer(cmd, src, dst, extent, initialized, copy); });
+    scheduler.Record([=](vk::CommandBuffer cmd) {
+        RecordTransfer(cmd, src, dst, extent, initialized, copy, dest);
+    });
 }
 // Same rule as Eden's own frame generation (present/frame_gen.cpp ConfiguredFlowScale):
 // auto follows the rendered/presented width in 5% steps, manual is the percent setting.
@@ -198,10 +203,11 @@ struct Arm64Lsfg::Impl {
     std::array<u64, 8> ring_val{};   ///< worker: q1 value each pair was last submitted with
     u64 ring_n{};                    ///< worker
     u64 reset_floor{};               ///< GPU thread: q1_planned at the last history reset
-    u64 b131_slot_waits{}, b131_ring_waits{}, b131_fallbacks{}, b131_gens{};
+    std::atomic<u64> b131_slot_waits{}; // GPU thread increments, worker samples
+    u64 b131_ring_waits{}, b131_fallbacks{}, b131_gens{};
     s64 b131_time{};
     vk::Image encoded_input, encoded_output, output;
-    VkExtent2D extent{}, peak_guest{};
+    VkExtent2D extent{}, presentation{}, peak_guest{};
     VkFormat format{};
     float flow{};
     u64 sequence{};
@@ -301,7 +307,7 @@ struct Arm64Lsfg::Impl {
             q1_cmds = q1_pool.Allocate(16);
         }
         LOG_INFO(Render_Vulkan, "bak131: LSFG generation {}", q1_on
-                 ? "on its own graphics queue (queue 1): it waits on the GPU for the main queue's frame; the main queue never waits for it; a generated frame not done half an interval after it is due is dropped (DM_LSFG_QUEUE2=0: one queue)"
+                 ? "on graphics queue 1, synchronized to the original with the GPU timeline (DM_LSFG_QUEUE2=0: one queue)"
                  : (q1 ? "on the main queue: no timeline semaphore (or LSFG_BISECT), as before bak131"
                        : "on the main queue as before bak131 (no second queue, or DM_LSFG_QUEUE2=0)"));
         ci.get_instance_proc_addr = dispatch.vkGetInstanceProcAddr;
@@ -364,9 +370,11 @@ struct Arm64Lsfg::Impl {
     }
     void Ensure(u32 width, u32 height, float next_flow) {
         Load();
-        const auto next_format = EncodedFormat(swapchain.GetImageFormat());
-        if (allocated && width == extent.width && height == extent.height && next_format == format &&
-            next_flow == flow) return;
+        const auto native_format = swapchain.GetImageFormat();
+        const auto next_format = EncodedFormat(native_format);
+        if (allocated && (encoded_input || native_format == format) &&
+            width == presentation.width && height == presentation.height &&
+            next_format == format && next_flow == flow) return;
         // Queued generations and resets use the context and images replaced below.
         scheduler.Finish();
         scheduler.WaitWorker();
@@ -391,11 +399,35 @@ struct Arm64Lsfg::Impl {
                 (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))
                 throw std::runtime_error("LSFG color-conversion blit is unsupported");
         }
+        presentation = {width, height};
+        // Bananza already uses most of a 30 Hz GPU budget on Adreno. Limit
+        // the optical flow and interpolation surfaces only. Keep the originals
+        // and the format-preserving copies at the swapchain resolution.
+        constexpr u32 bananza_flow_width = 768;
+        if (Settings::GetCurrentProgramID() == 0x040074A01BF12000ULL &&
+            device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP && width > bananza_flow_width &&
+            (device.GetPhysical().GetFormatProperties(next_format).optimalTilingFeatures &
+             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+            (device.GetPhysical().GetFormatProperties(VK_FORMAT_R8G8B8A8_UNORM).optimalTilingFeatures &
+             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+            height = (std::max)(2u, 2 * static_cast<u32>(
+                std::lround((bananza_flow_width * 0.5) * height / width)));
+            width = bananza_flow_width;
+        }
         extent = {width, height}; format = next_format; flow = next_flow;
         for (auto& image : history) image = Image(allocator, extent, VK_FORMAT_R8G8B8A8_UNORM);
         output = Image(allocator, extent, VK_FORMAT_R8G8B8A8_UNORM);
-        encoded_input = Image(allocator, extent, format);
-        encoded_output = Image(allocator, extent, format);
+        // For a scaled UNORM pair the blit can change channel order and
+        // size in one pass. The two full-size scratch copies are necessary
+        // for SRGB, where a direct blit would apply a transfer function.
+        const bool direct = q1_on && extent.width != presentation.width && native_format == format;
+        if (direct) {
+            encoded_input = {};
+            encoded_output = {};
+        } else {
+            encoded_input = Image(allocator, presentation, format);
+            encoded_output = Image(allocator, presentation, format);
+        }
         allocated = true;
         LsfgCemuContextInfo ci{sizeof(ci), width, height, VK_FORMAT_R8G8B8A8_UNORM, flow};
         LsfgCemuError error{};
@@ -408,8 +440,8 @@ struct Arm64Lsfg::Impl {
             cmd.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                 0, barrier);
         });
-        LOG_INFO(Render_Vulkan, "LSFG ARM64 processing native presentation extent {}x{} (no 720p downscale), flow scale {}%",
-                 width, height, int(std::lround(flow * 100.0f)));
+        LOG_INFO(Render_Vulkan, "LSFG ARM64 processing {}x{}, presentation {}x{}, flow scale {}%, direct blit={}",
+                 width, height, presentation.width, presentation.height, int(std::lround(flow * 100.0f)), direct);
     }
     bool Process(Frame* frame, const Layout::FramebufferLayout& layout, BlitScreen& blit,
                  VkExtent2D guest, SnapGoCapture* capture, bool remote_only) {
@@ -446,11 +478,20 @@ struct Arm64Lsfg::Impl {
         }
         // Copy into UNORM first to preserve encoded RGB bytes on an SRGB swapchain.
         // Only the subsequent UNORM-to-UNORM blit swaps BGRA/RGBA channels.
-        Transfer(scheduler, *frame->image, *encoded_input, extent, id > 1, true);
-        Transfer(scheduler, *encoded_input, *history[id % hn], extent, id > hn,
-                 format == VK_FORMAT_R8G8B8A8_UNORM);
+        VkImage source = *frame->image;
+        if (encoded_input) {
+            Transfer(scheduler, source, *encoded_input, presentation, id > 1, true);
+            source = *encoded_input;
+        }
+        Transfer(scheduler, source, *history[id % hn], presentation, id > hn,
+                 format == VK_FORMAT_R8G8B8A8_UNORM, extent);
         if (id == 1) return false;
-        if (q1_on) return ProcessQ1(frame, layout, blit, id, remote_only);  // bak131
+        if (q1_on) {
+            // The generated image belongs to the other queue. Keep the
+            // original available to capture before signaling its semaphore.
+            if (capture) capture->Single(frame, swapchain.GetImageFormat(), layout);
+            return ProcessQ1(frame, layout, blit, id, remote_only);
+        }
 #if SNAPRYU_DIAGNOSTICS
         if (BisectMode() == LsfgBisect::Single) {
             scheduler.Flush();
@@ -486,9 +527,9 @@ struct Arm64Lsfg::Impl {
         if (try_only) Note123(true);
         blit.PrepareFrame(device, generated, layout);
         Transfer(scheduler, *output, *encoded_output, extent, encoded_output_ready,
-                 format == VK_FORMAT_R8G8B8A8_UNORM);
+                 format == VK_FORMAT_R8G8B8A8_UNORM, presentation);
         encoded_output_ready = true;
-        Transfer(scheduler, *encoded_output, *generated->image, extent, false, true);
+        Transfer(scheduler, *encoded_output, *generated->image, presentation, false, true);
         if (capture) {
             const s64 capture_half = s64(std::clamp(interval > 0 ? interval * .5 : 16'666'667.,
                                                    4'166'667., 50'000'000.));
@@ -516,12 +557,14 @@ struct Arm64Lsfg::Impl {
     }
     // bak131: GPU thread. This frame's main-queue work (compositing, the copy into history) is submitted with
     // tick t; the worker then submits the generation and the generated frame's copies on the LSFG queue, waiting
-    // there for t. The generated frame is presented with the LSFG queue's value; the present thread shows it only
-    // once that value is reached (or drops it), and the original goes out as before.
+    // there for t. Both the timeline and the generated frame's render_ready semaphore are signaled by SubmitSignal.
     bool ProcessQ1(Frame* frame, const Layout::FramebufferLayout& layout, BlitScreen& blit, u64 id,
                    bool remote_only) {
         const u64 hn = HistorySlots();
-        const u64 t = scheduler.Flush();
+        // Signal the original in the same submission as its history copy.
+        // Neither the library nor a second main-queue submission is needed
+        // to release it when the generated frame misses its deadline.
+        const u64 t = scheduler.Flush(*frame->render_ready);
         const u64 v = ++q1_planned;
         gen_value[id % 8] = v;
         const LsfgCemuGenerateInfo gi{sizeof(LsfgCemuGenerateInfo), *history[(id - 1) % hn],
@@ -539,16 +582,15 @@ struct Arm64Lsfg::Impl {
         scheduler.Record([this, gi, t, v, target, ready, out_init, rgba](vk::CommandBuffer) {
             Q1Generate(gi, t, v, target, ready, out_init, rgba);
         });
-        const s64 display_time = Now();
         const s64 half_interval = s64(std::clamp(interval > 0 ? interval * .5 : 16'666'667.,
                                                 4'166'667., 50'000'000.));
+        const s64 display_time = Now();
         if (generated) {
             generated->wait_timeline = *q1_sem;
             generated->wait_value = v;
             if (remote_only) present.DiscardRenderedFrame(generated);
             else present.Present(generated, display_time, true, half_interval);
         }
-        scheduler.Flush(*frame->render_ready);
         if (remote_only) present.DiscardRenderedFrame(frame);
         else if (generated) present.Present(frame, display_time + half_interval, false);
         else present.Present(frame);
@@ -613,9 +655,11 @@ struct Arm64Lsfg::Impl {
                 ++b131_fallbacks;
                 RecordTransfer(after, gi.current_image, gi.output_image, extent, true, true);
             }
-            if (target) {
-                RecordTransfer(after, *output, *encoded_output, extent, out_init, rgba);
-                RecordTransfer(after, *encoded_output, target, extent, false, true);
+            if (target && !encoded_output) {
+                RecordTransfer(after, *output, target, extent, false, false, presentation);
+            } else if (target) {
+                RecordTransfer(after, *output, *encoded_output, extent, out_init, rgba, presentation);
+                RecordTransfer(after, *encoded_output, target, presentation, false, true);
             }
             after.End();
             SubmitSignal(*after, v, ready);
@@ -653,8 +697,8 @@ struct Arm64Lsfg::Impl {
         if (!b131_time) { b131_time = now; return; }
         if (now - b131_time < 10'000'000'000) return;
         LOG_INFO(Render_Vulkan, "bak131 ({:.1f} s): LSFG queue generations {}, GPU thread waits for a history slot {}, worker waits for a command buffer {}, failed generations shown as the current frame {}",
-                 double(now - b131_time) / 1e9, b131_gens, b131_slot_waits, b131_ring_waits, b131_fallbacks);
-        b131_gens = b131_slot_waits = b131_ring_waits = b131_fallbacks = 0;
+                 double(now - b131_time) / 1e9, b131_gens, b131_slot_waits.exchange(0), b131_ring_waits, b131_fallbacks);
+        b131_gens = b131_ring_waits = b131_fallbacks = 0;
         b131_time = now;
     }
     // bak131: GPU thread, after the worker is idle: everything handed to the LSFG queue is finished.

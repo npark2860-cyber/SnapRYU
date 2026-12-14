@@ -202,6 +202,16 @@ private:
 
     void UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs);
 
+    // Protected by buffer_cache.mutex. A write fault on the work list can
+    // cover the tail of a different, GPU-written buffer on the same page.
+    void TrackZaVisibilityBuffer(u64 shader_hash);
+    void InvalidateBufferPage(DAddr addr, u64 size);
+    struct {
+        DAddr page{};
+        u32 bytes{};
+        bool used{};
+    } za_visibility;
+
     Tegra::GPU& gpu;
     Tegra::MaxwellDeviceMemoryManager& device_memory;
 

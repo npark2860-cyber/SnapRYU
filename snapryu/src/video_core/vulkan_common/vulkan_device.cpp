@@ -793,7 +793,15 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         properties.properties.limits.maxVertexInputBindings = 32;
     }
 
-    const auto dyna_state = Settings::values.dyna_state.GetValue();
+    // Bananza's NVN2 title scene repeatedly lost the Turnip device with
+    // EDS2 + dynamic vertex input, including with frame generation paused.
+    // Keep the working pipeline features local to this device and title.
+    const bool bananza_turnip = nvn_host_device && is_turnip &&
+                                 Settings::GetCurrentProgramID() == 0x040074A01BF12000ULL;
+    auto dyna_state = Settings::values.dyna_state.GetValue();
+    if (bananza_turnip && dyna_state != Settings::ExtendedDynamicState::Disabled) {
+        dyna_state = Settings::ExtendedDynamicState::EDS1;
+    }
     switch (dyna_state) {
     case Settings::ExtendedDynamicState::Disabled:
         // Level 0: Disable all extended dynamic state extensions
@@ -829,7 +837,7 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
 
     // VK_EXT_vertex_input_dynamic_state
-    if (!Settings::values.vertex_input_dynamic_state.GetValue()) {
+    if (bananza_turnip || !Settings::values.vertex_input_dynamic_state.GetValue()) {
         RemoveExtensionFeature(extensions.vertex_input_dynamic_state, features.vertex_input_dynamic_state, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     }
 

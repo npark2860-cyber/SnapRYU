@@ -232,6 +232,9 @@ void SetProgramId(u64 program_id) {
 }
 
 int RunFsr4Dlss(const nvn_eden_dlss_params& params) {
+    if (!Settings::values.fsr4_use_npu.GetValue()) {
+        return 0;
+    }
     static const int env_override = [] {
         const char* s = std::getenv("DM_VK_DLSS_FSR4");
         if (!s || !*s) return -1;
@@ -266,7 +269,8 @@ int RunFsr4Dlss(const nvn_eden_dlss_params& params) {
     if (stale) {
         LOG_INFO(Render_Vulkan, "FSR4 DLSS pass idle for over 500 ms: made again (history reset)");
     }
-    if (!g_dlss_fsr4 || stale || g_dlss_fsr4_target_h != params.out_h) {
+    if (!g_dlss_fsr4 || stale || g_dlss_fsr4_target_h != params.out_h ||
+        g_dlss_fsr4->ShouldUpgradeTier(params.out_h, 0)) {
         if (g_dlss_fsr4) {
             (void)dev->GetLogical().WaitIdle();
             g_dlss_fsr4.reset();
@@ -285,7 +289,9 @@ int RunFsr4Dlss(const nvn_eden_dlss_params& params) {
 // motion vectors), made for the output size and the scene height; made again after 500 ms without a call (a stale
 // history), when that size changes, or when the FSR4 Quality / NPU Performance setting asks for another tier.
 int RunFsr4Totk(nvn_eden_fsr4_ext& params) {
-    if (Settings::values.scaling_filter.GetValue() != Settings::ScalingFilter::Fsr4Npu) {
+    const bool finishing = params.stage == 2 || params.stage == 4;
+    if (!finishing && (!Settings::values.fsr4_use_npu.GetValue() ||
+                       Settings::values.scaling_filter.GetValue() != Settings::ScalingFilter::Fsr4Npu)) {
         return 0;
     }
     const Device* dev = g_device.load(std::memory_order_acquire);
@@ -297,14 +303,20 @@ int RunFsr4Totk(nvn_eden_fsr4_ext& params) {
     if (!g_device.load(std::memory_order_relaxed)) {
         return 0;
     }
+    const u64 key = (u64{params.out_w} << 48) | (u64{params.out_h} << 32) | (u64{params.color_w} << 16) | params.color_h;   // bak117: width too
+    // The caller can wait for GPU completion between the two stages. Finish
+    // with the same buffers and fence even if settings changed during that wait.
+    if (finishing) {
+        return g_totk_fsr4 && key == g_totk_fsr4_key
+                   ? g_totk_fsr4->RecordExternalImages(*dev, params) : 0;
+    }
     static std::chrono::steady_clock::time_point last_call{};
     const auto now = std::chrono::steady_clock::now();
     const bool stale = g_totk_fsr4 && now - last_call > std::chrono::milliseconds(500);
     last_call = now;
-    const u64 key = (u64{params.out_w} << 48) | (u64{params.out_h} << 32) | (u64{params.color_w} << 16) | params.color_h;   // bak117: width too
     // bak119: the tier follows the scene (1:1 onto a model input) when one fits; otherwise the FSR4 Quality setting as before
     const int scene_tier = Fsr4Npu::ExtTierForScene(params.color_w, params.color_h);
-    const bool tier = g_totk_fsr4 && (scene_tier >= 0 ? g_totk_fsr4->ActiveTierIndex() != scene_tier
+    const bool tier = g_totk_fsr4 && (scene_tier >= 0 ? !g_totk_fsr4->MatchesSceneTier(scene_tier)
                                                       : g_totk_fsr4->ShouldUpgradeTier(params.out_h, params.color_h));
     if (!g_totk_fsr4 || stale || key != g_totk_fsr4_key || tier) {
         if (g_totk_fsr4) {

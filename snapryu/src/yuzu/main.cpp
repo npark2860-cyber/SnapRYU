@@ -212,6 +212,7 @@ int main(int argc, char* argv[]) {
     // Init settings params
     QCoreApplication::setOrganizationName(QStringLiteral("SnapRYU"));
     QCoreApplication::setApplicationName(QStringLiteral("SnapRYU"));
+    QCoreApplication::setApplicationVersion(QString::fromUtf8(Common::g_build_version));
 
     // Increases the maximum open file limit.
     // TODO: This should be common to all frontends.

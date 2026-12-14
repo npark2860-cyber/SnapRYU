@@ -194,6 +194,9 @@ $env:TU_DEBUG="startup,nobin"; $env:TU_WDDM_SPARSE_LOG="1"; .\build\release\bin\
 | `DM_VK_S52_KSLEEP` / `DM_VK_S53_KWAIT` | `1` / `1` | `DM_CTL` 실시간 | 커널 슬립/이벤트 대기 단축 보정 토글 | `hle_nvn.c` |
 | `DM_VK_S52_SYNC` / `DM_VK_S52_SYNC_US` | `1` / `1000` | `DM_CTL` 실시간 | 블로킹 NVN 동기화(`nvnSyncWait`·`nvnQueueFinish`·`s46` 배압) 대기 중 `S52::KSleep`으로 게스트 CPU 코어 양보 및 슬라이스 주기(us) | `hle_nvn.c`, `nvn_gate.cpp` |
 | `DM_LSFG_QUEUE2` / `DM_LSFG_WAIT` | `1` / `0` | 시작 시 | LSFG 전용 Vulkan 그래픽스 큐 1 비동기 실행 토글(`0`: 메인 큐 공유) / 생성 프레임의 프레젠트 슬롯 대기 허용(`1`) | `vulkan_device.cpp`, `vk_lsfg_arm64.cpp`, `vk_present_manager.cpp` |
+| `DM_DK_HOLD` | 자동 | 게임 로드 시 | 동키콩 바난자 NVN에서 `0`은 게임이 직접 간격을 선택하고 `1`과 `2`는 각각 해당 후보값으로 고정한다. 자동은 로드 시 LSFG가 켜져 있으면 2, 꺼져 있으면 1을 선택한다. | `nso.cpp` |
+| `DM_LSFG_ITV2` | 자동 | 첫 표시 시 | `1`은 LSFG 사용 중 호스트 표시 간격의 최솟값을 2로 둔다. 동키콩 바난자 NVN2와 Turnip의 기본 60Hz 경로에서 자동으로 적용한다. `0`은 간격 보정과 최솟값을 모두 해제한다. | `modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c` |
+| `DM_VK_DK_LSFG_HZ` | `30` | `DM_CTL` 실시간 | 동키콩 바난자 NVN2와 Turnip에서 LSFG 활성 중 간격 2일 때만 쓸 원본 목표 속도(20~30). 명시한 표시 주파수, FPS 제한, 결정적 시간 모드가 우선한다. | `modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c` |
 | `DM_VK_OVERLAY` | `1` | 시작 시 | Vulkan 인프레임 성능 오버레이 활성화 (`0`으로 레거시 Win32 오버레이 폴백) | `vk_present_manager.cpp` |
 | `DM_VK_SYNC_PRESENT` | `0` | 시작 시 | 매 프레젠트 직후 큐 완료 대기 강제 (크래시/티어링 분리용) | `gfx_vk_present.c` |
 | `DM_VK_PWAIT` | `1` | 시작 시 | 프레젠트·스왑체인·서브미션 슬롯 대기가 0.5초를 넘길 때 대기 체인을 자동 경고 로깅 (`0`으로 비활성) | `gfx_vk_core.c` |
@@ -325,5 +328,5 @@ $env:TU_DEBUG="startup,nobin"; $env:TU_WDDM_SPARSE_LOG="1"; .\build\release\bin\
 | `SNAPRYU_QNN_RPC_DLL` | DriverStore 자동 | 시작 시 | Qualcomm FastRPC 드라이버 `libcdsprpc.dll` 절대 경로 수동 지정 (미지정 시 Windows `DriverStore\FileRepository` 자동 탐지) | `fsr4_npu_runtime.h` |
 | `SNAPRYU_FSR4_TIER` | `auto` | 시작 시 | PC FSR4 해상도 티어 수동 고정 (`720`, `1080`, `1440`, `auto`) | `fsr4_npu_runtime.h` |
 | `SNAPRYU_FSR4_PERF` | `burst` | 시작 시 | Snapdragon PC Hexagon V73 HTP 전력/클럭 프로파일 (`burst`[기본 최대 클럭], `sustained_high_performance`, `high_performance`, `balanced`) | `fsr4_npu_runtime.h` |
-| `SNAPRYU_FSR4_SYNC` | `0` | 시작 시 | `0`(기본): GPU↔Hexagon NPU 비동기 파이프라인 실행(최대 FPS) / `1`: 단일 프레임 동기식 실행(0프레임 지연 검증용) | `fsr4_npu_runtime.h`, `fsr4_npu.cpp` |
+| `SNAPRYU_FSR4_SYNC` | `1` | 세션 생성 시 | 일반 표시 경로에서 `1`은 현재 입력의 결과를 기다리고 `0`은 비동기로 처리한다. 외부 DLSS는 항상 비동기다. 왕눈 NVN 이미지 경로는 슬롯별 추론을 완료한 뒤 결과를 공개하며 별도 작업 스레드 설정은 독립적이다. | `fsr4_npu_runtime.h`, `fsr4_npu.cpp` |
 | `DM_VK_DLSS_FSR4` | UI 설정 연동 | 시작 시 | Switch 2 `OP_DLSS` 호출 시 실제 모션 벡터·지터·노출을 사용하는 Hexagon NPU FSR4 강제 활성(`1`) 또는 강제 비활성(`0`) | `nvn_bridge_device.cpp`, `gfx_vk_nvn2.c` |

@@ -171,6 +171,14 @@ foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
     if (NOT ${FILENAME} MATCHES "opengl.*")
         string(TOUPPER ${SHADER_NAME}_SPV SPIRV_VARIABLE_NAME)
         set(SPIRV_HEADER_FILE ${SHADER_DIR}/${SHADER_NAME}_spv.h)
+        # The shader body can stay unchanged while the temporal inputs change.
+        set(SPIRV_INCLUDES)
+        if(FILENAME MATCHES "^vulkan_fsr4_img_(pre|pass0|mulr|post)[.]frag$")
+            list(APPEND SPIRV_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_common.glsl)
+            if(FILENAME MATCHES "_(pre|pass0)[.]frag$")
+                list(APPEND SPIRV_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_feat.glsl)
+            endif()
+        endif()
         add_custom_command(
             OUTPUT
                 ${SPIRV_HEADER_FILE}
@@ -178,6 +186,7 @@ foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
                 ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -I"${FIDELITYFX_INCLUDE_DIR}" ${GLSL_FLAGS} --variable-name ${SPIRV_VARIABLE_NAME} -o ${SPIRV_HEADER_FILE} ${SOURCE_FILE} --target-env ${SPIR_V_VERSION}
             MAIN_DEPENDENCY
                 ${SOURCE_FILE}
+            DEPENDS ${SPIRV_INCLUDES}
         )
         set(SHADER_HEADERS ${SHADER_HEADERS} ${SPIRV_HEADER_FILE})
     endif()

@@ -1075,6 +1075,66 @@ void RasterizerVulkan::Clear(u32 layer_count) {
     }
 }
 
+void RasterizerVulkan::TrackZaVisibilityBuffer(u64 shader_hash) {
+    // Z-A visibility setup, accumulation and indirect draw preparation.
+    if (shader_hash != 0xe11a6ece0bcbdf41ULL && shader_hash != 0x224f0d72dd436ddeULL &&
+        shader_hash != 0x8ad2228ecae48414ULL) {
+        return;
+    }
+    if (Settings::GetCurrentProgramID() != 0x0100F43008C44000ULL) {
+        return;
+    }
+
+    za_visibility = {};
+    const auto& launch = kepler_compute->launch_description;
+    const auto& cb = launch.const_buffer_config[0];
+    constexpr u32 descriptor_offset = 0x310;
+    struct Storage {
+        GPUVAddr address;
+        u32 size;
+        u32 reserved;
+    };
+    std::array<Storage, 2> buffers{};
+    if (!(launch.const_buffer_enable_mask.Value() & 1) ||
+        cb.size.Value() < descriptor_offset + sizeof(buffers)) {
+        return;
+    }
+    gpu_memory->ReadBlockUnsafe(cb.Address() + descriptor_offset, buffers.data(), sizeof(buffers));
+    const auto& [work, records] = buffers;
+    if (records.size != 0x40000 || (records.address & 127) || work.size != 0x10020) {
+        return;
+    }
+    const GPUVAddr end = records.address + records.size;
+    const auto tail = static_cast<u32>(end & 0xfff);
+    // The two work lists alternate. Either one can be bound while the CPU
+    // fills the other. Only the first can share a page with the records.
+    if (!tail || tail + 32 >= 4096 ||
+        (work.address != end + 32 && work.address != end + 32 + work.size)) {
+        return;
+    }
+    if (const auto page = gpu_memory->GpuToCpuAddress(end - tail)) {
+        za_visibility = {*page, tail, true};
+    }
+}
+
+void RasterizerVulkan::InvalidateBufferPage(DAddr addr, u64 size) {
+    if (!za_visibility.bytes || addr != za_visibility.page || size != 4096 ||
+        !buffer_cache.IsRegionGpuModified(addr, za_visibility.bytes)) {
+        buffer_cache.WriteMemory(addr, size);
+        return;
+    }
+    // NCE reports a whole page before the CPU store. Preserve only the
+    // completion word and four instance counts in each 128-byte record.
+    // The next upload can still replace all CPU parameters and work items.
+    // Keep the GPU's reset after consumption as well as the live counts.
+    const DAddr end = addr + za_visibility.bytes;
+    for (DAddr entry = addr; entry < end; entry += 128) {
+        buffer_cache.WriteMemory(entry + 4, 96 - 4);
+        buffer_cache.WriteMemory(entry + 112, 128 - 112);
+    }
+    buffer_cache.WriteMemory(end, size - za_visibility.bytes);
+}
+
 void RasterizerVulkan::DispatchCompute() {
     VideoCommon::PredicateTrace::Dispatch();
     FlushWork();
@@ -1111,6 +1171,7 @@ void RasterizerVulkan::DispatchCompute() {
         return;
     }
 
+    TrackZaVisibilityBuffer(pipeline->ShaderHash());
     const auto& qmd{kepler_compute->launch_description};
     auto indirect_address = kepler_compute->GetIndirectComputeAddress();
     if (indirect_address) {
@@ -1376,7 +1437,7 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
     }
     {
         std::scoped_lock lock{buffer_cache.mutex};
-        buffer_cache.WriteMemory(addr, size);
+        InvalidateBufferPage(addr, size);
     }
     pipeline_cache.InvalidateRegion(addr, size);
 }
@@ -1392,6 +1453,10 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
     }
     {
         std::scoped_lock lock{buffer_cache.mutex};
+        if (za_visibility.bytes && addr < za_visibility.page + 4096 &&
+            addr + size > za_visibility.page) {
+            za_visibility = {};
+        }
         buffer_cache.WriteMemory(addr, size);
     }
     pipeline_cache.OnCacheInvalidation(addr, size);
@@ -1518,6 +1583,10 @@ void RasterizerVulkan::TickFrame() {
     {
         std::scoped_lock lock{buffer_cache.mutex};
         buffer_cache.TickFrame();
+        if (!za_visibility.used) {
+            za_visibility = {};
+        }
+        za_visibility.used = false;
     }
 }
 

@@ -34,6 +34,9 @@ class Scheduler;
 
 namespace TotkFsr4 {
 
+// After scheduler shutdown and device idle, before destroying the device.
+void ReleaseDevice(const Device& device);
+
 // Before the draw's Configure (its render targets not yet bound): may end the scene and record FSR4. Returns true
 // when the viewport must be emitted again (the jitter starts or stops applying at this draw).
 bool BeforeConfigure(const Device& device, MemoryAllocator& allocator, Scheduler& scheduler,

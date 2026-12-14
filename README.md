@@ -1,4 +1,4 @@
-# SnapRYU 2.0
+# SnapRYU 2.1
 
 SnapRYU is a fork of the [Eden](https://git.eden-emu.dev/eden-emu/eden) Nintendo Switch emulator, built for **Windows on ARM (ARM64) PCs** with native ARM64 execution (**NCE**), physically separated **Switch 1 (`NVN1`) / Switch 2 (`NVN2`) modular NVN host backends**, an optional bundled **Turnip** Vulkan driver for Adreno X1-85, **LSFG ARM64** frame generation, optional **PC AMD FSR 4 (Snapdragon Hexagon NPU)** upscaling, and **Go mode** streaming for Android phones and tablets.
 
@@ -6,7 +6,16 @@ SnapRYU targets Windows on ARM64 PCs. It has been tested only on Snapdragon X / 
 
 > SnapRYU does not include games, keys, firmware, `Lossless.dll`, AMD FSR 4 weights, or Qualcomm QNN runtime binaries.
 
-## What is new in SnapRYU 2.0 (since public v1.1)
+## What's new in SnapRYU 2.1
+
+- **Pokémon Legends: Z-A** keeps the instance counts and completion values needed to draw the metal fence at Lumiose Station. The fence was visible in all 1,036 captures from new games across both editions and both rendering modes (NVN and GPU emulation). The walls were visible at the test location.
+- **Donkey Kong Bananza** on NVN2 and Turnip now draws GSR1 directly into the HDR target. This avoids reusing stale image data that caused repeated source frames with LSFG enabled. In a paired test of 1,043 changing inputs, the old path repeated 218 outputs and the new path repeated none.
+- **LSFG** handles presentation waits and fences more reliably. If periodic stalls persist, try closing monitor brightness utilities temporarily. In testing, DDC/CI polling delayed graphics submissions on one system.
+- **FSR 4 NPU** updates motion vector processing, shader build dependencies, and synchronization and cleanup of shared images.
+
+The public LSFG adapter and Turnip driver are unchanged from 2.0. LSFG still requires your own `Lossless.dll`. See [Optional Add-ons](#optional-add-ons-user-supplied) for setup.
+
+## Features introduced in SnapRYU 2.0
 
 - **Switch 1 + Switch 2 Dual Modular NVN Host Architecture:**
   - Physically separated host backend DLLs: `snapryu_nvn_sw1.dll` (Switch 1 NVN1) and `snapryu_nvn_sw2.dll` (Switch 2 NVN2), plus `snapryu_zbic.dll`.
@@ -29,13 +38,13 @@ From the GitHub Releases page:
 
 | File | Description |
 |---|---|
-| `SnapRYU-2.0-Windows-ARM64.zip` | SnapRYU 2.0 Windows ARM64 binary package (zero VC++ runtime imports) |
-| `SnapRYU-2.0-source.zip` | GPL source archive (`snapryu/`, `modules/`, `go-host/`, `native-lsfg/`, `turnip-patches/`, `tools/`, `docs/`) |
+| [SnapRYU-2.1-Windows-ARM64.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.1/SnapRYU-2.1-Windows-ARM64.zip) | SnapRYU 2.1 Windows ARM64 binary package (zero VC++ runtime imports) |
+| [SnapRYU-2.1-source.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.1/SnapRYU-2.1-source.zip) | GPL source archive (`snapryu/`, `modules/`, `go-host/`, `native-lsfg/`, `turnip-patches/`, `tools/`, `docs/`) |
 | `SnapRYU-Go-1.0-b110-ARM64.apk` | Android app for Go mode (unchanged; download from the `v1.0-b110` release) |
 
 ## Install
 
-1. Extract `SnapRYU-2.0-Windows-ARM64.zip` to any folder. Keep `SnapRYU.exe`, `snapryu_nvn_sw1.dll`, `snapryu_nvn_sw2.dll`, `snapryu_zbic.dll`, `snapryu_go_host.dll`, `lsfg_arm64.dll`, and the `turnip\` folder together.
+1. Extract `SnapRYU-2.1-Windows-ARM64.zip` to any folder. Keep `SnapRYU.exe`, `snapryu_nvn_sw1.dll`, `snapryu_nvn_sw2.dll`, `snapryu_zbic.dll`, `snapryu_go_host.dll`, `lsfg_arm64.dll`, and the `turnip\` folder together.
 2. Run `SnapRYU.exe`. No Visual C++ Redistributable installation is required.
 3. Add your own Switch keys and firmware under `%APPDATA%\SnapRYU` (or create a `user` folder next to `SnapRYU.exe` for portable mode).
 

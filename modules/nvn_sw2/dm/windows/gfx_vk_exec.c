@@ -3154,6 +3154,108 @@ static int gsr_ready(void) {
     if (r) { VKRED_ONCE(96, "GSR1: compute pipeline failed (%d): blit instead", r); return 0; }
     g_gsr.state = 1; VKLOG("GSR1 ready (Snapdragon Game Super Resolution 1 replaces agl's NDSR network; DM_VK_NDSR=1 network, =3 bilinear blit)"); return 1;
 }
+// Bananza on Turnip can leave the previous contents of the RGBA16F storage
+// image intact after the GSR1 dispatch, especially under concurrent LSFG load.
+// Draw the same filter straight into the game's HDR colour attachment. The
+// normal compute path is still used for other titles, devices and formats.
+#include "fsr1_vert.spv.h"
+#include "gsr1_frag.spv.h"
+
+static struct {
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+    int state;
+} g_gsr_direct;
+
+static int gsr_direct_target(const vkimg_t *dst) {
+#if defined(DM_SNAPRYU) && defined(_WIN32)
+    return g_vk_turnip && nvnh_title_id() == 0x040074A01BF12000ULL && V.has_dynrender &&
+           dst->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+#else
+    (void)dst;
+    return 0;
+#endif
+}
+
+static int gsr_direct_ready(void) {
+    if (g_gsr_direct.state) return g_gsr_direct.state > 0;
+    g_gsr_direct.state = -1;
+    VkDescriptorSetLayoutBinding tex = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &tex};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(gsr_pc)};
+    VkPipelineLayoutCreateInfo pi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_gsr_direct.dsl, 1, &pc};
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo vc = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof fsr1_vert_spv, fsr1_vert_spv};
+    VkShaderModuleCreateInfo fc = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof gsr1_frag_spv, gsr1_frag_spv};
+    VkResult result = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_gsr_direct.dsl);
+    if (result != VK_SUCCESS) goto failed;
+    result = vkCreatePipelineLayout(V.dev, &pi, NULL, &g_gsr_direct.pl);
+    if (result != VK_SUCCESS) goto failed;
+    result = vkCreateShaderModule(V.dev, &vc, NULL, &vs);
+    if (result != VK_SUCCESS) goto failed;
+    result = vkCreateShaderModule(V.dev, &fc, NULL, &fs);
+    if (result != VK_SUCCESS) goto failed;
+
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", NULL},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", NULL}};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState colour = {.colorWriteMask = 0xf};
+    VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 1, &colour};
+    VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dynamic};
+    VkFormat fmt = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &fmt};
+    VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, 2, stages,
+        &vi, &ia, NULL, &vp, &rs, &ms, NULL, &blend, &dy, g_gsr_direct.pl, VK_NULL_HANDLE};
+    result = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &g_gsr_direct.pipe);
+    if (result != VK_SUCCESS) goto failed;
+    vkDestroyShaderModule(V.dev, vs, NULL);
+    vkDestroyShaderModule(V.dev, fs, NULL);
+    void vk_dsl_register(VkDescriptorSetLayout, const VkDescriptorSetLayoutBinding *, uint32_t);
+    vk_dsl_register(g_gsr_direct.dsl, &tex, 1);
+    g_gsr_direct.state = 1;
+    VKLOG("Bananza Turnip GSR1: direct HDR colour attachment");
+    return 1;
+
+failed:
+    if (fs) vkDestroyShaderModule(V.dev, fs, NULL);
+    if (vs) vkDestroyShaderModule(V.dev, vs, NULL);
+    if (g_gsr_direct.pl) vkDestroyPipelineLayout(V.dev, g_gsr_direct.pl, NULL);
+    if (g_gsr_direct.dsl) vkDestroyDescriptorSetLayout(V.dev, g_gsr_direct.dsl, NULL);
+    VKLOG("Bananza Turnip GSR1: direct pipeline unavailable (%d), using bilinear blit", result);
+    return 0;
+}
+
+static void gsr_direct_draw(VkCommandBuffer cb, VkImageView src, VkImageView dst, const gsr_pc *pc) {
+    VkDescriptorSet set = vk_alloc_set(g_gsr_direct.dsl);
+    VkDescriptorImageInfo image = {g_gsr.samp, src, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1,
+                                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &image, NULL, NULL};
+    vkUpdateDescriptorSets(V.dev, 1, &write, 0, NULL);
+    VkRect2D rect = {{pc->dst[0], pc->dst[1]}, {(uint32_t)pc->dst[2], (uint32_t)pc->dst[3]}};
+    VkViewport viewport = {(float)rect.offset.x, (float)rect.offset.y, (float)rect.extent.width, (float)rect.extent.height, 0, 1};
+    VkRenderingAttachmentInfo colour = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst,
+        .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo render = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, rect, 1, 0, 1, &colour};
+    vkCmdBeginRendering(cb, &render);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gsr_direct.pipe);
+    vkCmdSetViewport(cb, 0, 1, &viewport);
+    vkCmdSetScissor(cb, 0, 1, &rect);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gsr_direct.pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, g_gsr_direct.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof *pc, pc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+    // The following guest draw must rebind its pipeline, descriptors and dynamic state.
+    g_cmd_gen++;
+    S.bound_pipe = VK_NULL_HANDLE;
+}
+
 static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   // 0: not possible here, the caller blits
     if (!gsr_ready()) return 0;
     vk_end_pass();   // (as copy_t2t: before the lookups, which may record uploads)
@@ -3165,8 +3267,19 @@ static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   //
         (sf && sf->is_int) || (df && df->is_int) || !(di->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
         !(dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || di->samples > 1) {
         VKRED_ONCE(97, "GSR1: the output cannot take a copy (format %d, usage %#x): blit instead", di ? di->fmt : 0, di ? di->usage : 0); return 0; }
-    if (!gsr_tmp(di->w, di->h)) return 0;
-    dv = g_gsr.tview;
+    const int direct = gsr_direct_target(di);
+    if (direct) {
+        if (si == di || !gsr_direct_ready()) return 0;
+        vkimg_t *attachment = NULL;
+        dv = vk_tex_view(out, NULL, 0xff, 0, VK_VIEW_ATTACHMENT, &attachment);
+        if (!dv || attachment != di) {
+            VKRED_ONCE(293, "Bananza Turnip GSR1: HDR attachment unavailable, using bilinear blit");
+            return 0;
+        }
+    } else {
+        if (!gsr_tmp(di->w, di->h)) return 0;
+        dv = g_gsr.tview;
+    }
     vk_tex_own(di);
     VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, si); vk_tex_prepare(cb, di); vk_tex_content_changed(di); di->gpu_w = 1;
     if (g_gsr.tnew) { g_gsr.tnew = 0;
@@ -3174,11 +3287,6 @@ static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   //
                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, g_gsr.timg, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &ib); }
     vk_img_barrier_all(cb);
-    VkDescriptorSet set = vk_alloc_set(g_gsr.dsl);
-    VkDescriptorImageInfo ii[2] = {{g_gsr.samp, sv, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, dv, VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[0], NULL, NULL},
-                                  {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[1], NULL, NULL}};
-    vkUpdateDescriptorSets(V.dev, 2, wr, 0, NULL);
     gsr_pc pc = {{1.0f / (float)in->d.width, 1.0f / (float)in->d.height, (float)in->d.width, (float)in->d.height}, {(float)pw[0], (float)pw[1], (float)(pw[2] - pw[0] + 1), (float)(pw[3] - pw[1] + 1)},
                  {(int32_t)pw[4], (int32_t)pw[5], (int32_t)(pw[6] - pw[4] + 1), (int32_t)(pw[7] - pw[5] + 1)}, {0}};
     static float thr = -1, shp = -1, bri = 1, sat = 1, con = 1, srgb = -1;   // r31: DM_GSR_THRESHOLD (0-255, default 8: lower treats more of the picture as edges) and DM_GSR_SHARPNESS (default 2.0: higher, harder edges)
@@ -3189,6 +3297,16 @@ static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   //
         if (t != thr || h != shp || br != bri || sa != sat || co != con || sr != srgb) VKLOG("GSR1 edge threshold %.1f / 255, edge sharpness %.2f, brightness %.2f, saturation %.2f, contrast %.2f, sRGB-to-linear output %s (DM_GSR_SRGB_OUT=1 turns it on)", t, h, br, sa, co, sr > 0.5f ? "on" : "off");
         thr = t; shp = h; bri = br; sat = sa; con = co; srgb = sr; }
     pc.tune[0] = thr / 255.0f; pc.tune[1] = shp; pc.tune[2] = 1.0f / bri; pc.tune[3] = sat; pc.tune2[0] = con; pc.tune2[1] = srgb;
+    if (direct) {
+        gsr_direct_draw(cb, sv, dv, &pc);
+        vk_img_barrier_all(cb);
+        return 1;
+    }
+    VkDescriptorSet set = vk_alloc_set(g_gsr.dsl);
+    VkDescriptorImageInfo ii[2] = {{g_gsr.samp, sv, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, dv, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii[0], NULL, NULL},
+                                  {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[1], NULL, NULL}};
+    vkUpdateDescriptorSets(V.dev, 2, wr, 0, NULL);
     uint32_t gx = ((uint32_t)pc.dst[2] + 7) / 8, gy = ((uint32_t)pc.dst[3] + 7) / 8;
     void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws);
     vk_pass_ts(0, 0, 0, 0, 0);

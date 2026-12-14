@@ -103,6 +103,8 @@ enum class RuntimeState : u32 {
     Unavailable = 2,
 };
 
+enum class InferenceMode { Configured, Queued, SameFrame };
+
 #ifdef _WIN32
 
 namespace detail {
@@ -554,12 +556,18 @@ public:
     // present path: heavy flicker. allow_sync false: the caller cannot wait (the Switch 2 DLSS pass
     // records into the game's command buffer), so it runs async whatever the setting.
     explicit PcHexagonFsr4Runtime(Tier requested_tier, bool allow_sync = true)
+        : PcHexagonFsr4Runtime(requested_tier, allow_sync ? InferenceMode::Configured
+                                                        : InferenceMode::Queued) {}
+
+    PcHexagonFsr4Runtime(Tier requested_tier, InferenceMode mode)
         : m_tier{requested_tier}, m_perf_mode{detail::SelectPcHtpPerfMode()} {
         const char* sync_env = std::getenv("SNAPRYU_FSR4_SYNC");
-        m_sync_mode = allow_sync && !(sync_env && sync_env[0] == '0');
+        m_sync_mode = mode == InferenceMode::SameFrame ||
+                      (mode == InferenceMode::Configured && !(sync_env && sync_env[0] == '0'));
         LOG_INFO(Render_Vulkan, "FSR4 NPU mode: {} (SNAPRYU_FSR4_SYNC={}{})",
                  m_sync_mode ? "sync, the same frame's NPU result" : "async, a result from earlier frames",
-                 sync_env ? sync_env : "unset", allow_sync ? "" : "; this pass cannot wait: async");
+                 sync_env ? sync_env : "unset", mode == InferenceMode::Queued ? "; queued DLSS" :
+                 mode == InferenceMode::SameFrame ? "; slot requires completed output" : "");
         LoadWeightsSync();
         m_worker = std::thread([this] { WorkerLoop(); });
     }
@@ -608,7 +616,13 @@ public:
                 return false;
             }
             std::memcpy(m_ort_in_ptr, src_in.data(), m_in_bytes);
-            RunSessionLocked();
+            try {
+                RunSessionLocked();
+            } catch (const std::exception& e) {
+                m_state.store(RuntimeState::Unavailable, std::memory_order_release);
+                LOG_ERROR(Render_Vulkan, "FSR4 inference failed: {}", e.what());
+                return false;
+            }
             std::memcpy(sync_dst_out.data(), m_ort_out_ptr, m_out_bytes);
             return true;
         }
@@ -669,18 +683,6 @@ public:
     }
 
     static Tier ChooseBestAvailableTier(u32 target_height, u32 source_height = 0) {
-        if (const auto fixed = FixedTier()) {
-            const auto model_dir = detail::FindModelDirectory();
-            if (!model_dir || HasModelForTier(*model_dir, *fixed)) {
-                return *fixed;
-            }
-            for (Tier cand : {Tier::P1440, Tier::P1080, Tier::P720}) {   // the chosen tier has no model
-                if (HasModelForTier(*model_dir, cand)) {
-                    return cand;
-                }
-            }
-            return *fixed;
-        }
         // Never crush >=540p Switch framebuffers down to 360p LR even in a 720p window!
         Tier ideal = Tier::P1080;
         if (target_height > 1200 || source_height > 900) {
@@ -688,15 +690,11 @@ public:
         } else if (target_height <= 800 && source_height > 0 && source_height <= 450) {
             ideal = Tier::P720;
         }
-        const auto model_dir = detail::FindModelDirectory();
-        if (!model_dir) {
-            return ideal;
-        }
-        if (HasModelForTier(*model_dir, ideal)) {
-            return ideal;
-        }
+        ideal = FixedTier().value_or(ideal);
+        const auto available = AvailableTiers();
+        if (available[static_cast<size_t>(ideal)]) return ideal;
         for (Tier cand : {Tier::P1440, Tier::P1080, Tier::P720}) {
-            if (HasModelForTier(*model_dir, cand)) {
+            if (available[static_cast<size_t>(cand)]) {
                 return cand;
             }
         }
@@ -706,11 +704,10 @@ public:
     // bak119 (TotK's in-frame pass): the tier whose model input the scene fills 1:1 (each side equal or up to 8 pixels
     // smaller: TotK keeps heights a multiple of 8), when that tier's model is there; nullopt otherwise
     static std::optional<Tier> TierForScene(u32 scene_w, u32 scene_h) {
-        const auto model_dir = detail::FindModelDirectory();
         for (Tier cand : {Tier::P1440, Tier::P1080, Tier::P720}) {
             const auto& sp = GetTierSpec(cand);
             if (scene_w <= sp.lr_w && sp.lr_w - scene_w <= 8 && scene_h <= sp.lr_h && sp.lr_h - scene_h <= 8 &&
-                (!model_dir || HasModelForTier(*model_dir, cand))) {
+                AvailableTiers()[static_cast<size_t>(cand)]) {
                 return cand;
             }
         }
@@ -773,8 +770,22 @@ private:
         return std::nullopt;
     }
 
-    static bool HasModelForTier(const detail::fs::path& dir, Tier tier) {
-        return ResolveModelPath(dir, GetTierSpec(tier)).has_value();
+    // Both presentation and in-game passes check settings every frame. Cache
+    // only the filesystem results so quality changes still apply immediately.
+    static std::array<bool, 3> AvailableTiers() {
+        using Clock = std::chrono::steady_clock;
+        thread_local Clock::time_point expiry{};
+        thread_local std::array<bool, 3> tiers{};
+        const auto now = Clock::now();
+        if (now >= expiry) {
+            const auto dir = detail::FindModelDirectory();
+            for (const auto tier : {Tier::P720, Tier::P1080, Tier::P1440}) {
+                tiers[static_cast<size_t>(tier)] =
+                    !dir || ResolveModelPath(*dir, GetTierSpec(tier)).has_value();
+            }
+            expiry = now + std::chrono::seconds{1};
+        }
+        return tiers;
     }
 
     void LoadWeightsSync() {
@@ -1120,6 +1131,7 @@ private:
 class PcHexagonFsr4Runtime {
 public:
     explicit PcHexagonFsr4Runtime(Tier tier, bool = true) : m_tier{tier} {}
+    PcHexagonFsr4Runtime(Tier tier, InferenceMode) : m_tier{tier} {}
     [[nodiscard]] Tier ActiveTier() const noexcept { return m_tier; }
     [[nodiscard]] const TierSpec& Spec() const noexcept { return GetTierSpec(m_tier); }
     [[nodiscard]] RuntimeState State() const noexcept { return RuntimeState::Unavailable; }

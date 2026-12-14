@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "common/logging.h"
@@ -176,9 +177,13 @@ struct State {
     std::chrono::steady_clock::time_point t_log{std::chrono::steady_clock::now()};
 };
 
+std::optional<State>& Session() {
+    static std::optional<State> state{std::in_place};
+    return state;
+}
+
 State& S() {
-    static State s;
-    return s;
+    return *Session();
 }
 
 bool Active() {
@@ -189,7 +194,8 @@ bool Active() {
     if (!env || Settings::GetCurrentProgramID() != kTotkTitle) {
         return false;
     }
-    return Settings::values.scaling_filter.GetValue() == Settings::ScalingFilter::Fsr4Npu;
+    return Settings::values.fsr4_use_npu.GetValue() &&
+           Settings::values.scaling_filter.GetValue() == Settings::ScalingFilter::Fsr4Npu;
 }
 
 VkImageView ViewOf(State& s, VkImage image, VkFormat format, VkImageAspectFlags aspect) {
@@ -290,6 +296,12 @@ void NextJitter(State& s) {
 
 // Records the motion pass and FSR4 on the armed scene. Returns false when it did not run.
 bool RunFsr4(State& s, Scheduler& scheduler) {
+    if (s.fsr4 && s.fsr4->ShouldUpgradeTier(s.host.height, s.host.height)) {
+        scheduler.Finish();
+        s.fsr4.reset();
+        s.prev_cam_ok = false;
+        s.last_run_frame = ~0ULL;
+    }
     if (!s.fsr4 || s.fsr4->InputExtent().width == 0) {
         // the tier follows the FSR4 Quality setting (Auto: from the scene's height)
         s.fsr4 = std::make_unique<Fsr4Npu>(*s.device, *s.allocator, 4, s.host, s.host.height, true);
@@ -430,6 +442,14 @@ bool RunFsr4(State& s, Scheduler& scheduler) {
 }
 
 } // namespace
+
+void ReleaseDevice(const Device& device) {
+    if (S().device == &device) {
+        // Destroy views, images and pipelines in reverse construction order
+        // while the allocator and the dispatch table still belong to this device.
+        Session().emplace();
+    }
+}
 
 bool BeforeConfigure(const Device& device, MemoryAllocator& allocator, Scheduler& scheduler,
                      const Tegra::Engines::Maxwell3D& m3d) {

@@ -104,6 +104,9 @@ public:
     [[nodiscard]] int NvnStage() const noexcept {
         return nvn_stage;
     }
+    [[nodiscard]] bool UsesNvnBaseInstance() const noexcept {
+        return nvn_base_instance;
+    }
     [[nodiscard]] bool EarlyFragmentTests() const noexcept {
         return early_fragment;
     }
@@ -130,6 +133,7 @@ private:
     u32 nvn2_cs_ssbo_base{0x310u};
     u32 nvn2_cs_ssbo_count{16u};
     bool nvn2_draw_parameters{};
+    bool nvn_base_instance{};
     bool early_fragment{};
 };
 

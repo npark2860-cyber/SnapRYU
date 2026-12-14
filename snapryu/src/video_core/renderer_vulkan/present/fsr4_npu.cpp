@@ -573,7 +573,12 @@ Fsr4Npu::Fsr4Npu(const Device& device, MemoryAllocator& memory_allocator, size_t
                      source_width, source_height, Fsr4Detail::GetTierSpec(tier).tag);
         }
     }
-    m_runtime = std::make_unique<Fsr4Detail::PcHexagonFsr4Runtime>(tier, !for_external_dlss || external_images);
+    // The external image path already has a worker and a fence per slot. A
+    // second asynchronous queue would acknowledge input before writing output.
+    using Mode = Fsr4Detail::InferenceMode;
+    const auto inference_mode = external_images ? Mode::SameFrame
+                              : for_external_dlss ? Mode::Queued : Mode::Configured;
+    m_runtime = std::make_unique<Fsr4Detail::PcHexagonFsr4Runtime>(tier, inference_mode);
 
     const auto& spec = m_runtime->Spec();
     {   // bak113: the tier and where it came from (SNAPRYU_FSR4_TIER, the FSR4 Quality setting, or Auto)
@@ -1203,8 +1208,9 @@ int Fsr4Npu::ExtTierForScene(u32 scene_w, u32 scene_h) noexcept {   // bak119
     return t ? static_cast<int>(*t) : -1;
 }
 
-int Fsr4Npu::ActiveTierIndex() const noexcept {   // bak119
-    return m_runtime ? static_cast<int>(m_runtime->ActiveTier()) : -1;
+bool Fsr4Npu::MatchesSceneTier(int tier) const noexcept {
+    return m_runtime && static_cast<int>(m_runtime->ActiveTier()) == tier &&
+           m_runtime->PerfMode() == Fsr4Detail::detail::SelectPcHtpPerfMode();
 }
 
 bool Fsr4Npu::IsNpuActive() const noexcept {
@@ -2079,7 +2085,8 @@ VkImageView Fsr4Npu::Draw(const Device& device, Scheduler& scheduler, size_t ima
 bool Fsr4Npu::RecordExternalDlss(const Device& device, VkCommandBuffer raw_cmdbuf,
                                  const nvn_eden_dlss_params& params) {
 #ifdef SNAPRYU_NVN_HOST
-    if (!raw_cmdbuf || !params.color_view || !params.out_image || params.color_w == 0 ||
+    if (!Settings::values.fsr4_use_npu.GetValue() ||
+        !raw_cmdbuf || !params.color_view || !params.out_image || params.color_w == 0 ||
         params.color_h == 0 || params.out_w == 0 || params.out_h == 0) {
         return false;
     }
@@ -2313,6 +2320,7 @@ int Fsr4Npu::RecordExternalImages(const Device& device, nvn_eden_fsr4_ext& p) {
     p.ret_w = p.ret_h = 0;
     p.ret_npu = 0;
     p.ret_npu_ms = 0.0f;
+    p.ret_block_ms = 0.0f;
     if (!m_ext_images || !m_img_on || m_frag_targets.empty() || !p.cmdbuf || !p.color_view ||
         !p.depth_view || p.color_w == 0 || p.color_h == 0) {
         return 0;
@@ -2322,7 +2330,11 @@ int Fsr4Npu::RecordExternalImages(const Device& device, nvn_eden_fsr4_ext& p) {
     }
     if (p.stage == 4) {   // bak120: the input's part was sent (with its fence) or not: the worker takes it
         const size_t slot = m_ext.outq;
-        if (p.fence_sent && m_ext.valid && m_ext.wrote_q) {
+        // A skipped slot may still belong to a job from the previous lap.
+        if (!m_ext.valid || !m_ext.wrote_q) {
+            return 1;
+        }
+        if (p.fence_sent) {
             {
                 std::scoped_lock lk{m_ext_mu};
                 m_ext_slot_state[slot].store(1, std::memory_order_release);
@@ -2389,12 +2401,16 @@ int Fsr4Npu::RecordExternalImages(const Device& device, nvn_eden_fsr4_ext& p) {
                 const auto t0 = std::chrono::steady_clock::now();
                 {
                     std::unique_lock lk{m_ext_mu};
-                    m_ext_cv.wait_for(lk, std::chrono::milliseconds(8),
-                                      [&] { return m_ext_slot_state[slot].load(std::memory_order_acquire) != 1; });
+                    if (m_ext_cv.wait_for(lk, std::chrono::milliseconds(8), [&] {
+                            return m_ext_slot_state[slot].load(std::memory_order_acquire) != 1;
+                        })) {
+                        use_npu = m_ext_slot_state[slot].load(std::memory_order_acquire) == 2;
+                        if (use_npu) {
+                            p.ret_npu_ms = m_ext_slot_ms[slot];
+                        }
+                    }
                 }
                 p.ret_block_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                use_npu = m_ext_slot_state[slot].load(std::memory_order_acquire) == 2;
-                p.ret_npu_ms = m_ext_slot_ms[slot];
             }
         } else if (m_ext.wrote_q && p.prev_done && npu_setting) {
             auto& outq = m_outq_ring[m_ext.outq];

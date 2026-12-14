@@ -1260,7 +1260,15 @@ void PresentManager::PresentThread(std::stop_token token) try {
             }
             // bak131: a generated frame from the LSFG queue that is not done half an interval after it was due is dropped
             const bool bak131_frame = frame->wait_timeline != VK_NULL_HANDLE;
-            const u64 b131_wait = u64((std::clamp)(frame->original_after_ns, s64(4'000'000), s64(50'000'000)));
+            // Bananza on Turnip: leave time for the history copy and optical flow.
+            // Limit the present thread's wait to three quarters of an input frame.
+            // Never block queue 0 on unfinished queue 1 work. A late frame is
+            // retired on its own queue and the original can still be shown.
+            const bool bananza_pair = bak131_frame && frame->generated && !frame->discard &&
+                                      device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP &&
+                                      Settings::GetCurrentProgramID() == 0x040074A01BF12000ULL;
+            const s64 half = std::clamp(frame->original_after_ns, s64{4'000'000}, s64{50'000'000});
+            const u64 b131_wait = bananza_pair ? (std::min)(half + half / 2, s64{25'000'000}) : half;
             if (Bak131LsfgFrame(device, scheduler, frame, b131_wait)) {
                 ++g_pm122.discarded;   // bak122
             } else if (frame->discard) {
@@ -1295,7 +1303,19 @@ void PresentManager::PresentThread(std::stop_token token) try {
                         s.last_real = pm_c1;
                     }
                 }
-                if (frame->generated && frame->original_after_ns > 0) {
+                if (bananza_pair && due_ns > 0 && frame->original_after_ns > 0) {
+                    // A timeline wait can consume the entire first half. Space the
+                    // original from the generated present, but spend only what is
+                    // left of this input period, leaving 2 ms for the next copy.
+                    // After a spike never budget more than one 25 Hz frame.
+                    const s64 ready_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             pm_c1.time_since_epoch()).count();
+                    const s64 period_ns = (std::min)(2 * half, s64{40'000'000});
+                    const s64 remaining_ns = due_ns + period_ns - 2'000'000 - ready_ns;
+                    original_not_before_ns = ready_ns + std::clamp(remaining_ns, s64{0}, half);
+                    original_pacing_authoritative = true;
+                    original_skip_due = false;
+                } else if (frame->generated && frame->original_after_ns > 0) {
                     if (last_display_probe.time_since_epoch().count() == 0 ||
                         Pm122Ms(last_display_probe, pm_c1) >= 5000.0) {
                         display_period_ns = QueryDisplayRefreshPeriodNs(render_window);

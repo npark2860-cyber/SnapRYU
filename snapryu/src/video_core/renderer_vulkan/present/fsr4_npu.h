@@ -62,7 +62,7 @@ public:
     [[nodiscard]] VkExtent2D InputExtent() const noexcept { return m_lr_extent; }   // bak114: the model's input (LR) size
     // bak119: the tier TotK's in-frame pass takes for a scene (1:1 onto a model input), -1 when none fits
     [[nodiscard]] static int ExtTierForScene(u32 scene_w, u32 scene_h) noexcept;
-    [[nodiscard]] int ActiveTierIndex() const noexcept;
+    [[nodiscard]] bool MatchesSceneTier(int tier) const noexcept;
     [[nodiscard]] bool IsNpuActive() const noexcept;
     [[nodiscard]] bool ShouldUpgradeTier(u32 target_height, u32 source_height) const noexcept;
     // A present state kept across layer rebuilds serves a new swapchain when its frame slots cover
@@ -303,7 +303,7 @@ private:
     std::deque<size_t> m_ext_jobs;
     std::mutex m_ext_mu;
     std::condition_variable m_ext_cv;
-    bool m_ext_stop{false};
+    std::atomic<bool> m_ext_stop{false};
     std::thread m_ext_worker;
     vk::Framebuffer m_ext_out_fb;
     VkExtent2D m_ext_out_extent{};
