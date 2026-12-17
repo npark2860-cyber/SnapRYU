@@ -1091,19 +1091,17 @@ static void pool_lazy_configure(void) {
 }
 #if defined(DM_SNAPRYU)
 static void oot_log_eager_pools(void) {
-    VKLOG("OoT: creating GPU buffers at pool registration for indirect foliage and scene reads (DM_VK_POOL_LAZY=1 restores lazy allocation)");
+    VKLOG("OoT: lazy pool allocation with buffer-addressed ranges + >=512 MB non-texture scan in vk_gmem_map (DM_VK_POOL_LAZY=0 restores full eager allocation)");
 }
 #endif
 static int pool_lazy(void) {
     pthread_once(&pool_lazy_once, pool_lazy_configure);
     if (pool_lazy_override >= 0) return pool_lazy_override;
 #if defined(DM_SNAPRYU)
-    // Kokiri's compute shaders follow pointers into pools that have never been
-    // bound directly. Those ranges must already be present in vk_gmem_map.
     if (nvnh_opt(NVNH_OPT_OOT_EAGER_POOLS)) {
         static pthread_once_t noted = PTHREAD_ONCE_INIT;
         pthread_once(&noted, oot_log_eager_pools);
-        return 0;
+        return 1;
     }
 #endif
     return 1;
@@ -1155,11 +1153,21 @@ static uint64_t g_rel_bytes, g_rel_n;   // r78: chunk memory released, chunks re
 static uint64_t g_gmem_sub;   // r78: the submission that last bound raw global memory's pool table (vk_gmem_map): its chunks are reached with no lookup
 static uint64_t g_gmem_rebuilds;   // NVN2 memory report: raw global memory pool tables built (vk_gmem_map)
 static int g_rel_zc_only;     // NVN2: pool_budget on a Switch 2 boot releases imported chunks only (see pool_budget)
+static uint32_t g_pool_addr_gen;
 static uint64_t pool_release(uint64_t want, uint64_t idle, int now) {   // now: destroyed at once (none of them is in a submission in flight or being recorded)
     uint64_t got = 0;
+    int addr_released = 0;
     while (got < want) {
         vkpool_t *o = NULL;
-        for (int i = 0; i < g_npool; i++) { vkpool_t *p = &g_pool[i]; if (p->buf && (!g_rel_zc_only || p->zero_copy) && p->used + idle < g_nsubs && (!o || p->used < o->used)) o = p; }
+        for (int i = 0; i < g_npool; i++) {
+            vkpool_t *p = &g_pool[i];
+            if (!p->buf || (g_rel_zc_only && !p->zero_copy) || p->used + idle >= g_nsubs) continue;
+#if defined(DM_SNAPRYU)
+            if (nvnh_opt(NVNH_OPT_OOT_EAGER_POOLS) && __atomic_load_n(&p->addr_given, __ATOMIC_RELAXED) != 0 &&
+                g_gmem_sub + idle >= g_nsubs && !(idle >= 300 && g_zc_bytes > (2800ull << 20) && p->used + 600 < g_nsubs)) continue;
+#endif
+            if (!o || p->used < o->used) o = p;
+        }
         if (!o) break;
         uint64_t n = o->hi - o->lo;
         if (now) { vkDestroyBuffer(V.dev, o->buf, NULL); if (o->mem) vkFreeMemory(V.dev, o->mem, NULL); if (o->mem2) vkFreeMemory(V.dev, o->mem2, NULL); }
@@ -1169,9 +1177,18 @@ static uint64_t pool_release(uint64_t want, uint64_t idle, int now) {   // now: 
         if (o->s48b) { s48_unref(o->s48b - 1); o->s48b = 0; }   // (a sparse bridge's second piece, 11-16)
         if (o->mem) g_rel_owned += n;   // (memory of its own: freed with it)
         o->buf = VK_NULL_HANDLE; o->mem = VK_NULL_HANDLE; o->mem2 = VK_NULL_HANDLE; o->shadow = NULL; o->zero_copy = 0; o->synced = 0; o->gpu = 0; o->noncoh = 0; o->retry = 0;
+#if defined(DM_SNAPRYU)
+        if (__atomic_load_n(&o->addr_given, __ATOMIC_RELAXED) == 2) {
+            __atomic_store_n(&o->addr_given, 1, __ATOMIC_RELEASE);
+            addr_released = 1;
+        }
+#endif
         got += n; g_rel_bytes += n; g_rel_n++;
     }
     if (got) __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+#if defined(DM_SNAPRYU)
+    if (addr_released) __atomic_fetch_add(&g_pool_addr_gen, 1, __ATOMIC_RELEASE);
+#endif
     return got;
 }
 // r78: pool chunks made are kept under DM_VK_POOL_BUDGET_MB (default 2048; 0 = no limit): over it, every 32 submissions, chunks unused for 300 submissions are released.
@@ -1335,15 +1352,15 @@ int g_nvn2_heap_pct;   // bak91: the worst heap's use in % of its budget at the 
 static void nvn2_pressure(void) {
     const nvn2_pressure_limits *limits = nvn2_limits();
     const int on = limits->on, hi = limits->hi, lo = limits->lo;
-    static uint64_t last; static int trimming; uint64_t now = now_ns();
-    if (!on || now - last < 250000000ull) return;
+    static uint64_t last, interval = 250000000ull; static int trimming; uint64_t now = now_ns();
+    if (!on || now - last < interval) return;
     last = now;
     uint64_t use, bud; if (!vk_heap_worst(&use, &bud) || !bud) return;
     g_nvn2_heap_pct = (int)(use * 100 / bud);
     { static uint64_t heap_t; if (dm_mem_diag_on() && use * 100 >= bud * 85ull && now - heap_t >= 5000000000ull) { heap_t = now;   // NVN2 (11-16): the climb, every 5 s at 85% or more
         VKLOG("NVN2 heap: %.0f of %.0f MB (%.0f%%; trims from %d%% to %d%%, %s)", use / 1048576.0, bud / 1048576.0, 100.0 * (double)use / (double)bud, hi, lo, trimming ? "trimming" : "not trimming"); } }
-    if (use * 100 <= bud * (uint64_t)lo) { trimming = 0; return; }
-    if (!trimming && use * 100 < bud * (uint64_t)hi) return;
+    if (use * 100 <= bud * (uint64_t)lo) { trimming = 0; interval = 250000000ull; return; }
+    if (!trimming && use * 100 < bud * (uint64_t)hi) { interval = 250000000ull; return; }
     trimming = 1;
     const uint64_t want = use - bud * (uint64_t)lo / 100;
     pool_wrlock();
@@ -1359,7 +1376,18 @@ static void nvn2_pressure(void) {
     // completed GPU work and recoverable contents. The return value is physical memory freed.
     const uint64_t img_idle = use * 100 >= bud * 95ull ? 2 : 8;   // completed images only; GPU contents now have lossless backing
     if (freed < want) { uint64_t w = want - freed; b = vk_tex_evict_mem(w < (512ull << 20) ? w : (512ull << 20), img_idle); }
-    if (freed + b < want) g_scr_squeeze = 2 * nslot_on();   // (two recycles of each of the slots in use)
+    const int squeeze = (freed + b < want) && (use * 100 >= bud * 90ull || interval == 250000000ull);
+    if (squeeze) g_scr_squeeze = 2 * nslot_on();   // (two recycles of each of the slots in use)
+    // Adaptive backoff: avoid 4 Hz pool_wrlock + scratch squeeze churn in the safe 80-89%
+    // plateau when little memory is reclaimable, while keeping >=90% trims responsive so
+    // Windows does not hit the PR138 low-memory paging cliff.
+    if (freed + b >= (16ull << 20) || use * 100 >= bud * 93ull) {
+        interval = 250000000ull;
+    } else if (use * 100 >= bud * 90ull) {
+        interval = 500000000ull;
+    } else {
+        interval = interval < 2000000000ull ? interval * 2 : 4000000000ull;
+    }
     g_press_n++;
     // NVN2 diagnostic (11-16): what the images take, at the first trim and every 30 s while trimming goes on (Eden's own allocations are not reachable from here: its VMA
     // stats file, vma_stats.json, is written by Eden, not counted in this line)
@@ -1626,17 +1654,24 @@ static void pool_make_0(vkpool_t *p, int late) {   // the chunk's buffer: import
 #endif
 }
 static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t end) {
+    const int lazy = pool_lazy();
     pool_wrlock();
     if (g_npool == MAXPOOL) { pool_unlock(); die("[vk] too many memory pools"); }
     vkpool_t *p = &g_pool[g_npool]; memset(p, 0, sizeof *p);
     p->lo = (uint64_t)(uintptr_t)mem; p->hi = p->lo + size; p->base = base; p->end = end; p->serial = ++g_pool_ser;
     g_reg_bytes += size;
-    if (!pool_lazy()) pool_make(p, 0);
+    if (!lazy) pool_make(p, 0);
     g_npool++; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
     pool_unlock();
-    if (pool_lazy()) { static int nlog; if (nlog++ < 24) VKLOG("memory pool %p +%#llx: registered, its GPU buffer made at its first GPU use (r77; %.1f MB in pools)", mem, (unsigned long long)size, g_reg_bytes / 1048576.0); }
+    if (lazy) { static int nlog; if (nlog++ < 24) VKLOG("memory pool %p +%#llx: registered, its GPU buffer made at its first GPU use (r77; %.1f MB in pools)", mem, (unsigned long long)size, g_reg_bytes / 1048576.0); }
 }
+#if defined(DM_SNAPRYU)
+static void large_addr_pool_drop(uint64_t base);
+#endif
 void mtl_pool_del(const void *mem) {
+#if defined(DM_SNAPRYU)
+    large_addr_pool_drop((uint64_t)(uintptr_t)mem);
+#endif
     pool_wrlock();
     for (int i = 0; i < g_npool; i++) if (g_pool[i].base == (uint64_t)(uintptr_t)mem)   // s11: the pool's per-view chunk records
         for (int k = 0; k < g_nsub; k++) if (g_sub[k].lo == g_pool[i].lo && g_sub[k].hi == g_pool[i].hi) g_sub[k--] = g_sub[--g_nsub];
@@ -1807,6 +1842,7 @@ extern uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail);
 extern uint64_t nvn_sparse_gen(void);
 extern int nvn_vpool_gmem_runs(uint64_t (*out)[3], int max);
 uint32_t vk_pool_gen(void) { return __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE); }   // pools added or removed (gfx_vk_exec.c's descriptor set memo: vk_pool_of's results hold while it is unchanged)
+int vk_pool_has(uint64_t addr, uint64_t len) { return addr ? pool_find(addr, len ? len : 1) != NULL : 0; }
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     uint64_t want = len ? len : 1;
     vkpool_t *p = vk_pool_of(addr, want);
@@ -1874,6 +1910,166 @@ static int gmem_ent_cmp(const void *x, const void *y) {
     const gmem_ent_t *a = x, *b = y;
     return a->lo < b->lo ? -1 : a->lo > b->lo ? 1 : (a->hi < b->hi ? -1 : a->hi > b->hi ? 1 : 0);
 }
+void vk_pool_note_addr(const void *mem, uint64_t size) {
+#if defined(DM_SNAPRYU)
+    if (!mem || !size || !nvnh_opt(NVNH_OPT_OOT_EAGER_POOLS)) return;
+    const uint64_t lo = (uint64_t)(uintptr_t)mem;
+    const uint64_t hi = size > UINT64_MAX - lo ? UINT64_MAX : lo + size;
+    if (hi <= __atomic_load_n(&g_pool_min_lo, __ATOMIC_ACQUIRE) ||
+        lo >= __atomic_load_n(&g_pool_max_hi, __ATOMIC_ACQUIRE)) return;
+    static __thread uint64_t last_lo, last_hi;
+    static __thread uint32_t last_gen;
+    const uint32_t gen = __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE) + 1;
+    if (last_gen == gen && lo >= last_lo && hi <= last_hi) return;
+    int bumped = 0;
+    uint64_t cache_lo = 0, cache_hi = 0;
+    int cache_ok = 0;
+    pool_rdlock();
+    int l = 0, r = g_npool;
+    while (l < r) {
+        int m = l + (r - l) / 2;
+        if (g_pool[g_pool_ord[m]].lo < hi) l = m + 1;
+        else r = m;
+    }
+    for (int j = l - 1; j >= 0 && g_pool_pmax_hi[j] > lo; j--) {
+        vkpool_t *p = &g_pool[g_pool_ord[j]];
+        if (p->hi <= lo || p->lo >= hi) continue;
+        if (__atomic_load_n(&p->addr_given, __ATOMIC_RELAXED) == 0) {
+            __atomic_store_n(&p->addr_given, 1, __ATOMIC_RELEASE);
+            bumped = 1;
+        }
+        if (!cache_ok && lo >= p->lo && hi <= p->hi && !g_pool_ovl[p - g_pool]) {
+            cache_lo = p->lo;
+            cache_hi = p->hi;
+            cache_ok = 1;
+        }
+    }
+    pool_unlock();
+    if (cache_ok) {
+        last_lo = cache_lo;
+        last_hi = cache_hi;
+        last_gen = gen;
+    }
+    if (bumped) __atomic_fetch_add(&g_pool_addr_gen, 1, __ATOMIC_RELEASE);
+#else
+    (void)mem; (void)size;
+#endif
+}
+#if defined(DM_SNAPRYU)
+enum { LARGE_ADDR_POOLS = 4, LARGE_BM_WORDS = 1024 };   // 1024 * 64 * 64 KB = 4 GiB per pool
+typedef struct {
+    uint64_t lo, hi;
+    uint64_t tex_bm[LARGE_BM_WORDS];
+} large_addr_pool_t;
+static large_addr_pool_t g_large_ap[LARGE_ADDR_POOLS];
+static uint64_t g_large_ap_min_lo = ~0ull, g_large_ap_max_hi = 0;
+
+static void large_addr_pool_drop(uint64_t base) {
+    if (!base) return;
+    for (int i = 0; i < LARGE_ADDR_POOLS; i++) {
+        if (__atomic_load_n(&g_large_ap[i].lo, __ATOMIC_ACQUIRE) == base) {
+            __atomic_store_n(&g_large_ap[i].hi, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_large_ap[i].lo, 0, __ATOMIC_RELEASE);
+            for (int w = 0; w < LARGE_BM_WORDS; w++) __atomic_store_n(&g_large_ap[i].tex_bm[w], 0, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+void vk_pool_note_large_addr(const void *mem, uint64_t size) {
+    if (!mem || !size || !nvnh_opt(NVNH_OPT_OOT_EAGER_POOLS)) return;
+    const uint64_t lo = (uint64_t)(uintptr_t)mem, hi = lo + size;
+    for (int i = 0; i < LARGE_ADDR_POOLS; i++) {
+        uint64_t cur = __atomic_load_n(&g_large_ap[i].lo, __ATOMIC_ACQUIRE);
+        if (cur == lo) return;
+        if (cur == 0) {
+            uint64_t exp = 0;
+            if (__atomic_compare_exchange_n(&g_large_ap[i].lo, &exp, lo, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                for (int w = 0; w < LARGE_BM_WORDS; w++) __atomic_store_n(&g_large_ap[i].tex_bm[w], 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_large_ap[i].hi, hi, __ATOMIC_RELEASE);
+                uint64_t mlo = __atomic_load_n(&g_large_ap_min_lo, __ATOMIC_RELAXED);
+                while (lo < mlo && !__atomic_compare_exchange_n(&g_large_ap_min_lo, &mlo, lo, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+                uint64_t mhi = __atomic_load_n(&g_large_ap_max_hi, __ATOMIC_RELAXED);
+                while (hi > mhi && !__atomic_compare_exchange_n(&g_large_ap_max_hi, &mhi, hi, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+                __atomic_fetch_add(&g_pool_addr_gen, 1, __ATOMIC_RELEASE);
+                VKLOG("OoT large buffer-addressed pool registered for non-texture vk_gmem_map scan: %p +%#llx", mem, (unsigned long long)size);
+                return;
+            }
+        }
+    }
+}
+
+void vk_pool_note_large_tex(const void *mem, uint64_t size) {
+    if (!mem || size < 0x20000ull || !nvnh_opt(NVNH_OPT_OOT_EAGER_POOLS)) return;
+    const uint64_t tlo = (uint64_t)(uintptr_t)mem, thi = tlo + size;
+    if (thi <= __atomic_load_n(&g_large_ap_min_lo, __ATOMIC_ACQUIRE) ||
+        tlo >= __atomic_load_n(&g_large_ap_max_hi, __ATOMIC_ACQUIRE)) return;
+    for (int i = 0; i < LARGE_ADDR_POOLS; i++) {
+        const uint64_t plo = __atomic_load_n(&g_large_ap[i].lo, __ATOMIC_ACQUIRE);
+        const uint64_t phi = __atomic_load_n(&g_large_ap[i].hi, __ATOMIC_ACQUIRE);
+        if (!plo || phi <= plo || tlo < plo || thi > phi) continue;
+        const uint64_t b0 = ((tlo - plo) + 0xFFFFull) >> 16;
+        uint64_t b1 = (thi - plo) >> 16;
+        if (b1 > (uint64_t)LARGE_BM_WORDS * 64) b1 = (uint64_t)LARGE_BM_WORDS * 64;
+        for (uint64_t b = b0; b < b1; b++) {
+            __atomic_fetch_or(&g_large_ap[i].tex_bm[b >> 6], 1ull << (b & 63), __ATOMIC_RELAXED);
+        }
+        return;
+    }
+}
+
+int vk_pool_has_large_addr(uint64_t *lo_out, uint64_t *hi_out) {
+    const uint64_t hi = __atomic_load_n(&g_large_ap_max_hi, __ATOMIC_ACQUIRE);
+    if (!hi) return 0;
+    const uint64_t lo = __atomic_load_n(&g_large_ap_min_lo, __ATOMIC_ACQUIRE);
+    if (lo >= hi) return 0;
+    if (lo_out) *lo_out = lo;
+    if (hi_out) *hi_out = hi;
+    return 1;
+}
+
+static void oot_scan_large_addr_pools(void) {
+    if (!vk_pool_has_large_addr(NULL, NULL)) return;
+    int bumped = 0;
+    pool_rdlock();
+    for (int i = 0; i < g_npool; i++) {
+        vkpool_t *p = &g_pool[i];
+        if (p->buf || p->bridge || __atomic_load_n(&p->addr_given, __ATOMIC_RELAXED) != 0) continue;
+        for (int k = 0; k < LARGE_ADDR_POOLS; k++) {
+            const uint64_t plo = __atomic_load_n(&g_large_ap[k].lo, __ATOMIC_ACQUIRE);
+            const uint64_t phi = __atomic_load_n(&g_large_ap[k].hi, __ATOMIC_ACQUIRE);
+            if (!plo || phi <= plo || p->lo < plo || p->hi > phi) continue;
+            const uint64_t b0 = (p->lo - plo) >> 16;
+            uint64_t b1 = (p->hi - plo) >> 16;
+            if (b1 > (uint64_t)LARGE_BM_WORDS * 64) b1 = (uint64_t)LARGE_BM_WORDS * 64;
+            int has_buf_data = 0;
+            for (uint64_t b = b0; b < b1 && !has_buf_data; b++) {
+                if ((__atomic_load_n(&g_large_ap[k].tex_bm[b >> 6], __ATOMIC_RELAXED) >> (b & 63)) & 1ull) continue;
+                const uint64_t addr = plo + (b << 16);
+                if (addr < p->lo || addr + 0x10000ull > p->hi) continue;
+                const uint64_t *w = (const uint64_t *)(uintptr_t)addr;
+                for (int q = 0; q < 8192; q += 8) {
+                    if (w[q] | w[q + 1] | w[q + 2] | w[q + 3] | w[q + 4] | w[q + 5] | w[q + 6] | w[q + 7]) {
+                        has_buf_data = 1;
+                        break;
+                    }
+                }
+            }
+            if (has_buf_data) {
+                __atomic_store_n(&p->addr_given, 1, __ATOMIC_RELEASE);
+                bumped = 1;
+            }
+            break;
+        }
+    }
+    pool_unlock();
+    if (bumped) __atomic_fetch_add(&g_pool_addr_gen, 1, __ATOMIC_RELEASE);
+}
+#else
+void vk_pool_note_large_addr(const void *mem, uint64_t size) { (void)mem; (void)size; }
+void vk_pool_note_large_tex(const void *mem, uint64_t size) { (void)mem; (void)size; }
+int vk_pool_has_large_addr(uint64_t *lo_out, uint64_t *hi_out) { (void)lo_out; (void)hi_out; return 0; }
+#endif
+
 static VkBuffer g_gmem_buf; static VkDeviceMemory g_gmem_mem; static uint64_t g_gmem_gen;
 int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
 #if defined(DM_SNAPRYU)
@@ -1882,6 +2078,48 @@ int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
     enum { N = DMSH_GMEM_MAP_ENTRIES, E = DMSH_GMEM_MAP_ENTRY };
     *size = (VkDeviceSize)N * E;
     if (!V.has_bda) return 0;
+#if defined(DM_SNAPRYU)
+    if (nvnh_opt(NVNH_OPT_OOT_EAGER_POOLS)) {
+        static uint64_t g_large_scan_sub = ~0ull;
+        if (g_large_scan_sub == ~0ull || g_nsubs >= g_large_scan_sub + 16) {
+            g_large_scan_sub = g_nsubs;
+            oot_scan_large_addr_pools();
+        }
+        static uint32_t g_gmem_addr_seen;
+        static uint64_t g_gmem_addr_made;
+        const uint32_t agen = __atomic_load_n(&g_pool_addr_gen, __ATOMIC_ACQUIRE);
+        if (agen != g_gmem_addr_seen) {
+            g_gmem_addr_seen = agen;
+            uint64_t todo[256];
+            uint64_t made_now = 0;
+            for (;;) {
+                int nt = 0;
+                pool_rdlock();
+                for (int i = 0; i < g_npool && nt < 256; i++) {
+                    vkpool_t *p = &g_pool[i];
+                    if (__atomic_load_n(&p->addr_given, __ATOMIC_ACQUIRE) == 1) {
+                        __atomic_store_n(&p->addr_given, 2, __ATOMIC_RELEASE);
+                        if (!p->buf) todo[nt++] = p->lo;
+                    }
+                }
+                pool_unlock();
+                if (!nt) break;
+                for (int i = 0; i < nt; i++) {
+                    if (vk_pool_of(todo[i], 1)) made_now++;
+                }
+            }
+            if (made_now) {
+                g_gmem_addr_made += made_now;
+                static int nlog;
+                if (nlog++ < 16) {
+                    VKLOG("OoT gmem_map: materialized %llu buffer-addressed pool chunks (%llu total; zero-copy %.1f MB, copied %.1f MB, of %.1f MB registered)",
+                          (unsigned long long)made_now, (unsigned long long)g_gmem_addr_made,
+                          g_zc_bytes / 1048576.0, g_cp_bytes / 1048576.0, g_reg_bytes / 1048576.0);
+                }
+            }
+        }
+    }
+#endif
     pool_sync_pending(0, UINT64_MAX);   // even a cached map can address any copied pool
     // Raw addressing can reach any copied buffer, including on a cached table
     // hit. Its addresses cannot be narrowed to the ordinary binding lookups.
@@ -2198,10 +2436,20 @@ static void b130_ts(uint64_t frame, uint64_t ts) {
 enum { OQ = 4096 };   // r50b: 512 overflowed once in DK (a submission with more counted passes)
 static VkQueryPool g_oq; static VkQueryControlFlags g_oq_flags;
 static int g_oq_counting, g_oq_active = -1; static uint32_t g_oq_epoch, g_oq_lost_ep = ~0u;   // replay thread
+int g_occdiag, g_occ2;
+enum { OQ_S1SPAN = 0x7fffffff };
+static void occ_sub_begin(void); static void occ2_span_end(void); static void occd_ovf(void);
+static _Thread_local uint64_t g_occ2_slo, g_occ2_shi;
+static _Thread_local int g_occ2_act = -1; static _Thread_local VkCommandBuffer g_occ2_cb;
+static void occ2_report(uint64_t addr); static void occ2_reset(void); static void occ2_bound(void); static int occ2_counting(void);
+static void occ2_resolve(int why); static void occ2_dropped(void); enum { O2R_PASS, O2R_PART, O2R_SUB, O2R_FORCED, O2R_JOIN, O2R_READ, O2R_N };
+static void occ2_opp(int why); static int occ2_unres_in(uint64_t a, uint64_t n);
+enum { RQ_HALF = 0x40000000u, POST_HALF = 9 };
 #define SCRATCH_BLOCK (8u << 20)
 typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize size, used; } scratch_blk;
 typedef struct { int kind; void *a; void *b; } dfree_t;   // 0 buffer+memory, 1 image+memory, 2 view
-typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; int q; uint32_t wseq; uint64_t key, kf, key2; } post_op;   // q: a timestamp counter's query in g_cq, or -1
+typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; int q; uint32_t wseq; uint64_t key, kf, key2;
+                 uint64_t s1lo, s1hi; uint32_t pf; uint8_t s1, od; } post_op;   // q: a timestamp counter's query in g_cq, or -1
 enum { POST_EXPOSURE_METER = 6 };
 enum { GW_SUB = 256, GW_EXACT = 64 };
 struct vksub {
@@ -2324,10 +2572,14 @@ static VkQueryPool g_pq;
 static int g_pass_times_requested;
 int vk_pass_times_active(void) { return g_pq != VK_NULL_HANDLE; }
 #define VK_TS_DISPATCH 0xC0FFEEu   // pass_meta.fmt of a timed dispatch (gfx_vk_exec.c dispatch): w, h = its group counts, draws = the low 32 bits of the shader key
+#define VK_TS_OCC2 0x0CC2u
+static uint64_t g_o2_gpu_ns, g_o2_gpu_n;
+static void occd_present(void);
+static void o3f_present(void);
 typedef struct { uint32_t w, h, fmt, draws, fidx; } pass_meta;   // fidx: the pass's place in its frame (submissions are cut every DM_VK_CB_DRAWS draws)
 enum { FPASSQ = 1024 }; static int g_fpass;   // passes of the frame so far
 static uint64_t g_r138_nf;   // completed frames with NVN submissions
-void vk_pass_frame(void) { g_fpass = 0; }   // a present: the next pass is the frame's first
+void vk_pass_frame(void) { g_fpass = 0; if (g_occdiag) occd_present(); if (g_occ2 >= 2) { occ2_bound(); o3f_present(); } }   // a present: the next pass is the frame's first
 static pass_meta g_pmeta[NSLOT][PASSQ]; static int g_npass[NSLOT];
 static double g_pacc[FPASSQ]; static uint32_t g_pcnt[FPASSQ]; static pass_meta g_plast[FPASSQ]; static int g_pmax;
 // r138 (diagnostic, DM_VK_PASS_TIMES): the timed passes grouped by what they are, not by their place in the frame (the frame's pass list changes, so one place mixed
@@ -2354,6 +2606,7 @@ static void r138_report(void) {
     static const char *bn[5] = {"0", "1", "2-99", "100-999", "1000+"};
     for (int k = 0; k < n; k++) { const r138_grp *g = &g_r138[ix[k]];
         if (g->fmt == VK_TS_DISPATCH) VKLOG("r138:   %6.2f ms %6.2f a frame: dispatch ..%08x, %ux%u groups", g->ms / (double)nf, (double)g->n / (double)nf, g->key, g->w, g->h);
+        else if (g->fmt == VK_TS_OCC2) VKLOG("r138:   %6.3f ms %6.2f a frame: occlusion resolve points (occ-s3fast)", g->ms / (double)nf, (double)g->n / (double)nf);
         else VKLOG("r138:   %6.2f ms %6.2f a frame: %ux%u fmt %u, draws %s (%.0f on average)", g->ms / (double)nf, (double)g->n / (double)nf, g->w, g->h, g->fmt, bn[g->b], (double)g->dr / (double)g->n); }
     memset(g_r138, 0, sizeof g_r138); g_r138_full = 0; g_r138_gpu0 = g_gpu_ns; g_r138_nf0 = g_r138_nf;
 }   // by the pass's place in its frame (the completion thread adds)
@@ -2974,6 +3227,7 @@ static void gpupart_read(int slot, uint64_t frame) {   // the submission complet
     latq_put(1, frame, idle, 1);
     latq_put(2, frame, tail, 0);
 }
+static void occ2_init(void);
 static void slots_init(void) {
     VkSemaphoreTypeCreateInfo ti = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
     VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
@@ -2988,7 +3242,8 @@ static void slots_init(void) {
     { int64_t vk_occ_fixed(void); const char *e = getenv("DM_VK_OQ"); int vk_occ_keyed_on(void);
       if ((!e || atoi(e)) && (vk_occ_fixed() < 0 || vk_occ_keyed_on())) { /* rptfix: real queries only with DM_VK_OCC_FIXED=-1 (occkey: or the keyed counts) */ VkQueryPoolCreateInfo oi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, NSLOT * OQ}; if (vkCreateQueryPool(V.dev, &oi, NULL, &g_oq)) g_oq = VK_NULL_HANDLE; }
       VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; vkGetPhysicalDeviceFeatures2(V.pd, &f); g_oq_flags = f.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
-      VKLOG("occlusion queries: %s%s", g_oq ? "on" : "off (rptfix DM_VK_OCC_FIXED, DM_VK_OQ=0 or no pool: a fixed count)", g_oq && g_oq_flags ? " (precise)" : ""); }
+      VKLOG("occlusion queries: %s%s", g_oq ? "on" : "off (rptfix DM_VK_OCC_FIXED, DM_VK_OQ=0 or no pool: a fixed count)", g_oq && g_oq_flags ? " (precise)" : "");
+      occ2_init(); }
     const char *timers = getenv("DM_VK_PASS_TIMES");
     int default_on = 0;
 #ifdef DM_SNAPRYU
@@ -3013,7 +3268,7 @@ static void slots_init(void) {
         VKCHK(vkAllocateCommandBuffers(V.dev, &ai, cb)); g_slot[i].up = g_slot[i].ups[0] = cb[0]; g_slot[i].main = g_slot[i].mains[0] = cb[1]; g_slot[i].nmain_alloc = 1; g_slot[i].nup_alloc = 1;
     }
 }
-int vk_oq_real(void) { return g_oq != VK_NULL_HANDLE; }
+int vk_oq_real(void) { return g_oq != VK_NULL_HANDLE || g_occ2 >= 2; }
 uint64_t vk_fence_done(void) { return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); }   // written under g_done_mu (for the waiters) with a release store
 static VkResult wait_fence(uint64_t f) {
     if (!f) return VK_SUCCESS;
@@ -3118,6 +3373,7 @@ static void *pwait_main(void *a) {
             for (int k = 0; k < PW_N; k++) { if (k == i) continue; const char *o = atomic_load(&g_pw[k].what); const uint64_t ok = atomic_load(&g_pw[k].since);
                 if (o && ok && now >= ok && on < (int)sizeof others - 80) on += snprintf(others + on, sizeof others - (size_t)on, " %s %.0f ms;", o, (now - ok) / 1e6); }
             VKLOG("[RED] pwait: %s has waited %.1f s (thread %#x, present %llu); also waiting:%s", w, s, (unsigned)atomic_load(&g_pw[i].tid), (unsigned long long)g_tex_frame, on ? others : " nothing");
+            if (st == 1) { void vk_crumbs_report(void); vk_crumbs_report(); }
         }
     }
     return NULL;
@@ -3206,6 +3462,7 @@ static inline int gw_bm_may_hit(const uint64_t bm[4], uint64_t a, uint64_t n) {
 void vk_cmd_split(void) {
     vksub_t *s = cur(); if (s->nmain_used == MAIN_CBS || s->nup_used == MAIN_CBS) return;
     const uint64_t sp_t0 = core_tick_ns();
+    if (g_occ2 >= 2) occ2_opp(O2R_PART);
     pool_sync_host_barrier(s, s->main, 0);
     gpupart_end(s);   // gpupart
     if (vk_f0_result(vkEndCommandBuffer(s->main), "vkEndCommandBuffer(part-main)", s->nmain_used) < 0) { s->cb_err = 1; static int n; if (n++ < 3) VKLOG("[RED] a part of a long submission was refused at its end (part %d)", s->nmain_used); }
@@ -3706,6 +3963,7 @@ void mtl_sub_begin(void) {
     s->pass_queries_written = 0;
     g_npass[g_cur] = 0;
     vk_exec_reset();
+    if (g_occdiag || g_occ2) occ_sub_begin();
     if (rd) vk_rd_mark(8);   // replaydiag: timestamps, query resets, the rest
     ss_begun();   // s15
 }
@@ -3719,17 +3977,26 @@ void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
     post((post_op){1, val, mode, v, 0, 0, -1});
 }
 static void oq_end(void) {   // inside the pass (or outside, for none) the query was begun in
+    if (g_occ2 >= 2) { vk_occ2_end(); return; }
+    if (g_occ2) { occ2_span_end(); return; }
     if (g_oq_active < 0) return;
     vkCmdEndQuery(vk_cmd(), g_oq, (uint32_t)g_oq_active); post((post_op){4, NULL, 0, g_oq_epoch, 0, 0, g_oq_active}); g_oq_active = -1;
 }
 void vk_oq_draw(VkCommandBuffer cb) {   // gfx_vk_exec.c draw and draw_indexed, with the pass open
+    if (g_occ2) return;
     if (!g_oq || !g_oq_counting || g_oq_active >= 0) return;
     vksub_t *s = cur();
-    if (s->noq >= OQ) { if (g_oq_lost_ep != g_oq_epoch) { g_oq_lost_ep = g_oq_epoch; post((post_op){4, NULL, 1, g_oq_epoch, 0, 0, -1}); } VKRED_ONCE(100, "occlusion queries: more than %d passes counted in one submission", OQ); return; }
+    if (s->noq >= OQ) { if (g_oq_lost_ep != g_oq_epoch) { g_oq_lost_ep = g_oq_epoch; post((post_op){4, NULL, 1, g_oq_epoch, 0, 0, -1}); } VKRED_ONCE(100, "occlusion queries: more than %d passes counted in one submission", OQ); if (g_occdiag) occd_ovf(); return; }
     g_oq_active = g_cur * OQ + s->noq++; vkCmdBeginQuery(cb, g_oq, (uint32_t)g_oq_active, g_oq_flags);
 }
 void vk_oq_pass_end(void) { oq_end(); }
-void vk_oq_reset(uint32_t type) { if (!g_oq || type != NVN_COUNTER_TYPE_SAMPLES_PASSED) return; oq_end(); g_oq_epoch++; g_oq_counting = 1; }
+static void occ2_reset_at(void); static uint64_t g_od_sub_rst;
+void vk_oq_reset(uint32_t type) {
+    if (g_occ2 >= 2) { if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED) { occ2_reset(); g_od_sub_rst++; } return; }
+    if (!g_oq || type != NVN_COUNTER_TYPE_SAMPLES_PASSED) return;
+    oq_end(); g_oq_epoch++; g_oq_counting = 1;
+    if (g_occ2) occ2_reset_at();
+}
 // rptfix (OoT 11-21; HeyListen engine/gpu/vk/vk_replay.cpp NOP_REPORT_COUNTER): counter reports written into the game's memory as the replay reaches them, in stream
 // order, instead of by the completion thread after the submission's fence. OoT reads report words that are new every frame; written after the fence, a read before
 // that found the memory's old value: its sun visibility followed the occlusion counts (the light trembled; DM_VK_OQ=0 "much better", not gone, its constant still late),
@@ -3767,6 +4034,16 @@ static int report_now(uint64_t addr, uint64_t v0, uint64_t ticks, uint32_t type,
     }
 one:
     if (!addr || vk_gpu_pending(addr, 16)) { g_rpt_late++; return 0; }
+    if (type & RQ_HALF) {   // occ-s2: placeholder visible count (4096) until GPU occ2_resolve writes the true count
+#if defined(DM_SNAPRYU)
+        nvnc_cpu(addr, 16, NVNC_GPU_WRITEBACK);
+#endif
+        const uint64_t v = 4096;
+        dm_guest_write_prepare((void *)(uintptr_t)addr, 16);
+        memcpy((void *)(uintptr_t)addr, &v, 8);
+        memcpy((void *)(uintptr_t)(addr + 8), &ticks, 8);
+        g_rpt_now++; return 1;
+    }
     const uint64_t rec[2] = {v0, ticks};
 #if defined(DM_SNAPRYU)
     nvnc_cpu(addr, sizeof rec, NVNC_GPU_WRITEBACK);
@@ -3813,13 +4090,13 @@ static void occk_put(uint64_t key, uint64_t frame, uint64_t v) {   // the comple
 }
 static int occ_land_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_OCC_LAND"); v = e && *e == '1';
     VKLOG("occland: occlusion reports %s (DM_VK_OCC_LAND=%s)", v ? "keyed at replay, then the submission's own count written after its fence" : "keyed at replay only", e && *e ? e : "0 (default)"); } return v; }
-int vk_occ_report_words(uint64_t a, uint64_t n) { (void)a; (void)n; return -1; }
 void mtl_sub_counter(uint64_t addr, uint32_t type) {
     if (dm_sdk_ounce() && addr && !vk_pool_of(addr, 16)) {
         uint64_t avail = 0, pa = nvn_vpool_phys(addr, &avail);
         if (pa && avail >= 16) addr = pa;
         else if (nvn_in_vpool(addr)) return;
     }
+    if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED && g_occ2 >= 2) { occ2_report(addr); return; }
     vksub_t *s = cur(); int q = -1;
     if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED && g_oq && vk_occ_keyed_on()) {   // occkey
         static int addr_on = -1; if (addr_on < 0) { const char *e = getenv("DM_VK_OCC_ADDR"); addr_on = !(e && *e == '0'); VKLOG("occaddr: a report's own address first %s (DM_VK_OCC_ADDR)", addr_on ? "on" : "off"); }
@@ -3838,6 +4115,649 @@ void mtl_sub_counter(uint64_t addr, uint32_t type) {
     if (g_cq && (type == 0 || type == 0x10) && s->ncq < CQ) { q = g_cur * CQ + s->ncq++; vkCmdWriteTimestamp(vk_cmd(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_cq, (uint32_t)q); }
     post((post_op){2, NULL, 0, 0, addr, type, q});
 }
+
+// ---------------- occ-s1 / occ-s2 / occ-s3: stream-order GPU occlusion resolve & conditional rendering ----------------
+int g_vk_hqr;
+enum { OCC2_RING = 1 << 16, OCC2_CHUNK = 1 << 12, OCC2_NCK = OCC2_RING / OCC2_CHUNK };
+static VkQueryPool g_occ2_q; static PFN_vkResetQueryPool g_occ2_hreset;
+static struct { uint64_t lap, fence; } g_occ2_ck[OCC2_NCK];
+static uint64_t g_occ2_win_lo;
+static uint64_t g_o2_bits[OCC2_RING / 64];
+static struct { uint64_t q, sub_q, sub_max, resets, waits, wait_ns, red, longw, lost, cb_off; } g_o2;
+static int g_occ2_redn;
+static void occ2_red(const char *what, uint64_t a, uint64_t b) { g_o2.red++; if (g_occ2_redn++ < 16) VKLOG("[RED] occ-s1: %s (%llu, %llu)", what, (unsigned long long)a, (unsigned long long)b); }
+static int occ2_s2_init(int want);
+static void occ2_init(void) {
+    const char *e = getenv("DM_VK_OCC2");
+    int want = 0;
+#if defined(DM_SNAPRYU)
+    { int nvnh_oot_upscale_standin(void); if (!(e && *e) && nvnh_oot_upscale_standin()) { e = "s3"; VKLOG("occ-s3: Ocarina of Time title default (DM_VK_OCC2 unset; =0 the old path)"); } }
+    if (!(e && *e) && nvnh_opt(NVNH_OPT_OCC_S3)) {
+        e = "s3";
+        VKLOG("occ-s3: title default from its policy (occ_s3; DM_VK_OCC2=0 the old path)");
+    }
+#endif
+    if (!(e && *e)) {
+        e = "s3";
+        VKLOG("occ-s3: default for every title (occs3all; DM_VK_OCC2=0 the old path)");
+    }
+    if (e && *e) {
+        if ((e[0] == 's' || e[0] == 'S') && e[1] >= '1' && e[1] <= '3' && !e[2]) want = e[1] - '0';
+        else if (strcmp(e, "0")) want = -1;
+    }
+    if (want < 0) VKLOG("[RED] occ-s2: DM_VK_OCC2=%s is not known in this build (0, s1, s2, s3): the old path", e);
+    if (want <= 0) return;
+    if (want == 1 && !g_oq) { VKLOG("occ-s1: DM_VK_OCC2=s1 not taken: the old path has no occlusion queries to compare with"); return; }
+    VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, OCC2_RING};
+    if (vkCreateQueryPool(V.dev, &qi, NULL, &g_occ2_q) != VK_SUCCESS) { g_occ2_q = VK_NULL_HANDLE; VKLOG("[RED] occ-s1: the 64K occlusion query ring could not be made: the old path"); return; }
+    if (g_vk_hqr) { g_occ2_hreset = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(V.dev, "vkResetQueryPool"); if (!g_occ2_hreset) g_occ2_hreset = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(V.dev, "vkResetQueryPoolEXT"); }
+    if (want >= 2) { g_occ2 = occ2_s2_init(want); if (g_occ2 < 2) { g_occ2 = 0; VKLOG("[RED] occ-s2: DM_VK_OCC2=s%d not taken (above): the old path", want); } return; }
+    g_occ2 = 1;
+    VKLOG("occ-s1: DM_VK_OCC2=s1: one occlusion query per draw by stream serial (ring %d, chunks of %d)", OCC2_RING, OCC2_CHUNK);
+}
+static int occ2_prep(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return 1;
+    const uint64_t cur_f = g_fence + 1; int ok = 1;
+    for (uint64_t c = lo / OCC2_CHUNK; c <= (hi - 1) / OCC2_CHUNK; c++) {
+        const unsigned i = (unsigned)(c % OCC2_NCK); const uint64_t lap = c / OCC2_NCK + 1;
+        if (g_occ2_ck[i].lap == lap) continue;
+        if (g_occ2_ck[i].lap > lap) { ok = 0; continue; }
+        const uint64_t f = g_occ2_ck[i].fence;
+        if (f >= cur_f) { occ2_red("a chunk's previous lap is still in the open submission: its draws not counted", c, f); ok = 0; continue; }
+        if (f > vk_fence_done()) { const uint64_t t0 = now_ns(); g_o2.waits++;
+            if (!mtl_wait(f, 2000000000ull)) { occ2_red("the wait for a chunk's previous lap did not end in 2 s: its draws not counted", c, f); ok = 0; continue; }
+            g_o2.wait_ns += now_ns() - t0; }
+        if (g_occ2_hreset) g_occ2_hreset(V.dev, g_occ2_q, i * OCC2_CHUNK, OCC2_CHUNK);
+        else vkCmdResetQueryPool(vk_upload_cmd(), g_occ2_q, i * OCC2_CHUNK, OCC2_CHUNK);
+        memset(&g_o2_bits[i * (OCC2_CHUNK / 64)], 0, OCC2_CHUNK / 8);
+        __atomic_store_n(&g_occ2_ck[i].lap, lap, __ATOMIC_RELEASE); g_occ2_ck[i].fence = cur_f; g_o2.resets++;
+    }
+    return ok;
+}
+static void occ2_mark(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return; const uint64_t cur_f = g_fence + 1;
+    for (uint64_t c = lo / OCC2_CHUNK; c <= (hi - 1) / OCC2_CHUNK; c++) g_occ2_ck[c % OCC2_NCK].fence = cur_f;
+}
+void vk_occ2_end(void) {
+    if (g_occ2_act < 0) return;
+    if (g_cur >= 0 && g_occ2_cb != g_slot_main_cb()) g_o2.cb_off++;
+    vkCmdEndQuery(g_occ2_cb, g_occ2_q, (uint32_t)g_occ2_act); g_occ2_act = -1;
+}
+void vk_occ2_begin(VkCommandBuffer cb, uint64_t ser) {
+    if (!g_occ2) return;
+    const int counting = g_occ2 >= 2 ? occ2_counting() : g_oq_counting;
+    if (!counting) return;
+    if (g_occ2 == 1) { if (g_oq_active < 0) { g_oq_active = OQ_S1SPAN; g_occ2_slo = ser; }
+        g_occ2_shi = ser + 1; }
+    if (g_occ2_act >= 0) vk_occ2_end();
+    const unsigned i = (unsigned)(ser / OCC2_CHUNK % OCC2_NCK); const uint64_t lap = ser / OCC2_RING + 1; const uint32_t slot = (uint32_t)(ser % OCC2_RING);
+    if (g_occ2_ck[i].lap != lap && !occ2_prep(ser, ser + 1)) return;
+    g_occ2_ck[i].fence = g_fence + 1; g_o2.q++; g_o2.sub_q++; g_o2_bits[slot >> 6] |= 1ull << (slot & 63);
+    g_occ2_act = (int)slot; g_occ2_cb = cb;
+    vkCmdBeginQuery(cb, g_occ2_q, (uint32_t)g_occ2_act, g_oq_flags);
+}
+static void occ2_span_end(void) {
+    vk_occ2_end();
+    if (g_oq_active != OQ_S1SPAN) return;
+    (void)occ2_prep(g_occ2_slo, g_occ2_shi); occ2_mark(g_occ2_slo, g_occ2_shi);
+    post((post_op){4, NULL, 2, g_oq_epoch, g_occ2_slo, 0, -1, 0, g_occ2_shi}); g_oq_active = -1;
+}
+static void occ2_reset_at(void) { g_occ2_win_lo = vk_occ2_serial(); }
+static uint64_t *g_o2buf;
+static uint64_t occ2_sum(uint64_t lo, uint64_t hi, uint64_t *unrec) {
+    if (!g_o2buf && !(g_o2buf = malloc(2 * sizeof *g_o2buf * OCC2_RING))) { if (unrec) *unrec += hi - lo; return 0; }
+    uint64_t sum = 0, un = 0;
+    while (lo < hi) { const uint32_t f = (uint32_t)(lo % OCC2_RING); const uint32_t n = (uint32_t)(hi - lo < OCC2_RING - f ? hi - lo : OCC2_RING - f);
+        const VkResult r = vkGetQueryPoolResults(V.dev, g_occ2_q, f, n, (size_t)n * 16, g_o2buf, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (r != VK_SUCCESS && r != VK_NOT_READY) un += n;
+        else for (uint32_t k = 0; k < n; k++) { if (g_o2buf[2 * k + 1]) sum += g_o2buf[2 * k]; else un++; }
+        lo += n; }
+    if (unrec) *unrec += un;
+    return sum;
+}
+static uint64_t g_od_ft[16], g_od_frames, g_od_slow;
+static void occd_present(void) {
+    extern uint64_t g_tex_frame; static uint64_t t0; const uint64_t t = now_ns(), pf = g_tex_frame;
+    if (t0) { uint64_t ns = t - t0; if (ns >= 1ull << 40) ns = (1ull << 40) - 1;
+        __atomic_store_n(&g_od_ft[pf & 15], (pf & 0xffffff) << 40 | ns, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_od_frames, 1, __ATOMIC_RELAXED); if (ns > 33000000ull) __atomic_fetch_add(&g_od_slow, 1, __ATOMIC_RELAXED); }
+    t0 = t;
+}
+typedef struct { uint64_t a, f, pf, ser, nsub; uint32_t res; } occd_w;
+typedef struct { uint64_t pg, f; } occd_pg;
+enum { ODW_N = 1 << 15 };
+static occd_w *g_odw; static occd_pg *g_odp; static uint32_t g_odw_n, g_odp_n; static uint64_t g_odw_full;
+static int g_odw_lost;
+static inline uint32_t odh(uint64_t k) { return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 49); }
+static occd_w *odw_find(uint64_t a) { for (uint32_t i = odh(a >> 4), k = 0; k < ODW_N; k++, i = (i + 1) & (ODW_N - 1)) { if (g_odw[i].a == a) return &g_odw[i]; if (!g_odw[i].a) return NULL; } return NULL; }
+static occd_pg *odp_find(uint64_t pg) { for (uint32_t i = odh(pg), k = 0; k < ODW_N; k++, i = (i + 1) & (ODW_N - 1)) { if (g_odp[i].pg == pg + 1) return &g_odp[i]; if (!g_odp[i].pg) return NULL; } return NULL; }
+static void odw_put(const occd_w *w) {
+    uint32_t i = odh(w->a >> 4); while (g_odw[i].a && g_odw[i].a != w->a) i = (i + 1) & (ODW_N - 1);
+    if (!g_odw[i].a) g_odw_n++; g_odw[i] = *w;
+    const uint64_t pg = w->a >> 12; uint32_t j = odh(pg); while (g_odp[j].pg && g_odp[j].pg != pg + 1) j = (j + 1) & (ODW_N - 1);
+    if (!g_odp[j].pg) { g_odp_n++; g_odp[j].pg = pg + 1; g_odp[j].f = 0; } if (w->f > g_odp[j].f) g_odp[j].f = w->f;
+}
+static void occd_rebuild(void) {
+    const uint64_t done = vk_fence_done(); occd_w *old = malloc(sizeof *old * ODW_N); if (!old) return;
+    memcpy(old, g_odw, sizeof *old * ODW_N); memset(g_odw, 0, sizeof *g_odw * ODW_N); memset(g_odp, 0, sizeof *g_odp * ODW_N); g_odw_n = g_odp_n = 0;
+    for (uint32_t i = 0; i < ODW_N; i++) if (old[i].a && old[i].f > done) odw_put(&old[i]);
+    free(old);
+}
+static void occd_word_add(uint64_t a, uint64_t ser) {
+    extern uint64_t g_tex_frame;
+    if (!a) return;
+    if (!g_odw) { g_odw = calloc(ODW_N, sizeof *g_odw); g_odp = calloc(ODW_N, sizeof *g_odp); if (!g_odw || !g_odp) { free(g_odw); free(g_odp); g_odw = NULL; g_odp = NULL; return; } }
+    if ((g_odw_n + 1) * 2 > ODW_N || (g_odp_n + 1) * 2 > ODW_N) occd_rebuild();
+    if ((g_odw_n + 1) * 2 > ODW_N || (g_odp_n + 1) * 2 > ODW_N) { g_odw_full++; g_odw_lost = 1; return; }
+    const occd_w w = {a, g_fence + 1, g_tex_frame, ser, g_nsubs, 0}; odw_put(&w);
+}
+static struct { uint64_t reads, hit, words, sub[3], pres[3], dmin, dsum; } g_odr[4];
+void vk_occd_read(uint64_t a, uint64_t n, int kind) {
+    extern uint64_t g_tex_frame;
+    if (!g_odw || !n || kind < 0 || kind > 3) return;
+    g_odr[kind].reads++;
+    const uint64_t done = vk_fence_done(); const occd_w *best = NULL; uint64_t nw = 0;
+    uint64_t pg = a >> 12, pg1 = (a + n - 1) >> 12; if (pg1 - pg > 4096) pg1 = pg + 4096;
+    for (; pg <= pg1; pg++) { const occd_pg *p = odp_find(pg); if (!p || p->f <= done) continue;
+        const uint64_t lo = (pg << 12 > a ? pg << 12 : a) & ~15ull, hi = (pg + 1) << 12 < a + n ? (pg + 1) << 12 : a + n;
+        for (uint64_t w = lo; w < hi; w += 16) { const occd_w *e = odw_find(w); if (!e || e->f <= done) continue;
+            if (g_occ2 >= 2 && kind && e->res) continue;
+            nw++; if (!best || e->ser > best->ser) best = e; } }
+    if (!best) return;
+    const uint64_t ds = g_nsubs - best->nsub, dp = g_tex_frame - best->pf, dd = vk_occ2_serial() - best->ser;
+    g_odr[kind].hit++; g_odr[kind].words += nw; g_odr[kind].sub[ds > 2 ? 2 : ds]++; g_odr[kind].pres[dp > 2 ? 2 : dp]++;
+    if (g_odr[kind].hit == 1 || dd < g_odr[kind].dmin) g_odr[kind].dmin = dd; g_odr[kind].dsum += dd;
+}
+int vk_occ_report_words(uint64_t a, uint64_t n) {
+    if (!g_odw) return -1;
+    int c = 0;
+    for (uint64_t w = a & ~15ull; w < a + n && w < a + (64u << 10); w += 16) c += odw_find(w) != NULL;
+    return c;
+}
+static uint64_t g_od_sub_rep, g_od_sub_ser0, g_od_sub_pe0, g_od_ovf_sub, g_od_ovf_n, g_od_ovf_at[4];
+static void occd_ovf(void) {
+    if (g_od_ovf_sub == g_nsubs) return;
+    g_od_ovf_sub = g_nsubs; g_od_ovf_at[0] = vk_occ2_serial() - g_od_sub_ser0; g_od_ovf_at[1] = g_vk_pends - g_od_sub_pe0; g_od_ovf_at[2] = g_od_sub_rep; g_od_ovf_at[3] = g_od_sub_rst;
+}
+
+#include "occ2_resolve_comp.spv.h"
+enum { O2_NREC = 1 << 16, O2_NBASE = 4096, O2_NCP = 4096, O2_NEAR = 1024, O2_NQ = 64, O2_NSTG = 1 << 15 };
+enum { O2W_RES = 0, O2W_REC = OCC2_RING * 4, O2W_BASE = O2W_REC + O2_NREC * 4, O2W_PRED = O2W_BASE + O2_NBASE * 2, O2W_STG = O2W_PRED + O2_NREC + O2_NCP, O2W_N = O2W_STG + O2_NSTG * 4 };
+_Static_assert(O2W_REC == 262144 && O2W_BASE == 524288 && O2W_PRED == 532480 && O2W_STG == 602112, "occ-s2 / occ-s3fast: layout matches occ2_resolve.comp");
+static struct { VkBuffer buf; VkDeviceMemory mem; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int zeroed; } g_o2r;
+static PFN_vkCmdCopyQueryPoolResults g_o2_cqr; static PFN_vkCmdBeginConditionalRenderingEXT g_o3_cbeg; static PFN_vkCmdEndConditionalRenderingEXT g_o3_cend;
+typedef struct { uint64_t addr, ticks, rseq, lo, hi; uint32_t base, incomplete; } o2_rep;
+typedef struct { uint32_t t; uint64_t a, b; uint32_t c, incomplete; } o2_opd;
+typedef struct { uint32_t pw; o2_opd x, y; } o2_cond;
+static o2_rep *g_o2p; static uint32_t g_o2p_n, g_o2p_cap;
+static o2_cond g_o2q[O2_NQ]; static uint32_t g_o2q_n;
+static struct { uint64_t rseq1, fence; uint32_t pi; uint8_t st; } g_o2s[O2_NREC];
+static struct { uint64_t lo, cut; uint32_t base; int counting; } g_o2w = {0, 0, ~0u, 0};
+int vk_occ2_is_counting(void) { return g_occ2 >= 2 && g_o2w.counting; }
+static uint64_t g_o2_rseq; static uint32_t g_o2_nb, g_o3_ncp; static int g_o2_forcing;
+static struct { uint64_t rep, nores, longw, res[O2R_N], defer, disp, slots, empty, words, copies, runs, dup, outside, adv, over;
+                uint64_t kept, qruns, regions, ns, bars, must; } g_o2c;
+static struct { uint64_t pf, f; } g_o2_pff[16];
+static struct { uint64_t waits, ns, unreach, skip; } g_o2b;
+static struct { uint64_t forced, defer, outring, waits, wait_ns, blocks; } g_o3;
+enum { O3F_RING = 32, O3F_NA = 256 };
+typedef struct { uint64_t pf; uint32_t ms10, ev, drawn, skip, flips, bw, bskip, res, gpuc, nfa; uint64_t bns, fa[4]; uint8_t spike; } o3f_fr;
+static struct {
+    o3f_fr r[O3F_RING]; uint64_t tprev, dtprev, bw, bns, bskip, res, gpuc;
+    struct { uint64_t pf; uint8_t spike; } spk[64];
+    struct { uint64_t a; int last; uint8_t kind; uint32_t ecur, fcur; uint64_t espk, ecalm, fspk, fcalm; } at[O3F_NA]; uint32_t nat, full;
+    uint64_t frames, spikes, ev[2], fl[2], bw2[2], bns2[2], sw[2], slow;
+} g_o3f;
+static int g_o2_redn;
+static void o2_red(const char *what, uint64_t a, uint64_t b) { if (g_o2_redn++ < 16) VKLOG("[RED] occ-s2: %s (%#llx, %llu)", what, (unsigned long long)a, (unsigned long long)b); }
+void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *b, uint32_t n);
+static int occ2_s2_init(int want) {
+    int lvl = want;
+    g_o2_cqr = (PFN_vkCmdCopyQueryPoolResults)vkGetDeviceProcAddr(V.dev, "vkCmdCopyQueryPoolResults");
+    if (!g_o2_cqr) { VKLOG("[RED] occ-s2: the device has no vkCmdCopyQueryPoolResults"); return 0; }
+    if (lvl >= 3) {
+        int ext = 0;
+#if defined(DM_SNAPRYU)
+        if (g_imp_set) ext = imp_has("VK_EXT_conditional_rendering");
+#endif
+        if (ext) {
+            g_o3_cbeg = (PFN_vkCmdBeginConditionalRenderingEXT)vkGetDeviceProcAddr(V.dev, "vkCmdBeginConditionalRenderingEXT");
+            g_o3_cend = (PFN_vkCmdEndConditionalRenderingEXT)vkGetDeviceProcAddr(V.dev, "vkCmdEndConditionalRenderingEXT");
+        }
+        if (!g_o3_cbeg || !g_o3_cend) {
+            g_o3_cbeg = NULL; g_o3_cend = NULL; lvl = 2;
+            VKLOG("occ-s3: VK_EXT_conditional_rendering is %s on the device: DM_VK_OCC2=s3 runs as s2 (render conditions on the CPU, as before)", ext ? "enabled but its entry points are missing" : "not enabled");
+        }
+    }
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, (VkDeviceSize)O2W_N * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                             (lvl >= 3 ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT : 0), VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(V.dev, &bi, NULL, &g_o2r.buf)) { g_o2r.buf = VK_NULL_HANDLE; VKLOG("[RED] occ-s2: the resolve buffer could not be made"); return 0; }
+    VkMemoryRequirements rq; vkGetBufferMemoryRequirements(V.dev, g_o2r.buf, &rq);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)};
+    if (vkAllocateMemory(V.dev, &ai, NULL, &g_o2r.mem) || vkBindBufferMemory(V.dev, g_o2r.buf, g_o2r.mem, 0)) { VKLOG("[RED] occ-s2: no device-local memory for the resolve buffer"); return 0; }
+    VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, b};
+    if (vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_o2r.dsl)) { VKLOG("[RED] occ-s2: descriptor set layout failed"); return 0; }
+    vk_dsl_register(g_o2r.dsl, b, 2);
+    VkPipelineLayoutCreateInfo pi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_o2r.dsl, 0, NULL};
+    if (vkCreatePipelineLayout(V.dev, &pi, NULL, &g_o2r.pl)) { VKLOG("[RED] occ-s2: pipeline layout failed"); return 0; }
+    VkShaderModule m; VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof occ2_resolve_comp_spv, occ2_resolve_comp_spv};
+    if (vkCreateShaderModule(V.dev, &mi, NULL, &m)) { VKLOG("[RED] occ-s2: shader module failed"); return 0; }
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", NULL}, g_o2r.pl, VK_NULL_HANDLE, -1};
+    const VkResult r = vkCreateComputePipelines(V.dev, V.pcache, 1, &ci, NULL, &g_o2r.pipe); vkDestroyShaderModule(V.dev, m, NULL);
+    if (r) { g_o2r.pipe = VK_NULL_HANDLE; VKLOG("[RED] occ-s2: compute pipeline failed (%d)", r); return 0; }
+    VKLOG("occ-s%d: DM_VK_OCC2=s%d: samples-passed reports resolved on the GPU in stream order (per-draw queries on the 64K ring, chunks reset %s, %s; one copy of the query results, one compute "
+          "dispatch and the guest words copied from a device-local ring per resolve point; no atomics), the counter word written by the GPU only, the old substitutes off on this path%s; "
+          "landing bound: the previous present's reports land before each present (log every 600 presents)", lvl, want,
+          g_occ2_hreset ? "from the host" : "by vkCmdResetQueryPool in the part's upload command buffer", g_oq_flags ? "precise" : "not precise (no occlusionQueryPrecise)",
+          lvl >= 3 ? "; render conditions on such reports evaluated by the GPU (VK_EXT_conditional_rendering)" : "");
+    return lvl;
+}
+static int occ2_counting(void) { return g_o2w.counting; }
+uint64_t vk_occ2_rseq(void) { return g_o2_rseq; }
+static void occ2_reset(void) {
+    vk_occ2_end(); const uint64_t s = vk_occ2_serial();
+    g_o2w.lo = g_o2w.cut = s; g_o2w.base = ~0u; g_o2w.counting = 1;
+}
+static int occ2_run_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_VK_OCC_RUN");
+        v = !(e && *e == '0');
+        VKLOG("occ-s3: samples-passed reports before any reset open the counting window: %s (DM_VK_OCC_RUN)", v ? "on" : "off");
+    }
+    return v;
+}
+static void occ2_run_start(uint64_t ser) {
+    if (!occ2_run_on()) return;
+    g_o2w.lo = g_o2w.cut = ser; g_o2w.base = ~0u; g_o2w.counting = 1;
+    static int said; if (!said++) VKLOG("occ-s3: a samples-passed report came before any reset: the counting window opens at it (the game compares its reports)");
+}
+static void occ2_report(uint64_t addr) {
+    extern uint64_t g_tex_frame;
+    vk_occ2_end();
+    const uint64_t ser = vk_occ2_serial(), rs = g_o2_rseq++, ticks = gpu_ticks();
+    (void)report_now(addr, 0, ticks, NVN_COUNTER_TYPE_SAMPLES_PASSED | RQ_HALF, 1);
+    o2_rep r = {addr, ticks, rs, ser, ser, ~0u, 0};
+    if (g_o2w.counting) { r.lo = g_o2w.cut; r.base = g_o2w.base; } else { g_o2c.nores++; occ2_run_start(ser); }
+    if (g_o2p_n == g_o2p_cap) { const uint32_t c = g_o2p_cap ? 2 * g_o2p_cap : 1024; void *p = realloc(g_o2p, (size_t)c * sizeof *g_o2p); if (!p) die("[vk] occ-s2: no memory for the pending reports"); g_o2p = p; g_o2p_cap = c; }
+    if (g_o2p_n >= O2_NREC / 2) { g_o2c.over++; o2_red("more than 32K reports since the last resolve point (one pass): their records would collide", addr, g_o2p_n); }
+    const unsigned i = (unsigned)(rs % O2_NREC); g_o2s[i].rseq1 = rs + 1; g_o2s[i].st = 1; g_o2s[i].pi = g_o2p_n; g_o2s[i].fence = g_fence + 1;
+    g_o2p[g_o2p_n++] = r; g_o2c.rep++; g_od_sub_rep++;
+    occd_word_add(addr, ser);
+    { const unsigned k = (unsigned)(g_tex_frame & 15); if (g_o2_pff[k].pf != g_tex_frame) { g_o2_pff[k].pf = g_tex_frame; g_o2_pff[k].f = 0; } g_o2_pff[k].f = g_fence + 1; }
+}
+static int o2_cmp_addr(const void *x, const void *y) { const o2_rep *a = *(o2_rep *const *)x, *b = *(o2_rep *const *)y; return a->addr < b->addr ? -1 : a->addr > b->addr ? 1 : a->rseq < b->rseq ? -1 : a->rseq > b->rseq; }
+typedef struct { VkBuffer b; VkBufferCopy r; } o2_cp;
+static int o2_cmp_buf(const void *x, const void *y) { const o2_cp *a = x, *b = y; const uintptr_t p = (uintptr_t)a->b, q = (uintptr_t)b->b; return p < q ? -1 : p > q ? 1 : a->r.dstOffset < b->r.dstOffset ? -1 : a->r.dstOffset > b->r.dstOffset; }
+static void o2_put_opd(uint32_t *w, const o2_opd *o) {
+    w[0] = o->t;
+    if (o->t == 0) { w[1] = (uint32_t)o->a; w[2] = (uint32_t)(o->a >> 32); }
+    else if (o->t == 1) w[1] = (uint32_t)o->a;
+    else { w[1] = (uint32_t)(o->a % OCC2_RING); w[2] = (uint32_t)(o->b - o->a); w[3] = o->c; }
+}
+#include "gfx_vk_oot_occlusion.inc"
+typedef struct { uint64_t lo, hi; } o2_run;
+static int o2_cmp_run(const void *x, const void *y) { const o2_run *a = x, *b = y; return a->lo < b->lo ? -1 : a->lo > b->lo; }
+enum { O2_GAP = 256 };
+void vk_gpu_wrote(uint64_t a, uint64_t n);
+static void occ2_resolve(int why) {
+    if (g_occ2 < 2 || g_cur < 0 || !g_o2r.pipe) return;
+    const uint64_t now = vk_occ2_serial();
+    const int adv = g_o2w.counting && now - g_o2w.cut > OCC2_RING / 4;
+    if (!g_o2p_n && !g_o2q_n && !adv) return;
+    const uint64_t t0 = now_ns();
+    const int oot = oot_occ_enabled();
+    uint64_t lo = UINT64_MAX, hi = 0;
+#define O2_SPAN(l, h) do { if ((h) > (l)) { if ((l) < lo) lo = (l); if ((h) > hi) hi = (h); } } while (0)
+    for (uint32_t i = 0; i < g_o2p_n; i++) O2_SPAN(g_o2p[i].lo, g_o2p[i].hi);
+    for (uint32_t i = 0; i < g_o2q_n; i++) { if (g_o2q[i].x.t == 2) O2_SPAN(g_o2q[i].x.a, g_o2q[i].x.b); if (g_o2q[i].y.t == 2) O2_SPAN(g_o2q[i].y.a, g_o2q[i].y.b); }
+    if (adv) O2_SPAN(g_o2w.cut, now);
+#undef O2_SPAN
+    if (hi > lo && now - lo > OCC2_RING - OCC2_CHUNK) {
+        const uint64_t nlo = now - (OCC2_RING - OCC2_CHUNK); o2_red("a samples-passed window longer than the ring between two resolve points: its oldest draws not counted", nlo, now - lo);
+        for (uint32_t i = 0; i < g_o2p_n; i++) {
+            o2_rep *r = &g_o2p[i];
+            if (r->hi <= r->lo || r->lo >= nlo) continue;
+            r->incomplete = 1;
+            r->lo = nlo < r->hi ? nlo : r->hi;
+            g_o2c.longw++;
+        }
+        for (uint32_t i = 0; i < g_o2q_n; i++) {
+            o2_opd *ops[] = {&g_o2q[i].x, &g_o2q[i].y};
+            for (unsigned j = 0; j < 2; j++) {
+                o2_opd *op = ops[j];
+                if (op->t != 2 || op->a >= nlo || op->a == op->b) continue;
+                op->incomplete = 1;
+                op->a = nlo < op->b ? nlo : op->b;
+            }
+        }
+        lo = nlo;
+    }
+    static o2_run *rn; static uint32_t rn_cap; uint32_t nr = 0;
+    { const uint32_t rmax = g_o2p_n + 2 * g_o2q_n + 1;
+      if (rmax > rn_cap) { void *p = realloc(rn, sizeof *rn * rmax); if (!p) die("[vk] occ-s3fast: no memory for a resolve's runs"); rn = p; rn_cap = rmax; } }
+#define O2_RUN(l, h) do { if ((h) > (l)) { rn[nr].lo = (l); rn[nr].hi = (h); nr++; } } while (0)
+    for (uint32_t i = 0; i < g_o2p_n; i++) O2_RUN(g_o2p[i].lo, g_o2p[i].hi);
+    for (uint32_t i = 0; i < g_o2q_n; i++) { if (g_o2q[i].x.t == 2) O2_RUN(g_o2q[i].x.a, g_o2q[i].x.b); if (g_o2q[i].y.t == 2) O2_RUN(g_o2q[i].y.a, g_o2q[i].y.b); }
+    if (adv) O2_RUN(g_o2w.cut < lo ? lo : g_o2w.cut, now);
+#undef O2_RUN
+    if (nr > 1) qsort(rn, nr, sizeof *rn, o2_cmp_run);
+    { uint32_t m = 0;
+      for (uint32_t i = 0; i < nr; i++) {
+          if (m && rn[i].lo <= rn[m - 1].hi + O2_GAP) { if (rn[i].hi > rn[m - 1].hi) rn[m - 1].hi = rn[i].hi; continue; }
+          rn[m++] = rn[i]; }
+      nr = m; }
+    VkCommandBuffer cb = vk_cmd();
+    vk_occ2_end();
+    int adv_bad = 0;
+    { int unsafe = 0;
+      static uint8_t *rbad; static uint32_t rbad_cap;
+      if (nr > rbad_cap) { void *p = realloc(rbad, nr); if (!p) die("[vk] occaudit: no memory for a resolve's run flags"); rbad = p; rbad_cap = nr; }
+      for (uint32_t r = 0; r < nr; r++) {
+          rbad[r] = 0;
+          (void)occ2_prep(rn[r].lo, rn[r].hi); occ2_mark(rn[r].lo, rn[r].hi);
+          for (uint64_t s = rn[r].lo; s < rn[r].hi; s++) { const uint32_t k = (uint32_t)(s % OCC2_RING);
+              if (g_occ2_ck[k / OCC2_CHUNK].lap != s / OCC2_RING + 1) { unsafe = 1; rbad[r] = 1; continue; }
+              if (g_o2_bits[k >> 6] >> (k & 63) & 1) continue;
+              if (oot) oot_occ_mark_empty(s);
+              vkCmdBeginQuery(cb, g_occ2_q, k, 0); vkCmdEndQuery(cb, g_occ2_q, k); g_o2_bits[k >> 6] |= 1ull << (k & 63); g_o2c.empty++; } }
+      if (unsafe) {
+          o2_red("a resolve's span holds slots of a chunk not reset for their lap: the windows over them counted empty", lo, hi - lo);
+#define O2_BAD(l, h) ({ int _b = 0; for (uint32_t _r = 0; _r < nr && !_b; _r++) _b = rbad[_r] && (l) < rn[_r].hi && rn[_r].lo < (h); _b; })
+          for (uint32_t i = 0; i < g_o2p_n; i++) {
+              o2_rep *r = &g_o2p[i];
+              if (r->hi > r->lo && O2_BAD(r->lo, r->hi)) { r->incomplete = 1; r->lo = r->hi; }
+          }
+          for (uint32_t i = 0; i < g_o2q_n; i++) {
+              o2_opd *ops[] = {&g_o2q[i].x, &g_o2q[i].y};
+              for (unsigned j = 0; j < 2; j++) {
+                  o2_opd *op = ops[j];
+                  if (op->t == 2 && op->a < op->b && O2_BAD(op->a, op->b)) { op->incomplete = 1; op->a = op->b; }
+              }
+          }
+          if (adv && O2_BAD(g_o2w.cut, now)) adv_bad = 1;
+#undef O2_BAD
+          { uint32_t m = 0; for (uint32_t r = 0; r < nr; r++) if (!rbad[r]) rn[m++] = rn[r]; nr = m; }
+          if (!nr) lo = hi = now; } }
+    static o2_rep **srt; static uint32_t srt_cap; static o2_cp *cps; static VkBufferCopy *rgs; static struct { uint64_t lo, hi; } *runs; static uint32_t *stg;
+    if (g_o2p_n > srt_cap) { void *a = realloc(srt, sizeof *srt * g_o2p_n), *b2 = a ? realloc(cps, sizeof *cps * g_o2p_n) : NULL; if (a) srt = a; if (b2) cps = b2;
+        void *c2 = b2 ? realloc(rgs, sizeof *rgs * g_o2p_n) : NULL; if (c2) rgs = c2; void *d2 = c2 ? realloc(runs, sizeof *runs * g_o2p_n) : NULL; if (d2) runs = d2;
+        void *e2 = d2 ? realloc(stg, sizeof *stg * g_o2p_n) : NULL; if (e2) stg = e2;
+        if (!a || !b2 || !c2 || !d2 || !e2) die("[vk] occ-s2: no memory for a resolve's copies"); srt_cap = g_o2p_n; }
+    uint32_t ncp = 0, nrun = 0, nstg = 0;
+    for (uint32_t i = 0; i < g_o2p_n; i++) { srt[i] = &g_o2p[i]; stg[i] = ~0u; }
+    if (g_o2p_n > 1) qsort(srt, g_o2p_n, sizeof *srt, o2_cmp_addr);
+    for (uint32_t i = 0; i < g_o2p_n; i++) {
+        const o2_rep *r = srt[i];
+        if (i + 1 < g_o2p_n && srt[i + 1]->addr == r->addr) { g_o2c.dup++; continue; }
+        VkBuffer db; VkDeviceSize dof;
+        if (!r->addr || !vk_buf_at(r->addr, 16, &db, &dof)) { g_o2c.outside++; o2_red("a samples-passed report outside the memory pools: not written", r->addr, r->rseq); continue; }
+        VkDeviceSize src;
+        if (nstg < O2_NSTG) { stg[r - g_o2p] = nstg; src = (VkDeviceSize)(O2W_STG + 4 * nstg) * 4; nstg++; }
+        else src = (VkDeviceSize)(O2W_REC + 4 * (r->rseq % O2_NREC)) * 4;
+        cps[ncp++] = (o2_cp){db, {src, dof, 16}};
+        if (nrun && runs[nrun - 1].hi == r->addr) runs[nrun - 1].hi = r->addr + 16; else { runs[nrun].lo = r->addr; runs[nrun].hi = r->addr + 16; nrun++; }
+        if (g_odw) { occd_w *w = odw_find(r->addr); if (w) w->res = 1; }
+    }
+    const uint32_t ne = g_o2p_n + g_o2q_n + (adv ? 1u : 0u);
+    const VkDeviceSize al = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 16, pbytes = (VkDeviceSize)(4 + 16 * ne) * 4;
+    VkBuffer pb; VkDeviceSize po; uint32_t *P = vk_scratch(pbytes, al, &pb, &po); memset(P, 0, (size_t)pbytes); P[0] = ne;
+    VkPipeline pipeline = g_o2r.pipe;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < g_o2p_n; i++, k++) { const o2_rep *r = &g_o2p[i]; uint32_t *e = P + 4 + 16 * k;
+        e[0] = 0; e[1] = (uint32_t)(r->lo % OCC2_RING); e[2] = (uint32_t)(r->hi - r->lo); e[3] = r->base; e[4] = (uint32_t)(r->rseq % O2_NREC); e[5] = (uint32_t)r->ticks; e[6] = (uint32_t)(r->ticks >> 32);
+        e[7] = stg[i];
+        if (oot && (r->incomplete || oot_occ_unknown(r->lo, r->hi, r->base))) {
+            e[8] = 1;
+            pipeline = g_oot_occ_pipe;
+            g_oot_occ_reports++;
+        }
+    }
+    for (uint32_t i = 0; i < g_o2q_n; i++, k++) {
+        uint32_t *e = P + 4 + 16 * k;
+        e[0] = 2; e[1] = g_o2q[i].pw;
+        o2_put_opd(e + 2, &g_o2q[i].x);
+        o2_put_opd(e + 8, &g_o2q[i].y);
+        if (oot) {
+            oot_occ_operand(e + 2, &g_o2q[i].x);
+            oot_occ_operand(e + 8, &g_o2q[i].y);
+        }
+    }
+    if (adv) { uint32_t *e = P + 4 + 16 * k; const uint32_t bo = g_o2_nb++ % O2_NBASE; const uint64_t c0 = adv_bad ? now : g_o2w.cut < lo ? lo : g_o2w.cut;
+        if (c0 != g_o2w.cut) g_o2c.longw++;
+        if (oot) {
+            g_oot_occ_base_unknown[bo] = c0 != g_o2w.cut || oot_occ_unknown(c0, now, g_o2w.base);
+            g_oot_occ_base_fence = g_fence + 1;
+        }
+        e[0] = 1; e[1] = (uint32_t)(c0 % OCC2_RING); e[2] = (uint32_t)(now - c0); e[3] = g_o2w.base; e[4] = bo; g_o2w.cut = now; g_o2w.base = bo; g_o2c.adv++; }
+    vk_bar_flush(cb);
+    vk_pass_ts(0, 0, 0, VK_TS_OCC2, 0);
+    if (!g_o2r.zeroed) { vkCmdFillBuffer(cb, g_o2r.buf, 0, VK_WHOLE_SIZE, 0); g_o2r.zeroed = 1;
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); g_o2c.bars++; }
+    if (nr) { S63_WORK_0(); tl_nondraw++;
+        const VkQueryResultFlags fl = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT | VK_QUERY_RESULT_WAIT_BIT;
+        for (uint32_t r = 0; r < nr; r++) {
+            const uint32_t f0 = (uint32_t)(rn[r].lo % OCC2_RING); const uint64_t n = rn[r].hi - rn[r].lo; const uint32_t n0 = (uint32_t)(n < (uint64_t)(OCC2_RING - f0) ? n : (uint64_t)(OCC2_RING - f0));
+            g_o2_cqr(cb, g_occ2_q, f0, n0, g_o2r.buf, (VkDeviceSize)(O2W_RES + 4 * f0) * 4, 16, fl); g_o2c.qruns++;
+            if (n > n0) { g_o2_cqr(cb, g_occ2_q, 0, (uint32_t)(n - n0), g_o2r.buf, (VkDeviceSize)O2W_RES * 4, 16, fl); g_o2c.qruns++; }
+            g_o2c.slots += n; } }
+    { VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); g_o2c.bars++; }
+    VkDescriptorSet set = vk_alloc_set(g_o2r.dsl);
+    VkDescriptorBufferInfo bi[2] = {{pb, po, pbytes}, {g_o2r.buf, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[0], NULL},
+                                  {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[1], NULL}};
+    vkUpdateDescriptorSets(V.dev, 2, wr, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_o2r.pl, 0, 1, &set, 0, NULL);
+    vkCmdDispatch(cb, (ne + 63) / 64, 1, 1); g_o2c.disp++;
+    vk_img_barrier_all(cb); g_o2c.bars++;
+    uint32_t nreg = 0;
+    if (ncp > 1) qsort(cps, ncp, sizeof *cps, o2_cmp_buf);
+    for (uint32_t i = 0; i < ncp;) { uint32_t j = i, m = 0;
+        while (j < ncp && cps[j].b == cps[i].b) {
+            if (m && rgs[m - 1].dstOffset + rgs[m - 1].size == cps[j].r.dstOffset && rgs[m - 1].srcOffset + rgs[m - 1].size == cps[j].r.srcOffset) rgs[m - 1].size += cps[j].r.size;
+            else rgs[m++] = cps[j].r;
+            j++; }
+        vkCmdCopyBuffer(cb, g_o2r.buf, cps[i].b, m, rgs); g_o2c.copies++; nreg += m; i = j; }
+    if (ncp) { vk_img_barrier_all(cb); g_o2c.bars++; }
+    vk_pass_ts(1, 0, 0, VK_TS_OCC2, 0);
+    for (uint32_t i = 0; i < nrun; i++) vk_gpu_wrote(runs[i].lo, runs[i].hi - runs[i].lo);
+    g_o2c.words += ncp; g_o2c.runs += nrun; g_o2c.regions += nreg; g_o2c.res[why < O2R_N ? why : 0]++;
+    for (uint32_t i = 0; i < g_o2p_n; i++) { const unsigned s = (unsigned)(g_o2p[i].rseq % O2_NREC); if (g_o2s[s].rseq1 == g_o2p[i].rseq + 1) { g_o2s[s].st = 2; g_o2s[s].fence = g_fence + 1; } }
+    g_o2p_n = 0; g_o2q_n = 0; g_odw_lost = 0;
+    g_o2c.ns += now_ns() - t0; g_o3f.res++;
+}
+static int occ2_must(void) {
+    const uint64_t now = vk_occ2_serial();
+    if (g_o2q_n) return 1;
+    if (g_o2w.counting && now - g_o2w.cut > OCC2_RING / 4) return 1;
+    if (g_o2p_n >= O2_NREC / 8) return 1;
+    if (g_o2p_n && now - g_o2p[0].lo > OCC2_RING / 2) return 1;
+    return 0;
+}
+static void occ2_opp(int why) {
+    if (g_occ2 < 2 || (!g_o2p_n && !g_o2q_n && !(g_o2w.counting && vk_occ2_serial() - g_o2w.cut > OCC2_RING / 4))) return;
+    if (g_o2_forcing) { occ2_resolve(O2R_FORCED); return; }
+    const int must = occ2_must();
+    if (must || vk_o3p_want(vk_occ2_serial(), g_o2p_n ? g_o2p[0].rseq : g_o2_rseq, g_o2_rseq)) { if (must) g_o2c.must++; occ2_resolve(why); }
+    else g_o2c.kept++;
+}
+void vk_occ2_pass_end(void) { occ2_opp(O2R_PASS); }
+void vk_occ2_opp(void) { occ2_opp(O2R_PASS); }
+static int occ2_unres_in(uint64_t a, uint64_t n) {
+    if (g_occ2 < 2 || !g_o2p_n || !n) return 0;
+    if (!g_odw || g_odw_lost || n / 16 > g_o2p_n) { for (uint32_t i = 0; i < g_o2p_n; i++) if (g_o2p[i].addr < a + n && a < g_o2p[i].addr + 16) return 1; return 0; }
+    const uint64_t done = vk_fence_done(); uint64_t pg = a >> 12, pg1 = (a + n - 1) >> 12;
+    for (; pg <= pg1; pg++) { const occd_pg *p = odp_find(pg); if (!p || p->f <= done) continue;
+        const uint64_t lo = (pg << 12 > a ? pg << 12 : a) & ~15ull, hi = (pg + 1) << 12 < a + n ? (pg + 1) << 12 : a + n;
+        for (uint64_t w = lo; w < hi; w += 16) { const occd_w *e = odw_find(w); if (e && e->f > done && !e->res) return 1; } }
+    return 0;
+}
+int vk_occ2_unres_in(uint64_t a, uint64_t n) { return occ2_unres_in(a, n); }
+static void occ2_consume(uint64_t a, uint64_t n, int dst) {
+    (void)dst;
+    if (g_occ2 < 2 || !n || !occ2_unres_in(a, n)) return;
+    vk_end_pass_land(); occ2_resolve(O2R_READ);
+}
+void vk_occ2_bind_read(uint64_t a, uint64_t n) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_OCC_BINDREAD");
+        on = !(e && *e == '0');
+        if (g_occ2 >= 2) VKLOG("occ-s3: buffer binds over a pending report resolve it first: %s (DM_VK_OCC_BINDREAD)", on ? "on" : "off");
+    }
+    if (on) occ2_consume(a, n, 0);
+}
+static void occ2_overwrite(uint64_t a, uint64_t n) {
+    vk_rc_occ_overwrite(a, n);
+}
+static void occ2_dropped(void) {
+    const uint64_t cur_f = g_fence + 1; uint32_t n = 0;
+    for (unsigned i = 0; i < OCC2_NCK; i++) if (g_occ2_ck[i].fence == cur_f) {
+        g_occ2_ck[i].lap = 0;
+        memset(&g_o2_bits[i * (OCC2_CHUNK / 64)], 0, OCC2_CHUNK / 8);
+        if (g_oot_occ_pipe) memset(g_oot_occ_empty + i * (OCC2_CHUNK / 64), 0, (OCC2_CHUNK / 64) * sizeof *g_oot_occ_empty);
+        n++;
+    }
+    if (g_oot_occ_base_fence == cur_f && g_o2w.base != UINT32_MAX)
+        g_oot_occ_base_unknown[g_o2w.base] = 1;
+    for (unsigned i = 0; i < O2_NREC; i++) if (g_o2s[i].st && g_o2s[i].fence == cur_f) g_o2s[i].st = 0;
+    g_o2p_n = 0; g_o2q_n = 0; g_odw_lost = 0;
+    if (n) o2_red("a refused submission: its query ring chunks are reset again before their next use", cur_f, n);
+}
+static void occ2_bound(void) {
+    extern uint64_t g_tex_frame; const uint64_t pf = g_tex_frame;
+    if (!pf) return;
+    const unsigned k = (unsigned)((pf - 1) & 15); if (g_o2_pff[k].pf != pf - 1 || !g_o2_pff[k].f) return;
+    const uint64_t f = g_o2_pff[k].f; if (f <= vk_fence_done()) return;
+    if (f > mtl_last_fence()) { g_o2b.unreach++; return; }
+    { extern volatile long dm_env_gen; static long gen = -1; static int on = 1;
+      if (gen != dm_env_gen) { gen = dm_env_gen; const char *e = getenv("DM_VK_OCC_BOUND"); const int n = !(e && *e == '0');
+          if (n != on) VKLOG("occ-s3fast: landing bound %s (DM_VK_OCC_BOUND, live)", n ? "on: the previous present's reports land before each present" : "off (A/B): not waited for, counted as would-wait"); on = n; }
+      if (!on) { g_o2b.skip++; g_o3f.bskip++; return; } }
+    const uint64_t t0 = now_ns(); const int landed = mtl_wait(f, 2000000000ull); g_o2b.waits++; g_o2b.ns += now_ns() - t0;
+    if (!landed) o2_red("occaudit #12: the landing bound gave up after 2 s: the previous present's reports not landed when the guest goes on", f, vk_fence_done());
+    g_o3f.bw++; g_o3f.bns += now_ns() - t0;
+}
+void vk_end_pass(void);
+static void o3_force(void) {
+    const uint64_t r0 = g_o2c.res[O2R_FORCED];
+    g_o2_forcing = 1; vk_end_pass(); if (g_o2p_n || g_o2q_n) occ2_resolve(O2R_FORCED); g_o2_forcing = 0;
+    if (g_o2c.res[O2R_FORCED] != r0) g_o3.forced++;
+}
+static int o3_in(uint64_t r) { return r < g_o2_rseq && g_o2_rseq - r <= O2_NREC - O2_NEAR && g_o2s[r % O2_NREC].rseq1 == r + 1 && g_o2s[r % O2_NREC].st; }
+static void o3_opd(o2_opd *o, uint64_t r) {
+    const unsigned i = (unsigned)(r % O2_NREC);
+    if (g_o2s[i].st == 1) { const o2_rep *p = &g_o2p[g_o2s[i].pi]; *o = (o2_opd){2, p->lo, p->hi, p->base, p->incomplete}; }
+    else *o = (o2_opd){1, i, 0, 0, 0};
+}
+int vk_occ3_pred(const vk_occ3_q *q, uint32_t *off) {
+    if (g_occ2 < 3 || !g_o3_cbeg) return 0;
+    if (!o3_in(q->rx) || (q->yrep && !o3_in(q->ry))) { g_o3.outring++; return 0; }
+    const unsigned ix = (unsigned)(q->rx % O2_NREC);
+    if (!q->yrep && !q->yc) {
+        if (g_o2s[ix].st == 1) { o3_force(); if (g_o2s[ix].st == 1) { g_o3.defer++; return 0; } }
+        *off = (uint32_t)(O2W_PRED + ix) * 4; g_o3f.gpuc++; return 1;
+    }
+    if (g_o2q_n == O2_NQ) o3_force();
+    if (g_o2q_n == O2_NQ) { g_o3.defer++; return 0; }
+    o2_cond c; c.pw = O2_NREC + g_o3_ncp++ % O2_NCP; o3_opd(&c.x, q->rx);
+    if (q->yrep) o3_opd(&c.y, q->ry); else c.y = (o2_opd){0, q->yc, 0, 0, 0};
+    g_o2q[g_o2q_n++] = c;
+    o3_force();
+    if (g_o2q_n) { g_o3.defer++; return 0; }
+    *off = (uint32_t)(O2W_PRED + c.pw) * 4; g_o3f.gpuc++; return 1;
+}
+int vk_occ3_wait(uint64_t r) {
+    if (g_occ2 < 2) return 0;
+    const unsigned i = (unsigned)(r % O2_NREC); if (g_o2s[i].rseq1 != r + 1 || g_o2s[i].st != 2) return 0;
+    const uint64_t f = g_o2s[i].fence; if (f <= vk_fence_done()) return 1;
+    if (f > mtl_last_fence()) return 0;
+    const uint64_t t0 = now_ns(); const int ok = mtl_wait(f, 2000000000ull); g_o3.waits++; g_o3.wait_ns += now_ns() - t0; return ok;
+}
+void vk_occ3_begin(VkCommandBuffer cb, uint32_t off, int inv) {
+    const VkConditionalRenderingFlagsEXT fl = inv ? VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT : 0;
+    VkConditionalRenderingBeginInfoEXT bi = {VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT, NULL, g_o2r.buf, off, fl};
+    g_o3_cbeg(cb, &bi); __atomic_fetch_add(&g_o3.blocks, 1, __ATOMIC_RELAXED);
+}
+void vk_occ3_end(VkCommandBuffer cb) { if (g_o3_cend) g_o3_cend(cb); }
+static o3f_fr *o3f_cur(void) { extern uint64_t g_tex_frame; o3f_fr *e = &g_o3f.r[g_tex_frame % O3F_RING]; if (e->pf != g_tex_frame + 1) { memset(e, 0, sizeof *e); e->pf = g_tex_frame + 1; } return e; }
+void vk_o3f_cond_note(uint64_t addr, int kind, int skip) {
+    if (g_occ2 < 2) return;
+    o3f_fr *e = o3f_cur(); e->ev++; if (skip) e->skip++; else e->drawn++;
+    uint32_t h = (uint32_t)((addr >> 4) * 0x9E3779B1u) & (O3F_NA - 1);
+    for (uint32_t k = 0; k < O3F_NA; k++, h = (h + 1) & (O3F_NA - 1)) {
+        if (g_o3f.at[h].a == addr) break;
+        if (!g_o3f.at[h].a) { if (g_o3f.nat * 4 >= O3F_NA * 3) { g_o3f.full++; return; } g_o3f.at[h].a = addr; g_o3f.at[h].last = -1; g_o3f.at[h].kind = (uint8_t)kind; g_o3f.nat++; break; } }
+    if (g_o3f.at[h].a != addr) { g_o3f.full++; return; }
+    g_o3f.at[h].ecur++;
+    if (g_o3f.at[h].last >= 0 && g_o3f.at[h].last != (skip != 0)) { g_o3f.at[h].fcur++; e->flips++; if (e->nfa < 4) e->fa[e->nfa++] = addr; }
+    g_o3f.at[h].last = skip != 0;
+}
+static void o3f_present(void) {
+    extern uint64_t g_tex_frame; const uint64_t t = now_ns(), pf = g_tex_frame;
+    o3f_fr *e = o3f_cur(); e->bw = (uint32_t)g_o3f.bw; e->bns = g_o3f.bns; e->bskip = (uint32_t)g_o3f.bskip; e->res = (uint32_t)g_o3f.res; e->gpuc = (uint32_t)g_o3f.gpuc;
+    g_o3f.bw = 0; g_o3f.bns = 0; g_o3f.bskip = 0; g_o3f.res = 0; g_o3f.gpuc = 0;
+    int spike = 0;
+    if (g_o3f.tprev) { const uint64_t dt = t - g_o3f.tprev; e->ms10 = (uint32_t)(dt / 100000ull);
+        spike = dt > 33000000ull || (g_o3f.dtprev && 2 * dt > 3 * g_o3f.dtprev); g_o3f.dtprev = dt; g_o3f.frames++; g_o3f.spikes += (uint64_t)spike; }
+    g_o3f.tprev = t; e->spike = (uint8_t)spike; g_o3f.spk[pf & 63].pf = pf + 1; g_o3f.spk[pf & 63].spike = (uint8_t)spike;
+    g_o3f.ev[spike] += e->ev; g_o3f.fl[spike] += e->flips; g_o3f.bw2[spike] += e->bw; g_o3f.bns2[spike] += e->bns; g_o3f.sw[spike] += e->bw > 0; g_o3f.slow += e->ms10 > 330;
+    for (uint32_t i = 0; i < O3F_NA; i++) if (g_o3f.at[i].a && (g_o3f.at[i].ecur || g_o3f.at[i].fcur)) {
+        if (spike) { g_o3f.at[i].espk += g_o3f.at[i].ecur; g_o3f.at[i].fspk += g_o3f.at[i].fcur; } else { g_o3f.at[i].ecalm += g_o3f.at[i].ecur; g_o3f.at[i].fcalm += g_o3f.at[i].fcur; }
+        g_o3f.at[i].ecur = g_o3f.at[i].fcur = 0; }
+}
+static void occ2_log(double f, uint64_t ne, uint64_t ng) {
+    uint64_t gh = 0, gw = 0; for (int i = 0; i < 4; i++) { gh += g_odr[i].hit; gw += g_odr[i].words; }
+    const uint64_t gpn = __atomic_load_n(&g_o2_gpu_ns, __ATOMIC_RELAXED), gpc = __atomic_load_n(&g_o2_gpu_n, __ATOMIC_RELAXED);
+    static uint64_t gpn0, gpc0;
+    const uint64_t sm = g_o2.sub_max > g_o2.sub_q ? g_o2.sub_max : g_o2.sub_q, red = g_o2.red + g_o2c.longw + g_o2c.outside + g_o2c.over + g_o2.cb_off + gh;
+    uint64_t np = 0; for (int i = 0; i < O2R_N; i++) np += g_o2c.res[i];
+    const int L = g_occ2;
+    if (dm_perf_log_on() || red) {
+        VKLOG("%socc-s%d (1/3) last %.0f presents: samples-passed reports %llu (%.0f a frame), written by the GPU %llu (dup %llu); resolve points %llu (%.1f a frame): pass %llu, part %llu, sub %llu, forced %llu, read %llu; empty queries %llu",
+              red ? "[RED] " : "", L, f, (unsigned long long)g_o2c.rep, g_o2c.rep / f, (unsigned long long)g_o2c.words, (unsigned long long)g_o2c.dup, (unsigned long long)np, np / f,
+              (unsigned long long)g_o2c.res[O2R_PASS], (unsigned long long)g_o2c.res[O2R_PART], (unsigned long long)g_o2c.res[O2R_SUB], (unsigned long long)g_o2c.res[O2R_FORCED], (unsigned long long)g_o2c.res[O2R_READ], (unsigned long long)g_o2c.empty);
+        char gp[96]; if (gpc > gpc0) snprintf(gp, sizeof gp, "%.3f ms a frame", (gpn - gpn0) / 1e6 / f); else snprintf(gp, sizeof gp, "not measured");
+        VKLOG("%socc-s%d (2/3) per-draw queries %.0f a frame (max sub %llu, resets %llu, ring waits %llu); landing waits %llu (%.2f ms); RED (longw %llu, outside %llu, over %llu, ring %llu, cboff %llu, early-gpu-read %llu/%llu); replay %.2f ms, GPU %.2f ms, resolve CPU %.3f ms, GPU %s",
+              red ? "[RED] " : "", L, g_o2.q / f, (unsigned long long)sm, (unsigned long long)g_o2.resets, (unsigned long long)g_o2.waits, (unsigned long long)g_o2b.waits, g_o2b.ns / 1e6,
+              (unsigned long long)g_o2c.longw, (unsigned long long)g_o2c.outside, (unsigned long long)g_o2c.over, (unsigned long long)g_o2.red, (unsigned long long)g_o2.cb_off, (unsigned long long)gh, (unsigned long long)gw,
+              ne / 1e6 / f, ng / 1e6 / f, g_o2c.ns / 1e6 / f, gp);
+        vk_o3p_log(f);
+        if (g_occ2 >= 3) { const uint64_t c[6] = {g_o3.forced, g_o3.defer, g_o3.outring, g_o3.waits, g_o3.wait_ns, g_o3.blocks}; vk_occ3_exec_log(f, c); }
+    }
+    if (g_oot_occ_reports) {
+        VKLOG("oot-occlusion: %llu incomplete visibility reports used 4096 in the last %.0f presents",
+              (unsigned long long)g_oot_occ_reports, f);
+        g_oot_occ_reports = 0;
+    }
+    gpn0 = gpn; gpc0 = gpc;
+    memset(&g_o2c, 0, sizeof g_o2c); memset(&g_o2b, 0, sizeof g_o2b); memset(&g_o3, 0, sizeof g_o3); memset(g_odr, 0, sizeof g_odr); g_odw_full = 0;
+    const uint64_t sq = g_o2.sub_q; memset(&g_o2, 0, sizeof g_o2); g_o2.sub_q = sq;
+    g_o3f.frames = g_o3f.spikes = g_o3f.slow = 0; memset(g_o3f.sw, 0, sizeof g_o3f.sw); memset(g_o3f.ev, 0, sizeof g_o3f.ev); memset(g_o3f.fl, 0, sizeof g_o3f.fl); memset(g_o3f.bw2, 0, sizeof g_o3f.bw2); memset(g_o3f.bns2, 0, sizeof g_o3f.bns2);
+    for (uint32_t i = 0; i < O3F_NA; i++) { g_o3f.at[i].espk = g_o3f.at[i].ecalm = g_o3f.at[i].fspk = g_o3f.at[i].fcalm = 0; }
+    g_o3f.full = 0;
+}
+extern struct { uint64_t draws, skip_prog, skip_rt, skip_pipe, passes, folded, dispatches, pipes_built, rt_kept, ns_exec, ns_desc, ns_pipe, max_pass_draws; } g_vkst;
+static void occ_log(double f) {
+    static uint64_t ne0, ng0;
+    const uint64_t ne = g_vkst.ns_exec, ng = g_gpu_ns;
+    if (g_occ2 >= 2) occ2_log(f, ne - ne0, ng - ng0);
+    ne0 = ne; ng0 = ng;
+}
+static void occ_sub_begin(void) {
+    extern uint64_t g_tex_frame;
+    if (g_occdiag && g_od_ovf_sub && g_od_ovf_sub + 1 == g_nsubs && g_od_ovf_n < 32) { g_od_ovf_n++;
+        VKLOG("[RED] occ-s0: occlusion query overflow context: submission %llu (present %llu)", (unsigned long long)g_od_ovf_sub, (unsigned long long)g_tex_frame); }
+    g_od_sub_ser0 = vk_occ2_serial(); g_od_sub_pe0 = g_vk_pends; g_od_sub_rep = 0; g_od_sub_rst = 0;
+    if (g_occ2) { if (g_occ2_act >= 0) { occ2_red("a per-draw query still active at a submission start", (uint64_t)g_occ2_act, g_nsubs); g_occ2_act = -1; }
+        if (g_o2.sub_q > g_o2.sub_max) g_o2.sub_max = g_o2.sub_q; g_o2.sub_q = 0; }
+    static uint64_t last; if (!last) last = g_tex_frame;
+    if (g_tex_frame >= last + 600) { occ_log((double)(g_tex_frame - last)); last = g_tex_frame; }
+}
 // r89: the full barrier names the device's own kinds of access instead of MEMORY_READ / MEMORY_WRITE: the same scope for work on the queue (ALL_COMMANDS holds no host
 // stage, and host writes before a submission are visible to it anyway). Inferred, Turnip's source not at hand: Turnip reads MEMORY_WRITE with ALL_COMMANDS as host writes as
 // well and invalidates its L2 (UCHE) at every such barrier, and Hyrule Warriors: Age of Imprisonment records 450-513 passes and up to 372 dispatches a frame, each with one.
@@ -3846,7 +4766,6 @@ _Thread_local uint64_t g_bar_seq;   // full barriers recorded so far (dispatch: 
 // r107 (diagnostic, after Lucas dkb-pc-recomp 9b12091): full barriers, in-order buffer copies and fills per second, and how many copies/fills came right after another
 // one's closing barrier with no barrier, draw or dispatch between (their opening barrier repeats that one). Logged about every 10 s when DM_VK_PERF_LOG=1.
 static struct { uint64_t bars, copies, fills, bytes, adj, seq, draws, disp, t0; VkCommandBuffer cb; } g_r107;
-extern struct { uint64_t draws, skip_prog, skip_rt, skip_pipe, passes, folded, dispatches, pipes_built, rt_kept, ns_exec, ns_desc, ns_pipe, max_pass_draws; } g_vkst;
 static uint64_t pipes_built_now(void) { return g_vkst.pipes_built; }   // (NVN2 memory report)
 static void spike_mark(int slot, int part) {   // spikecap: where a part begins (the replay thread, gpupart_begin)
     if (slot < 0 || slot >= NSLOT || part < 0 || part >= MAIN_CBS) return;
@@ -3880,6 +4799,7 @@ VkAccessFlags vk_dev_access(void) {
                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (V.has_xfb) m |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+    if (g_occ2 >= 3) m |= VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT;
     return m;
 }
 void vk_img_barrier_all(VkCommandBuffer cb) {
@@ -3906,7 +4826,9 @@ void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     VkBuffer sb, db; VkDeviceSize so, dof;
     if (!n) return;
     if (!vk_buf_at(src, n, &sb, &so) || !vk_buf_at(dst, n, &db, &dof)) { VKRED_ONCE(1, "buffer copy outside the memory pools (%#llx → %#llx, %llu bytes)", (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n); return; }
-    { void vk_rc_occ_overwrite(uint64_t, uint64_t); vk_rc_occ_overwrite(dst, n); }
+    occ2_consume(src, n, 0);
+    occ2_consume(dst, n, 1); occ2_overwrite(dst, n);
+    if (g_occdiag || g_occ2 >= 2) vk_occd_read(src, n, 1);
     vk_end_pass_land();
     VkCommandBuffer cb = vk_cmd(); r107_open(cb, n, 0); vk_img_barrier_all(cb);
     VkBufferCopy r = {so, dof, n}; vkCmdCopyBuffer(cb, sb, db, 1, &r);
@@ -3916,7 +4838,7 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     VkBuffer db; VkDeviceSize dof;
     if (!n) return;
     if (!vk_buf_at(dst, n, &db, &dof)) { VKRED_ONCE(2, "buffer fill outside the memory pools"); return; }
-    { void vk_rc_occ_overwrite(uint64_t, uint64_t); vk_rc_occ_overwrite(dst, n); }
+    occ2_consume(dst, n, 1); occ2_overwrite(dst, n);
     vk_end_pass_land();
     VkCommandBuffer cb = vk_cmd(); r107_open(cb, n, 1); vk_img_barrier_all(cb);
     vkCmdFillBuffer(cb, db, dof, n & ~3ull, value);
@@ -4219,7 +5141,8 @@ static void vk_rpt_flush_(vksub_t *s, const uint32_t n) {
         for (uint32_t k = n; k-- > 0;) { const rpt_q *q = &g_rq[k]; if (!(q->type & 0x80000000u)) continue;
             const int at = (int)q->npost < s->npost ? (int)q->npost : s->npost;
             memmove(s->post + at + 1, s->post + at, (size_t)(s->npost - at) * sizeof *s->post);
-            s->post[at] = (post_op){2, NULL, 8, 0, q->addr, q->type & 0x7fffffffu, -1, q->wseq, q->v0, 0, 0}; s->npost++; }   // occkey: mode 8, the queued value itself
+            s->post[at] = (q->type & RQ_HALF) ? (post_op){2, NULL, POST_HALF, 0, q->addr, q->type & 0x3fffffffu, -1, q->wseq, q->ticks, 0, 0}
+                                              : (post_op){2, NULL, 8, 0, q->addr, q->type & 0x7fffffffu, -1, q->wseq, q->v0, 0, 0}; s->npost++; }   // occkey: mode 8, the queued value itself
         g_rpt_late += nlate;
     }
     if (!sorted) qsort(g_rq, n, sizeof *g_rq, rq_cmp);
@@ -4234,7 +5157,12 @@ static void vk_rpt_flush_(vksub_t *s, const uint32_t n) {
 #endif
         dm_guest_write_prepare((void *)(uintptr_t)rlo, (size_t)(rhi - rlo));
         for (uint32_t k = i; k < j; k++) if (!(g_rq[k].type & 0x80000000u)) { const uint64_t rec[2] = {g_rq[k].v0, g_rq[k].ticks};
-            memcpy((void *)(uintptr_t)g_rq[k].addr, rec, sizeof rec); g_rpt_now++; }
+            if (g_rq[k].type & RQ_HALF) {
+                const uint64_t v = 4096;
+                memcpy((void *)(uintptr_t)g_rq[k].addr, &v, 8);
+                memcpy((void *)(uintptr_t)(g_rq[k].addr + 8), &rec[1], 8);
+            } else memcpy((void *)(uintptr_t)g_rq[k].addr, rec, sizeof rec);
+            g_rpt_now++; }
         g_rq_runs++; i = j;
     }
 }
@@ -4256,6 +5184,7 @@ static void ubd_copy_guest(uint64_t a, uint64_t n, uint8_t *dst, const uint8_t *
 // what a GPU read of [a, a + n) sees at this point of the command stream, into dst (memory, then the deferred updates in order)
 static void ubd_read_base(uint64_t a, uint64_t n, uint8_t *dst, const uint8_t *base) {   // ubosnap: base = the bytes the read starts from (NULL: guest memory, as before)
     if (g_nrq) vk_rpt_flush();   // replay2: a GPU read at this point of the stream sees the reports recorded before it
+    if (g_occdiag || g_occ2 >= 2) vk_occd_read(a, n, 0);
     if (vk_gpu_pending(a, n)) { static int k; g_ubd_racy++; if (k < 20) { k++; int cov = 0; for (int i = 0; i < g_nubd; i++) if (g_ubd[i].lo <= a && a + n <= g_ubd[i].hi) cov = 1;
         VKLOG("[RED] a CPU read of %#llx +%llu (%s) overlaps a GPU write not known to be complete", (unsigned long long)a, (unsigned long long)n, cov ? "covered by a deferred update" : "partly from memory"); } }
     ubd_copy_guest(a, n, dst, base);
@@ -4752,7 +5681,11 @@ int vk_landwait_on(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("DM_VK_EXPOSURE_LAND");
+#if defined(DM_SNAPRYU)
+        v = e && *e ? (*e != '0') : !nvnh_opt(NVNH_OPT_ASYNC_REPLAY);
+#else
         v = !(e && *e == '0');
+#endif
         VKLOG("landwait: a meter read gets %s (DM_VK_EXPOSURE_LAND)", v ? "what its last submitted writer landed, that one submission waited for, no gate" : "expage's fixed-age value, as before");
     }
     return v;
@@ -4779,7 +5712,13 @@ int vk_landwait_read(uint64_t addr) {
     uint64_t fence = 0;
     for (int i = 0; i < LW_N; i++) if (atomic_load_explicit(&g_lw[i].addr, memory_order_acquire) == addr) { fence = atomic_load_explicit(&g_lw[i].fence, memory_order_acquire); break; }
     const uint64_t n = atomic_fetch_add(&g_lw_st[0], 1) + 1;
-    if (!fence) atomic_fetch_add(&g_lw_st[3], 1);
+    if (!fence) {
+        atomic_fetch_add(&g_lw_st[3], 1);
+#if defined(DM_SNAPRYU)
+        expage_want(addr);
+#endif
+        return 0;
+    }
     else if (vk_fence_done() >= fence) atomic_fetch_add(&g_lw_st[1], 1);
     else {
         const uint64_t t0 = now_ns();
@@ -5031,6 +5970,11 @@ static void *completion_main(void *a) {
         nvf0_scope completion, gpu_wait; vk_f0_begin(&completion, NVF0_COMPLETION, 0);
         vk_f0_begin(&gpu_wait, NVF0_GPU_WAIT, 0);
         const VkResult completion_result = wait_fence(c->fence);
+        if (completion_result != VK_SUCCESS) {
+            VKLOG("[RED] completion_main: wait_fence(%llu, frame %llu) failed with VkResult=%d",
+                  (unsigned long long)c->fence, (unsigned long long)c->frame, (int)completion_result);
+            void vk_ck_report(void); void vk_crumbs_report(void); vk_ck_report(); vk_crumbs_report();
+        }
         const uint64_t lq_seen = now_ns();   // latq: the GPU done, as this thread sees it
 #if defined(DM_SNAPRYU)
         void nvn_trace_gpu_completion(uint64_t fence, int reports_done);
@@ -5075,7 +6019,8 @@ static void *completion_main(void *a) {
         if (g_pq && pass_times_on() && c->slot >= 0) {   // this submission's passes
             int np = c->npass; uint64_t t[PASSQ * 2];
             if (np && vkGetQueryPoolResults(V.dev, g_pq, (uint32_t)(c->slot * PASSQ * 2), (uint32_t)np * 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-                for (int i = 0; i < np; i++) if (t[2 * i + 1] > t[2 * i]) { int f = (int)c->pmeta[i].fidx; g_pacc[f] += (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6; g_pcnt[f]++; g_plast[f] = c->pmeta[i]; if (f + 1 > g_pmax) g_pmax = f + 1; r138_add(&c->pmeta[i], (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6); s67_pass((double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6, &c->pmeta[i]); }
+                for (int i = 0; i < np; i++) if (t[2 * i + 1] > t[2 * i]) { int f = (int)c->pmeta[i].fidx; g_pacc[f] += (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6; g_pcnt[f]++; g_plast[f] = c->pmeta[i]; if (f + 1 > g_pmax) g_pmax = f + 1; r138_add(&c->pmeta[i], (double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6); s67_pass((double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod / 1e6, &c->pmeta[i]);
+                    if (c->pmeta[i].fmt == VK_TS_OCC2) { __atomic_fetch_add(&g_o2_gpu_ns, (uint64_t)((double)(t[2 * i + 1] - t[2 * i]) * V.props.limits.timestampPeriod), __ATOMIC_RELAXED); __atomic_fetch_add(&g_o2_gpu_n, 1, __ATOMIC_RELAXED); } }
         }
         uint64_t now = c->n ? gpu_ticks() : 0;
         uint64_t occlusion[OQ], counter[CQ];
@@ -5110,10 +6055,11 @@ static void *completion_main(void *a) {
                 dm_guest_write_prepare((void *)o->val, sizeof *o->val);
                 if (o->mode == 1) *o->val += o->v; else *o->val = o->v; continue; }
             if (o->kind == 4) { if (o->v != oq_ep) { oq_ep = o->v; oq_sum = 0; oq_n = 0; oq_lost = 0; }   // ops complete in order: one epoch at a time
+                if (o->mode == 2) { oq_sum += occ2_sum(o->addr, o->key, NULL); oq_n++; continue; }
                 uint64_t r = 0; if (o->q < 0 || o->mode) oq_lost = 1; else if (got_occlusion) { oq_sum += occlusion[o->q % OQ]; oq_n++; } else if (vkGetQueryPoolResults(V.dev, g_oq, (uint32_t)o->q, 1, 8, &r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) { oq_sum += r; oq_n++; } else oq_lost = 1;
                 continue; }
             uint64_t oqv = vk_occ_fixed() >= 0 ? (uint64_t)vk_occ_fixed() : 1u << 20;
-            if (g_oq && o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED && o->mode != 8) {
+            if (g_oq && o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED && o->mode != 8 && o->mode != POST_HALF) {
                 if (o->v != oq_ep) { oq_ep = o->v; oq_sum = 0; oq_n = 0; oq_lost = 0; }
                 oqv = oq_lost && !oq_sum ? 1 : oq_sum;
                 if (oq_logged < 8) { oq_logged++; VKLOG("occlusion report %#llx: %llu samples (%d queries%s)", (unsigned long long)o->addr, (unsigned long long)oqv, oq_n, oq_lost ? ", some lost" : ""); }
@@ -5131,10 +6077,12 @@ static void *completion_main(void *a) {
             uint64_t rec[2] = {o->type == 0 || o->type == 0x10 ? (DM_GAME_RENDER_COND ? 0 : ts) : o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? oqv : 0, ts};
             if ((o->type == 0 || o->type == 0x10) && o->mode != 8) b130_ts(c->frame, ts);   // bak130 (log only)
             if (o->mode == 8) rec[0] = o->key;   // occkey / replay2: a replay-time report left to this thread keeps the value it was queued with
+            if (o->mode == POST_HALF) rec[1] = o->key;   // occ-s2: the queued timestamp, bytes 8..15 only (the counter word is the GPU's)
 #if defined(DM_SNAPRYU)
             nvnc_cpu(o->addr, sizeof rec, NVNC_GPU_WRITEBACK);
 #endif
             { uint8_t m[16]; report_later_mask(c->rslot >= 0 ? &g_slot[c->rslot] : NULL, o->wseq, o->addr, 16, m);
+              if (o->mode == POST_HALF) memset(m, 1, 8);   // occ-s2: the counter word is not this thread's to write
               int any = 0, all = 1; for (int b = 0; b < 16; b++) { any |= m[b]; all &= m[b]; }
               if (all) { g_report_later++; continue; }
               dm_guest_write_prepare((void *)(uintptr_t)o->addr, sizeof rec);
@@ -5233,6 +6181,7 @@ uint64_t mtl_sub_commit(void) {
     const int rd = rd_on(); if (rd) vk_rd_start();   // replaydiag: slots 10-16
     vksub_t *s = cur();
     vk_end_pass_land();
+    if (g_occ2 >= 2) occ2_resolve(O2R_SUB);
     vk_rpt_flush();   // replay2: this submission's replay-time reports, before its completion guards (post ops) and vkQueueSubmit
     if (rd) vk_rd_mark(10);   // replaydiag: the open pass ended (and the reports written: replay2)
     pool_demand_report();
@@ -5250,6 +6199,7 @@ uint64_t mtl_sub_commit(void) {
             s->f0.first_site ? s->f0.first_site : "unknown", s->f0.first_result, s->f0.first_part, raw_end, er,
             s->f0.accepted_parts, s->f0.accepted_last_part, s->nmain_used);
     if (er < 0) {   // the driver refused something recorded in it: logged with what the submission held, then it is dropped and the game goes on
+        if (g_occ2 >= 2) occ2_dropped();
         if (dm_sdk_ounce() && g_pool_compare_valid) {
             g_pool_compare_valid = 0;   // exact comparisons require an executed host-read barrier
             VKLOG("NVN2 pool sync: differential copies disabled after command-buffer failure; full copies retained until restart");

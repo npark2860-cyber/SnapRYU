@@ -297,6 +297,34 @@ static int img_typed_storage_ok(const vkfmt_t *f) {
 // Graveyard Keeper 2, Advance Wars and DKCR drew the same pictures. A colour view in another format than the image's and its twin is logged [RED] (vk_tex_view):
 // such a game wants DM_VK_UBWC=2 in its profile
 static int ubwc_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_UBWC"); v = e ? atoi(e) : 3; } return v; }
+static _Thread_local int g_unfix_want;
+enum { UNFIX_SLOTS = 64 };
+static _Atomic uint64_t g_unfix_keys[UNFIX_SLOTS];
+static uint64_t unfix_key_of(const nvn_texdesc *d) {
+    return ((uint64_t)(d->format & 0xfff) << 52) | ((uint64_t)(d->target & 0xf) << 48) |
+           ((uint64_t)(d->levels & 0xff) << 40) | ((uint64_t)(d->width & 0xfffff) << 20) |
+           (uint64_t)(d->height & 0xfffff);
+}
+static int unfix_wanted(const nvn_texdesc *d) {
+    const uint64_t k = unfix_key_of(d);
+    if (!k) return 0;
+    for (int i = 0; i < UNFIX_SLOTS; i++) {
+        const uint64_t s = atomic_load_explicit(&g_unfix_keys[i], memory_order_relaxed);
+        if (!s) return 0;
+        if (s == k) return 1;
+    }
+    return 0;
+}
+static void unfix_remember(const nvn_texdesc *d) {
+    const uint64_t k = unfix_key_of(d);
+    if (!k) return;
+    for (int i = 0; i < UNFIX_SLOTS; i++) {
+        uint64_t s = atomic_load_explicit(&g_unfix_keys[i], memory_order_relaxed);
+        if (s == k) return;
+        if (!s && atomic_compare_exchange_strong_explicit(&g_unfix_keys[i], &s, k, memory_order_relaxed, memory_order_relaxed)) return;
+        if (s == k) return;
+    }
+}
 // ---- NVN2 sparse layered images (Switch 2 boots only) ----
 // A large colour array in a sparse virtual pool (vmode 2, hle_nvn.c MapVirtual: Mario Kart World's 8192x8192x68 BC6H / ASTC terrain arrays, 1.4 to 5.8 GB each, of which
 // the game maps a few layers) cannot be one image with memory of its own. Mirrors the emu path (video_core/renderer_vulkan/vk_texture_cache.cpp): UsesSparseLayers
@@ -1614,7 +1642,8 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
             ci.usage = raw_usage;
     }
     VkFormat fl[2] = {f->vk, srgb_twin(f->vk)}; VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, fl[1] ? 2u : 1u, fl};
-    if (!typed && !f->compressed && (ubwc_mode() & (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? 1 : 2))) {   // (a depth format has no twin: a list of itself, no MUTABLE_FORMAT)
+    if (!typed && !g_unfix_want && !f->compressed && f->vk != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && !unfix_wanted(d) &&
+        (ubwc_mode() & (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? 1 : 2))) {   // (a depth format has no twin: a list of itself, no MUTABLE_FORMAT)
         im->fixed_fmt = 1; im->fmt2 = fl[1]; ci.pNext = &fli;
         ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; if (!fl[1]) ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
@@ -2517,6 +2546,64 @@ static int img_upgrade(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
               (unsigned long long)g_img_upg_main, (unsigned long long)g_img_upg_late);
     return 1;
 }
+static uint64_t g_img_unfixed;
+static int img_unfix_locked(vkimg_t *im, const tex_t *t, int storage) {
+    if (!im->fixed_fmt && (im->cflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) return 1;
+    if (im->s2sp || im->s2t || im->samples > 1 || !vk_sub_open()) return 0;
+    if (im->zero_shared) {
+        im->fixed_fmt = 0; im->fmt2 = VK_FORMAT_UNDEFINED;
+        im->zero_create.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        image_own_locked(im, storage || (im->flags & NVN_TEXTURE_FLAGS_IMAGE) != 0);
+        return 1;
+    }
+    const vkfmt_t *im_f = vk_fmt(im->nvn_format);
+    if (!im_f) return 0;
+    tex_t t2 = *t;
+    t2.d = im->kd;
+    if (storage || (im->flags & NVN_TEXTURE_FLAGS_IMAGE) || (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE))
+        t2.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    g_unfix_want = 1;
+    vkimg_t *n = img_new(&t2, im_f);
+    g_unfix_want = 0;
+    if (!n) return 0;
+    if (n->fixed_fmt || !(n->cflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ||
+        n->w != im->w || n->h != im->h || n->d != im->d || n->layers != im->layers || n->levels != im->levels || n->fmt != im->fmt) {
+        if (n->sub) vk_defer_free_image_sub(n->img, n->sub); else vk_defer_free_image(n->img, n->mem);
+        free(n); return 0;
+    }
+    const int written_now = im->used == g_tex_frame && im->gpu_w;
+    const int on_main = written_now && vk_rec_pass_state() == 0;
+    VkCommandBuffer cb = on_main ? vk_cmd() : vk_upload_cmd();
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vk_tex_prepare(cb, n);
+    if (im->layout == VK_IMAGE_LAYOUT_GENERAL) {
+        VkImageCopy rg[16]; uint32_t nr = 0;
+        for (uint32_t l = 0; l < im->levels && nr < 16; l++) {
+            VkExtent3D e = {im->w >> l ? im->w >> l : 1, im->h >> l ? im->h >> l : 1, im->d >> l ? im->d >> l : 1};
+            rg[nr++] = (VkImageCopy){{im->aspect, l, 0, im->layers}, {0, 0, 0}, {im->aspect, l, 0, im->layers}, {0, 0, 0}, e};
+        }
+        vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, n->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+    }
+    VkMemoryBarrier mb2 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
+    vk_lrz_forget(im); vk_tex_view_drop_all(im);
+    if (im->preserve && im->preserve->image == im->img) {
+        struct archive_save_job *j = im->preserve; nvnp_cancel(&j->job);
+        j->retired = im->img; j->retired_memory = im->mem;
+        j->retired_sub = im->sub; j->retired_bytes = im->allocation_bytes; j->retired_fence = im->last_use;
+    } else if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem);
+    im->zero_shared = 0;
+    vk_tex_content_changed(im);
+    im->img = n->img; im->mem = n->mem; im->sub = n->sub; im->allocation_bytes = n->allocation_bytes;
+    im->usage = n->usage; im->cflags = n->cflags; im->fixed_fmt = n->fixed_fmt; im->fmt2 = n->fmt2; im->layout = n->layout;
+    if (n->usage & VK_IMAGE_USAGE_STORAGE_BIT) im->flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    free(n);
+    uint64_t k = ++g_img_unfixed; if (k <= 8 || !(k & (k - 1)))
+        VKLOG("ootu32: %llu format-listed images upgraded to mutable format (%ux%u format %d levels %u layers %u)",
+              (unsigned long long)k, im->w, im->h, im->fmt, im->levels, im->layers);
+    return 1;
+}
 // r75: a texture over the same storage as an image that differs only by the other format of an sRGB / UNORM pair is a view of that image (nvn_mtl.m srgb_twins): the
 // key holds the format, so it made its own image, evicting the one with the contents (evict_overlaps), and read an empty image. Mario Kart World's Grand Prix movie (an
 // RGBA8 target the YUV pass writes, sampled through an RGBA8_SRGB texture) showed a frozen frame on the Mac; Hyrule Warriors: Age of Imprisonment uses 0x25 and 0x38
@@ -2957,10 +3044,18 @@ static int zero_content_candidate(const tex_t *t,const vkfmt_t *f) {
         ((pf & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED)) || nvn_flushed(t->mem,t->L.size))) return 0;
     return 1;
 }
+// On Turnip, clearing a newly created or zero-detached depth/stencil image in the separate upload command buffer (s->up)
+// before a depth pass over another target followed by a loadOp=CLEAR depth pass over this image hangs the GPU's LRZ state
+// (Ocarina of Time first 3D scene). Recording the initial depth/stencil clear on the main command buffer when no pass is open avoids it.
+static int ds_clear_on_main(VkImageAspectFlags aspect) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_DS_FIRST_HERE"); on = !(e && *e == '0'); }
+    return on && !(aspect & VK_IMAGE_ASPECT_COLOR_BIT) && vk_sub_open() && vk_rec_pass_state() != 1;
+}
 static uint64_t g_zero_n, g_init_n[3];
 static void zero_fill(vkimg_t *im, const vkfmt_t *f) {
     const int on=zero_fill_on();
-    VkCommandBuffer cb = vk_upload_cmd(); vk_img_barrier_all(cb); vk_tex_prepare(cb, im);
+    VkCommandBuffer cb = ds_clear_on_main(im->aspect) ? vk_cmd() : vk_upload_cmd(); vk_img_barrier_all(cb); vk_tex_prepare(cb, im);
     if (!on || im->samples > 1 || f->compressed || f->bw > 1 || f->bh > 1) return;
     // Initializing an alias writes zeros only, before any consumer commands.
     // Subsequent writes must pass vk_tex_own and the fail-closed write guard.
@@ -3107,7 +3202,9 @@ static void image_own_locked(vkimg_t *im,int storage) {
         if (!ok && !typed) die("[vk] invalid zero-image storage upgrade");
         ci.usage|=VK_IMAGE_USAGE_STORAGE_BIT;
         if (typed) im->fixed_fmt=0;
-        if (twin || typed) ci.flags|=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT|VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        if (twin || typed || !im->fixed_fmt) ci.flags|=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT|VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    } else if (!im->fixed_fmt) {
+        ci.flags|=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT|VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     }
     VkFormat formats[2]={im->fmt,im->fmt2};
     VkImageFormatListCreateInfo list={VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,NULL,im->fmt2?2u:1u,formats};
@@ -3136,7 +3233,7 @@ static void image_own_locked(vkimg_t *im,int storage) {
         die("[vk] private image binding failed (%d); shared image remains read-only",bind_result);
     }
     // Acquire the command buffer AFTER recovery, which may resume a submission.
-    VkCommandBuffer cb=vk_upload_cmd();
+    VkCommandBuffer cb=ds_clear_on_main(im->aspect)?vk_cmd():vk_upload_cmd();
     vkimg_t temp={0};temp.img=image;temp.aspect=im->aspect;temp.layout=VK_IMAGE_LAYOUT_UNDEFINED;
     vk_tex_prepare(cb,&temp);
     VkImageSubresourceRange range={im->aspect,0,VK_REMAINING_MIP_LEVELS,0,VK_REMAINING_ARRAY_LAYERS};
@@ -3313,6 +3410,27 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
     }
     vkimg_t *im = vk_tex(t); if (img_out) *img_out = im;
     if (!im) return VK_NULL_HANDLE;
+    if ((im->fixed_fmt || !(im->cflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) &&
+        im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !im->s2sp && !im->s2t && im->samples <= 1 && vk_sub_open()) {
+        const vkfmt_t *im_f = vk_fmt(im->nvn_format);
+        const vkfmt_t *vf = vk_fmt(vw && vw->set_format ? vw->format : t->d.format);
+        if (!vf) vf = im_f;
+        int need_unfix = 0;
+        if (im_f && vf && !im_f->compressed && !vf->compressed && !vf->depth && !vf->stencil &&
+            vf->bpb == im_f->bpb && vf->vk != im->fmt && vf->vk != srgb_twin(im->fmt))
+            need_unfix = 1;
+        if (!need_unfix && role == VK_VIEW_STORAGE && im_f && !im_f->compressed) {
+            const VkFormat tf = typed_fmt(g_vk_storage_want);
+            if (tf && typed_bytes(g_vk_storage_want) == im_f->bpb && tf != im->fmt && tf != srgb_twin(im->fmt))
+                need_unfix = 1;
+        }
+        if (need_unfix) {
+            unfix_remember(&im->kd);
+            nvnr_lock(&g_img_mu);
+            img_unfix_locked(im, t, role == VK_VIEW_STORAGE);
+            nvnr_unlock(&g_img_mu);
+        }
+    }
     if (as_attachment) {
         vk_tex_own(im);
         note_image_write(im); im->wseq = ++g_wseq; im->wpres = g_tex_frame + 1; if (!im->first_rf) im->first_rf = g_tex_frame + 1; im->gpu_w = 1; vk_tex_gpu_mark(t);
@@ -3386,10 +3504,11 @@ static VkImageView image_view_result(vkimg_t *im, const tex_t *t, const view_t *
     default: break;
     }
     if (role == VK_VIEW_STORAGE) {
-        int twin;
+        int twin = 0;
         if (!(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) || fmt != f->vk) return VK_NULL_HANDLE;
-        if (!img_storage_ok(f, &twin)) {   // ootu32: the shader's declared format, same texel size
-            const VkFormat tf = typed_fmt(g_vk_storage_want);
+        const VkFormat tf = typed_fmt(g_vk_storage_want);
+        const int want_typed = tf && fmt != tf && typed_bytes(g_vk_storage_want) == f->bpb;
+        if (want_typed || !img_storage_ok(f, &twin)) {   // ootu32: the shader's declared format, same texel size
             if (!tf || typed_bytes(g_vk_storage_want) != f->bpb || !img_typed_storage_ok(f) || !(im->cflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
                 static int n; if (n++ < 8) VKLOG("[RED] ootu32: no storage view of %ux%u nvn format %#x (vk %d): the shader declares format %d", im->w, im->h, im->nvn_format, f->vk, g_vk_storage_want);
                 return VK_NULL_HANDLE; }

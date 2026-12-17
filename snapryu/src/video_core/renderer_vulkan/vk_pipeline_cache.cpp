@@ -430,6 +430,7 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
         }();
         break;
     case Shader::Stage::Mesh:
+        info.has_task_shader = previous_program && previous_program->stage == Shader::Stage::Task;
         info.convert_depth_mode = gl_ndc;
         if (program.mesh.topology == 0) {
             info.fixed_state_point_size = point_size;
@@ -516,6 +517,8 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
     case Maxwell::PrimitiveTopology::TrianglesAdjacency:
     case Maxwell::PrimitiveTopology::TriangleStripAdjacency:
         info.input_topology = Shader::InputTopology::TrianglesAdjacency;
+        break;
+    default:
         break;
     }
     info.force_early_z = key.state.early_z != 0;
@@ -801,6 +804,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
             device.GetOutputPolicy().NeedsSubgroupMaskExtractWorkaround(),
         .support_cooperative_hmma = CoopmatOn(device),
         .support_cooperative_hmma_16x16x16 = !device.IsNvidia() && CoopmatOn(device),
+        .max_subgroup_size = device.GetMaxSubgroupSize(),
         .has_broken_robust =
             device.IsNvidia() && device.GetNvidiaArch() <= NvidiaArchitecture::Arch_Pascal,
         .min_ssbo_alignment = device.GetStorageBufferAlignment(),
@@ -1327,9 +1331,33 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             env.Dump(hash, key.unique_hashes[index]);
         }
 
-        if (programs[index].info.requires_layer_emulation) {
+        if (programs[index].info.requires_layer_emulation &&
+            !programs[index].info.is_task && !programs[index].info.is_mesh) {
             layer_source_program = &programs[index];
         }
+    }
+    bool has_task_stage = false;
+    bool has_mesh_stage = false;
+    bool has_legacy_preraster_stage = false;
+    for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
+        if (key.unique_hashes[index] == 0) {
+            continue;
+        }
+        const auto st = programs[index].stage;
+        has_task_stage |= st == Shader::Stage::Task;
+        has_mesh_stage |= st == Shader::Stage::Mesh;
+        has_legacy_preraster_stage |= st == Shader::Stage::VertexA ||
+                                      st == Shader::Stage::VertexB ||
+                                      st == Shader::Stage::TessellationControl ||
+                                      st == Shader::Stage::TessellationEval ||
+                                      st == Shader::Stage::Geometry;
+    }
+    if ((has_task_stage || has_mesh_stage) && (!has_mesh_stage || has_legacy_preraster_stage)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Skipping invalid hybrid/incomplete mesh graphics pipeline {:#016x} "
+                    "(task={} mesh={} legacy_preraster={})",
+                    hash, has_task_stage, has_mesh_stage, has_legacy_preraster_stage);
+        return nullptr;
     }
     std::array<const Shader::Info*, Maxwell::MaxShaderStage> infos{};
     std::array<vk::ShaderModule, Maxwell::MaxShaderStage> modules;
@@ -1349,8 +1377,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
 
         Shader::IR::Program& program{programs[index]};
         const size_t stage_index{index - 1};
-        if (device.IsNvnHostDevice() && index == 1 &&
-            (program.info.is_task || program.info.is_mesh)) {
+        if (device.IsNvnHostDevice() &&
+            (program.info.is_task || (program.info.is_mesh && !has_task_stage))) {
             if (program.info.storage_buffers_descriptors.size() >= Shader::Optimization::StorageBufferLimit(host_info)) {
                 throw Shader::NotImplementedException("No storage binding for the NVN first task index");
             }

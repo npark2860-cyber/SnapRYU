@@ -47,6 +47,7 @@ void mtl_alias_drop_pool(const void *pool) { (void)pool; }
 // sparse tile heap, residency set or frame-step GPU clock ramp, so these keep upstream's contract without acting on it.
 void mtl_pool_gpu_written(const void *pool) { pool_t *p = (pool_t *)pool; if (p) atomic_store_explicit(&p->gpu_written, 1, memory_order_relaxed); }   // the flag, as nvn_mtl.m sets it
 void mtl_sp_phys_gone(const void *mem, uint64_t size) { (void)mem; (void)size; }
+void vk_pool_note_addr(const void *mem, uint64_t size) { (void)mem; (void)size; }
 int mtl_probe_ramp_on(void) { const char *e = getenv("DM_FSTEP_PROBE_RAMP"); return e ? atoi(e) != 0 : 1; }   // nvn_mtl.m's default: on
 void dm_gfx_restop(void) { LOG("DM_CTL restop: this backend has no residency set"); }
 

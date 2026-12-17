@@ -102,7 +102,13 @@ public:
 
     /// Switch 2 task/mesh pipeline: drawn with vkCmdDrawMeshTasksEXT.
     [[nodiscard]] bool IsMeshPipeline() const noexcept {
-        return stage_infos[0].is_task || stage_infos[0].is_mesh;
+        return std::ranges::any_of(stage_infos, [](const Shader::Info& info) {
+            return info.is_task || info.is_mesh;
+        });
+    }
+
+    [[nodiscard]] bool HasTessellationStages() const noexcept {
+        return !IsMeshPipeline() && (key.unique_hashes[2] != 0 || key.unique_hashes[3] != 0);
     }
     GraphicsPipeline& operator=(GraphicsPipeline&&) noexcept = delete;
     GraphicsPipeline(GraphicsPipeline&&) noexcept = delete;

@@ -1,4 +1,4 @@
-# SnapRYU 2.1
+# SnapRYU 2.2
 
 SnapRYU is a fork of the [Eden](https://git.eden-emu.dev/eden-emu/eden) Nintendo Switch emulator, built for **Windows on ARM (ARM64) PCs** with native ARM64 execution (**NCE**), physically separated **Switch 1 (`NVN1`) / Switch 2 (`NVN2`) modular NVN host backends**, an optional bundled **Turnip** Vulkan driver for Adreno X1-85, **LSFG ARM64** frame generation, optional **PC AMD FSR 4 (Snapdragon Hexagon NPU)** upscaling, and **Go mode** streaming for Android phones and tablets.
 
@@ -6,12 +6,20 @@ SnapRYU targets Windows on ARM64 PCs. It has been tested only on Snapdragon X / 
 
 > SnapRYU does not include games, keys, firmware, `Lossless.dll`, AMD FSR 4 weights, or Qualcomm QNN runtime binaries.
 
-## What's new in SnapRYU 2.1
+## What's new in SnapRYU 2.2
 
-- **Pokémon Legends: Z-A** keeps the instance counts and completion values needed to draw the metal fence at Lumiose Station. The fence was visible in all 1,036 captures from new games across both editions and both rendering modes (NVN and GPU emulation). The walls were visible at the test location.
-- **Donkey Kong Bananza** on NVN2 and Turnip now draws GSR1 directly into the HDR target. This avoids reusing stale image data that caused repeated source frames with LSFG enabled. In a paired test of 1,043 changing inputs, the old path repeated 218 outputs and the new path repeated none.
-- **LSFG** handles presentation waits and fences more reliably. If periodic stalls persist, try closing monitor brightness utilities temporarily. In testing, DDC/CI polling delayed graphics submissions on one system.
-- **FSR 4 NPU** updates motion vector processing, shader build dependencies, and synchronization and cleanup of shared images.
+- **The Legend of Zelda: Ocarina of Time (Switch 2 Edition) AV1 video decoding:** Statically links `libdav1d` into `SnapRYU.exe` (zero extra DLL dependencies) and integrates AV1 decoding in `nx2_video_decoder` so opening and in-game AV1 cutscenes play cleanly into live 3D gameplay.
+- **Adreno Wave64 / Wave128 subgroup lighting fix:** Initializes `Shader::Profile::max_subgroup_size` from the device's actual maximum subgroup size (`Device::GetMaxSubgroupSize()`, 128 on Adreno X1-85 Turnip) and fixes `BroadcastLane` in the SPIR-V warp backend to use `HostThreadId`, resolving black-crushed indoor global illumination and tone-mapping shaders in *Ocarina of Time* (36 affected shaders).
+- **Switch 2 NVN2 occlusion, shading, and performance optimizations:**
+  - Adds NVN2 GPU occlusion resolve (`occ2_resolve.comp`) and Switch 2 shader/pipeline fixes for *Ocarina of Time*.
+  - Enables `NVNH_OPT_SW2_PERF`, `s64=2` pass-internal barrier deferral, and `s63=3` barrier deduplication + write-only source access masks for *Ocarina of Time*, eliminating ~23% of redundant full barriers (`13k–14k` per 10 s) and reducing Replay CPU time by 17–31% (`NVN2 CPU` per 30 s: 9.0–9.8 s -> 6.8–8.6 s; p95 replay spikes: 59.3 ms -> 40.8 ms).
+  - Adds adaptive backoff to `nvn2_pressure()` in the 80–89% memory band to cut 4 Hz `pool_wrlock` / scratch-squeeze churn while keeping `>=90%` and emergency OOM recovery responsive on 16 GB unified-RAM PCs.
+
+## Previous highlights in SnapRYU 2.1
+
+- **Pokémon Legends: Z-A** keeps the instance counts and completion values needed to draw the metal fence at Lumiose Station.
+- **Donkey Kong Bananza** on NVN2 and Turnip draws GSR1 directly into the HDR target to avoid repeated source frames with LSFG enabled.
+- **LSFG** handles presentation waits and fences more reliably; **FSR 4 NPU** updates motion vector processing, shader build dependencies, and shared image synchronization/cleanup.
 
 The public LSFG adapter and Turnip driver are unchanged from 2.0. LSFG still requires your own `Lossless.dll`. See [Optional Add-ons](#optional-add-ons-user-supplied) for setup.
 
@@ -19,18 +27,14 @@ The public LSFG adapter and Turnip driver are unchanged from 2.0. LSFG still req
 
 - **Switch 1 + Switch 2 Dual Modular NVN Host Architecture:**
   - Physically separated host backend DLLs: `snapryu_nvn_sw1.dll` (Switch 1 NVN1) and `snapryu_nvn_sw2.dll` (Switch 2 NVN2), plus `snapryu_zbic.dll`.
-  - Windows ARM64 NCE H-gate / S-gate host bridge (`SNAPRYU_NVN_GATE_SLOW=1`), `nx2:vi2` display output, `F1`/`F4` NVN memory coordinator, `s46` async replay thread, `S52::KSleep` guest-core yielding across blocking NVN waits (`nvnSyncWait`, `nvnQueueFinish`, `nvnQueuePresentTexture`, `nvnWindowAcquireTexture`, and `s46` backpressure), and Switch 2 NUP/NSO + NVN2 shader recompiler bridge support.
+  - Windows ARM64 NCE H-gate / S-gate host bridge (`SNAPRYU_NVN_GATE_SLOW=1`), `nx2:vi2` display output, `F1`/`F4` NVN memory coordinator, `s46` async replay thread, `S52::KSleep` guest-core yielding across blocking NVN waits, and Switch 2 NUP/NSO + NVN2 shader recompiler bridge support.
 - **LSFG ARM64 Queue-1 Async Frame Generation & In-Frame Vulkan Overlay:**
-  - Runs LSFG generation on a dedicated second Vulkan graphics queue (`queue 1`, `DM_LSFG_QUEUE2=1`) when exposed by the driver, preventing LSFG compute from blocking the main queue; non-blocking present-slot selection (`DM_LSFG_WAIT=0`) and live `F10` pause/resume (`Shift+F10` toggles docked mode).
-  - In-frame Vulkan performance overlay (`DM_VK_OVERLAY=1`, Pretendard font, click for FPS-only, scroll wheel for opacity, Driver/RAM/VRAM stats) avoiding Win32 layered-window DWM stalls while LSFG is active.
+  - Runs LSFG generation on a dedicated second Vulkan graphics queue (`queue 1`, `DM_LSFG_QUEUE2=1`) when exposed by the driver, with live `F10` pause/resume (`Shift+F10` toggles docked mode) and an in-frame Vulkan performance overlay (`DM_VK_OVERLAY=1`).
 - **Optional PC AMD FSR 4 (Snapdragon Hexagon NPU) Integration:**
   - In-process Vulkan 1.3 FP32 + Hexagon HTP NPU upscaler (720p / 1080p / 1440p tiers) selectable under **Graphics -> Window Adapting Filter -> AMD FSR 4 (Snapdragon Hexagon NPU)**, plus Switch 2 `OP_DLSS` hook.
   - Per AMD and Qualcomm licenses, FSR 4 weights and QNN/ORT runtime DLLs are not redistributed; see `tools/fsr4_npu/README.md` (and `FSR4-NPU-GUIDE-KO.md` in the binary release).
-- **UI, Compatibility, and Turnip Updates (includes unpublished 1.2 changes):**
-  - Performance overlay redesign (Pretendard font, fixed-width digits), Windows GPU preemption startup notice, cleaned-up Graphics / Vulkan Driver UI layout, and Bayonetta 3 shader cache inheritance & Turnip purple-dot fix.
-  - Updated bundled Turnip driver (`turnip\vulkan_freedreno.dll`, SHA-256 `4e30ae22db3f0ed46f0ac5aca8a5cb4d3c1bb2c93f968a1eeec65d2c6dabe3c6`, static CRT, zero VC++ runtime dependencies) based on `npark2860-cyber/mesa_turnip` (`2f2d81c8`) with WDDM sparse residency, `VK_EXT_external_memory_host`, `VK_KHR_shader_quad_control`, ir3/tessellation/mesh, and native tiled WSI updates (`turnip-patches/snapryu-2.0-on-2f2d81c8.patch`).
-- **Release Diagnostics Cleanup:**
-  - Frame/picture-change probes (`bak123`–`bak131`, `pm122`, `s52sync`, `LSFG_ASYNC`) are gated OFF by default in release builds and can be re-enabled for troubleshooting via `DM_VK_BAK_DIAG=1`. See `docs/DIAGNOSTIC_SWITCHES.md`.
+- **UI, Compatibility, and Turnip Updates:**
+  - Updated bundled Turnip driver (`turnip\vulkan_freedreno.dll`, SHA-256 `4e30ae22db3f0ed46f0ac5aca8a5cb4d3c1bb2c93f968a1eeec65d2c6dabe3c6`, static CRT, zero VC++ runtime dependencies) based on `npark2860-cyber/mesa_turnip` (`2f2d81c8`).
 
 ## Download
 
@@ -38,13 +42,13 @@ From the GitHub Releases page:
 
 | File | Description |
 |---|---|
-| [SnapRYU-2.1-Windows-ARM64.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.1/SnapRYU-2.1-Windows-ARM64.zip) | SnapRYU 2.1 Windows ARM64 binary package (zero VC++ runtime imports) |
-| [SnapRYU-2.1-source.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.1/SnapRYU-2.1-source.zip) | GPL source archive (`snapryu/`, `modules/`, `go-host/`, `native-lsfg/`, `turnip-patches/`, `tools/`, `docs/`) |
+| [SnapRYU-2.2-Windows-ARM64.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.2/SnapRYU-2.2-Windows-ARM64.zip) | SnapRYU 2.2 Windows ARM64 binary package (zero VC++ runtime imports) |
+| [SnapRYU-2.2-source.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.2/SnapRYU-2.2-source.zip) | GPL source archive (`snapryu/`, `modules/`, `go-host/`, `native-lsfg/`, `turnip-patches/`, `tools/`, `docs/`) |
 | `SnapRYU-Go-1.0-b110-ARM64.apk` | Android app for Go mode (unchanged; download from the `v1.0-b110` release) |
 
 ## Install
 
-1. Extract `SnapRYU-2.1-Windows-ARM64.zip` to any folder. Keep `SnapRYU.exe`, `snapryu_nvn_sw1.dll`, `snapryu_nvn_sw2.dll`, `snapryu_zbic.dll`, `snapryu_go_host.dll`, `lsfg_arm64.dll`, and the `turnip\` folder together.
+1. Extract `SnapRYU-2.2-Windows-ARM64.zip` to any folder. Keep `SnapRYU.exe`, `snapryu_nvn_sw1.dll`, `snapryu_nvn_sw2.dll`, `snapryu_zbic.dll`, `snapryu_go_host.dll`, `lsfg_arm64.dll`, and the `turnip\` folder together.
 2. Run `SnapRYU.exe`. No Visual C++ Redistributable installation is required.
 3. Add your own Switch keys and firmware under `%APPDATA%\SnapRYU` (or create a `user` folder next to `SnapRYU.exe` for portable mode).
 
@@ -84,6 +88,7 @@ python tools\build_nx2.py all --jobs 4 --targets yuzu snapryu_nvn_sw1 snapryu_nv
 
 - **[Eden](https://git.eden-emu.dev/eden-emu/eden)** and **yuzu**: Base Nintendo Switch emulator.
 - **[strongtz](https://github.com/strongtz/mesa-turnip-windows)** & **[Mesa](https://mesa3d.org/)**: Turnip Vulkan driver and Windows WDDM backend for Adreno.
+- **[dav1d](https://code.videolan.org/videolan/dav1d)** (BSD-2-Clause): AV1 software video decoder statically linked for Switch 2 AV1 playback.
 - **[lsfg-vk-aarch64](https://github.com/FrankBarretta/lsfg-vk-aarch64)** / **[lsfg-vk](https://github.com/PancakeTAS/lsfg-vk)** & **Lossless Scaling** (THS): LSFG frame generation architecture and user-supplied shaders.
 - **[fsr4-hexagon](https://github.com/puzzled-pancake/fsr4-hexagon)** & **AMD FidelityFX-FSR** (MIT): Reference for FSR 4 quantization/graph structure and RCAS. See `tools/fsr4_npu/THIRD_PARTY_NOTICES.txt`.
 - **Pretendard**: Overlay font (`LICENSE-Pretendard-Std.txt`).

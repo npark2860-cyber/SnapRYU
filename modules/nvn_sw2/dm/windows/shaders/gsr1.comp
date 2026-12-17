@@ -69,9 +69,11 @@ void main() {
     c = max((c - 0.5) * pc.tune2.x + 0.5, 0.0);   // r54 DM_GSR_CONTRAST (tune2.x, 1 = as rendered): around the middle grey of the display-encoded value
     // 11-16 (SnapRYU_2, NPARK: DK darker than with the plain copy, DM_VK_NDSR=3): input and output are both B10G11R11 float with no sRGB view, so the value is stored as
     // it is read, as the copy does. tune2.y = 1 (DM_GSR_SRGB_OUT=1) is r51's sRGB-to-linear step, which halved the middle tones (0.5 -> 0.21)
+    vec3 out_c = pc.tune2.y > 0.5 ? srgb_to_linear(c) : c;
+    if (pc.tune2.z > 0.5) out_c = min(out_c * out_c, vec3(64512.0));
 #ifdef GSR1_FRAGMENT
-    outColor = vec4(pc.tune2.y > 0.5 ? srgb_to_linear(c) : c, 1.0);
+    outColor = vec4(out_c, 1.0);
 #else
-    imageStore(outImg, pc.dst.xy + p, vec4(pc.tune2.y > 0.5 ? srgb_to_linear(c) : c, 1.0));
+    imageStore(outImg, pc.dst.xy + p, vec4(out_c, 1.0));
 #endif
 }

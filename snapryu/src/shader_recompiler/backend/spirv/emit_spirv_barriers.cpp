@@ -6,10 +6,14 @@
 namespace Shader::Backend::SPIRV {
 namespace {
 void MemoryBarrier(EmitContext& ctx, spv::Scope scope) {
-    const auto semantics{
+    auto semantics{
         spv::MemorySemanticsMask::AcquireRelease | spv::MemorySemanticsMask::UniformMemory |
         spv::MemorySemanticsMask::WorkgroupMemory | spv::MemorySemanticsMask::AtomicCounterMemory |
         spv::MemorySemanticsMask::ImageMemory};
+    if ((ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) &&
+        !ctx.runtime_info.mesh_as_compute) {
+        semantics = semantics | spv::MemorySemanticsMask::OutputMemory;
+    }
     ctx.OpMemoryBarrier(ctx.Const(static_cast<u32>(scope)), ctx.Const(static_cast<u32>(semantics)));
 }
 } // Anonymous namespace
@@ -19,6 +23,10 @@ void EmitBarrier(EmitContext& ctx) {
     const auto memory{spv::Scope::Workgroup};
     auto memory_semantics{spv::MemorySemanticsMask::AcquireRelease |
                           spv::MemorySemanticsMask::WorkgroupMemory};
+    if ((ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) &&
+        !ctx.runtime_info.mesh_as_compute) {
+        memory_semantics = memory_semantics | spv::MemorySemanticsMask::OutputMemory;
+    }
     if (ctx.requires_coherent_global_memory) {
         memory_semantics = memory_semantics | spv::MemorySemanticsMask::UniformMemory;
     }

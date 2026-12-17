@@ -82,7 +82,12 @@ void vk_sub_resume(const nvnr_submission *saved);
 void vk_tex_archive_prepare(void); // bounded transfer reserve, before memory pressure
 
 // ---- memory pools (gfx_vk_core.c): the guest's pool memory is GPU memory where the driver can import it (VK_EXT_external_memory_host), else a GPU copy ----
-typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end; int flags, synced, noncoh; uint64_t stamp, stamp0, sync_epoch; const void *span; VkDeviceAddress gpu; uint64_t used, retry, last_binding_fence; VkDeviceMemory mem2; int bridge; int s48; int s48b; uint64_t dg_sync, dg_rev; } vkpool_t;   // sync_epoch: submission in which the copied contents were refreshed; serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync
+typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end; int flags, synced, noncoh; uint64_t stamp, stamp0, sync_epoch; const void *span; VkDeviceAddress gpu; uint64_t used, retry, last_binding_fence; VkDeviceMemory mem2; int bridge; int s48; int s48b; uint8_t addr_given; uint64_t dg_sync, dg_rev; } vkpool_t;   // sync_epoch: submission in which the copied contents were refreshed; serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync
+void vk_pool_note_addr(const void *mem, uint64_t size);
+void vk_pool_note_large_addr(const void *mem, uint64_t size);
+void vk_pool_note_large_tex(const void *mem, uint64_t size);
+int vk_pool_has(uint64_t addr, uint64_t len);
+int vk_pool_has_large_addr(uint64_t *lo_out, uint64_t *hi_out);
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len);   // the pool containing [addr, addr+len), NULL if none
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // GPU buffer + offset of a pool address range
 int vk_pool_remap_ro(void *mem, size_t len);
@@ -174,6 +179,17 @@ uint64_t vk_nvn2_memory_need(uint64_t extra); // bytes to reclaim before a large
 void vk_defer_free_view(VkImageView v);
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l);    // from this submission's descriptor pools
 int vk_oq_real(void);   // r52: SAMPLES_PASSED reports are measured (r50's occlusion queries; 0 with DM_VK_OQ=0, whose fixed counter is not a measurement)
+extern int g_occdiag, g_occ2;
+extern uint64_t g_vk_pends;   // gfx_vk_exec.c: the replay thread's pass ends
+void vk_occ2_begin(VkCommandBuffer cb, uint64_t ser); void vk_occ2_end(void); uint64_t vk_occ2_serial(void);
+void vk_occd_read(uint64_t a, uint64_t n, int kind);
+void vk_occ2_bind_read(uint64_t a, uint64_t n);   // occ-s3: a buffer bind over a pending report word resolves it first
+typedef struct { uint64_t rx, ry, yc; int yrep; } vk_occ3_q;
+void vk_occ2_pass_end(void); uint64_t vk_occ2_rseq(void); int vk_occ2_is_counting(void);
+int vk_occ3_pred(const vk_occ3_q *q, uint32_t *off); int vk_occ3_wait(uint64_t r); void vk_occ3_begin(VkCommandBuffer cb, uint32_t off, int inv); void vk_occ3_end(VkCommandBuffer cb);
+void vk_occ3_exec_log(double f, const uint64_t *core);
+int vk_o3p_want(uint64_t ser, uint64_t plo, uint64_t phi); void vk_occ2_opp(void); int vk_occ2_unres_in(uint64_t a, uint64_t n); void vk_o3f_cond_note(uint64_t addr, int kind, int skip);
+void vk_o3p_log(double f);
 uint64_t vk_fence_done(void);   // highest submission with GPU work AND CPU copy-back/mirrors/post ops completed
 void vk_frame_metrics_present(uint64_t ticket);
 

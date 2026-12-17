@@ -3318,7 +3318,8 @@ private:
         if (!name_buf.empty()) {
             if (codec.empty()) {
                 const std::string_view sv{reinterpret_cast<const char*>(name_buf.data()), name_buf.size()};
-                for (const auto& candidate : {"video/avc", "video/vp9", "video/vp8", "video/hevc"}) {
+                for (const auto& candidate :
+                     {"video/avc", "video/vp9", "video/vp8", "video/hevc", "video/av01", "video/av1"}) {
                     if (sv.find(candidate) != std::string_view::npos) {
                         codec = candidate;
                         break;

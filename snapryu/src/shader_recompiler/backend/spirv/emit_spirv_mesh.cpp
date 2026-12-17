@@ -19,10 +19,14 @@
 namespace Shader::Backend::SPIRV {
 namespace {
 void Barrier(EmitContext& ctx) {
+    auto semantics{spv::MemorySemanticsMask::AcquireRelease |
+                   spv::MemorySemanticsMask::WorkgroupMemory};
+    if (!ctx.runtime_info.mesh_as_compute) {
+        semantics = semantics | spv::MemorySemanticsMask::OutputMemory;
+    }
     ctx.OpControlBarrier(ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
                          ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
-                         ctx.Const(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
-                                                    spv::MemorySemanticsMask::WorkgroupMemory)));
+                         ctx.Const(static_cast<u32>(semantics)));
 }
 
 Id LocalInvocation(EmitContext& ctx) {
@@ -358,9 +362,14 @@ void EmitMeshPrologue(EmitContext& ctx) {
     if (ctx.stage == Stage::Task) {
         if (!as_compute) {
             // A task that culls all its threads never writes the mesh workgroup count, and the
-            // payload starts undefined: launching that many mesh workgroups hangs the GPU.
-            // Every invocation stores the zero (upstream 8e87cf5a66).
-            ctx.OpStore(PayloadWord(ctx, ctx.Const(1U)), ctx.u32_zero_value);
+            // payload starts undefined in ring memory: zero all payload words before Barrier.
+            const Id invocation{LocalInvocation(ctx)};
+            const u32 step{(std::max)(ctx.mesh_threads, 1U)};
+            const u32 words{(std::max)(ctx.mesh_info.payload_words, 2U)};
+            for (u32 first = 0; first < words; first += step) {
+                ctx.OpStore(PayloadWord(ctx, ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first))),
+                            ctx.u32_zero_value);
+            }
             Barrier(ctx);
             return;
         }
@@ -373,6 +382,13 @@ void EmitMeshPrologue(EmitContext& ctx) {
         // the map and attribute regions before Barrier so unwritten indices/attributes are clean.
         const Id invocation{LocalInvocation(ctx)};
         const u32 step{(std::max)(ctx.mesh_threads, 1U)};
+        if (!as_compute && !ctx.runtime_info.has_task_shader) {
+            const u32 words{(std::max)(ctx.mesh_info.payload_words, 1U)};
+            for (u32 first = 0; first < words; first += step) {
+                ctx.OpStore(PayloadWord(ctx, ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first))),
+                            ctx.u32_zero_value);
+            }
+        }
         for (u32 first = 0; first < ctx.mesh_map_bytes; first += step) {
             const Id word{Clamped(ctx, ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first)),
                                   ctx.mesh_map_bytes)};

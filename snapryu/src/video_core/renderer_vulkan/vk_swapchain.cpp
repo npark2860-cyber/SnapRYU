@@ -238,7 +238,12 @@ bool Swapchain::AcquireNextImage() {
         break;
     default:
         LOG_ERROR(Render_Vulkan, "vkAcquireNextImageKHR returned {}", string_VkResult(result));
+        is_outdated = true;
         break;
+    }
+
+    if (is_outdated) {
+        return true;
     }
 
     // With threaded presentation this runs on the present thread. Scheduler::Wait flushes a tick
@@ -335,6 +340,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore) {
         break;
     default:
         LOG_CRITICAL(Render_Vulkan, "Failed to present with error {}", string_VkResult(result));
+        is_outdated = true;
         break;
     }
     ++frame_index;
@@ -351,6 +357,13 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
 
     has_mailbox = std::find(present_modes.begin(), present_modes.end(), VK_PRESENT_MODE_MAILBOX_KHR)
                   != present_modes.end();
+#ifdef _WIN32
+    // Turnip's Win32 DXGI WSI creates DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL swapchains without
+    // ALLOW_TEARING for MAILBOX_KHR and then calls Present1(0, 0), which DXGI rejects.
+    if (device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP) {
+        has_mailbox = false;
+    }
+#endif
     has_imm = std::find(present_modes.begin(), present_modes.end(),
                         VK_PRESENT_MODE_IMMEDIATE_KHR) != present_modes.end();
     has_fifo_relaxed = std::find(present_modes.begin(), present_modes.end(),

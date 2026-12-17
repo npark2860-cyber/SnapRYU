@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import argparse, json, os, subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / ("source" if (ROOT / "source").exists() else "snapryu")
+SOURCE = ROOT / "source"
 BUILD = ROOT / "build/release"
 EVIDENCE = ROOT / "docs/build-logs/NX2"
 TOOLS = Path("C:/msys64/clangarm64/bin")

@@ -99,7 +99,8 @@ Id ShuffleAbsolute(EmitContext& ctx, Id value, Id src_thread_id) {
         return ctx.OpGroupNonUniformShuffle(ctx.U32[1], SubgroupScope(ctx), value, src_thread_id);
     }
     Id result{ctx.u32_zero_value};
-    for (u32 lane = 0; lane < ctx.profile.max_subgroup_size; ++lane) {
+    const u32 max_subgroup_size{std::max(ctx.profile.max_subgroup_size, 32u)};
+    for (u32 lane = 0; lane < max_subgroup_size; ++lane) {
         const Id read{
             ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value, ctx.Const(lane))};
         const Id matches{ctx.OpIEqual(ctx.U1, src_thread_id, ctx.Const(lane))};
@@ -118,13 +119,18 @@ Id ShuffleRelative(EmitContext& ctx, Id value, Id delta, Id src_thread_id, spv::
 }
 
 Id BroadcastLane(EmitContext& ctx, Id value, u32 lane) {
+    if (!ctx.profile.warp_size_potentially_larger_than_guest) {
+        return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value,
+                                              ctx.Const(lane));
+    }
+    if (!UseShuffleFallback(ctx)) {
+        return ShuffleAbsolute(ctx, value, HostThreadId(ctx, ctx.Const(lane)));
+    }
     Id result{
         ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value, ctx.Const(lane))};
-    if (!ctx.profile.warp_size_potentially_larger_than_guest) {
-        return result;
-    }
     const Id partition_idx{ctx.OpShiftRightLogical(ctx.U32[1], GetThreadId(ctx), ctx.Const(5u))};
-    for (u32 base = 32; base < ctx.profile.max_subgroup_size; base += 32) {
+    const u32 max_subgroup_size{std::max(ctx.profile.max_subgroup_size, 64u)};
+    for (u32 base = 32; base < max_subgroup_size; base += 32) {
         const Id read{ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value,
                                                      ctx.Const(base + lane))};
         const Id matches{ctx.OpIEqual(ctx.U1, partition_idx, ctx.Const(base >> 5))};

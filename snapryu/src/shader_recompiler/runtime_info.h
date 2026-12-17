@@ -139,6 +139,9 @@ struct RuntimeInfo {
     /// Dual source blending
     bool dual_source_blend{};
 
+    /// Mesh stage: true when paired with a Task stage in the pipeline (false for Mesh-only draws).
+    bool has_task_shader{};
+
     /// Mesh program on a device without VK_EXT_mesh_shader: emit it as a compute shader that
     /// writes its vertices and primitives to the storage buffer at mesh_output_binding (see
     /// EmitMeshEmulationVertex for the layout), for a vertex shader to draw them.

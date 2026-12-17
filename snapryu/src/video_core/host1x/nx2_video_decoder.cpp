@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <set>
 
@@ -19,8 +20,12 @@ extern "C" {
 #pragma GCC diagnostic ignored "-Wconversion"
 #endif
 
+#include <libavutil/buffer.h>
 #include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
+#if defined(HAS_DAV1D)
+#include <dav1d/dav1d.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
@@ -150,6 +155,10 @@ struct Nx2VideoDecoder::Impl {
     std::optional<FFmpeg::Decoder> decoder;
     std::optional<FFmpeg::HardwareContext> hardware;
     std::optional<FFmpeg::DecoderContext> context;
+#if defined(HAS_DAV1D)
+    Dav1dContext* dav1d{};
+    bool use_dav1d{};
+#endif
     SwsContext* scaler{};
     bool open{};
     H264PacketConverter h264_packets;
@@ -161,9 +170,177 @@ struct Nx2VideoDecoder::Impl {
 
     ~Impl() {
         sws_freeContext(scaler);
+#if defined(HAS_DAV1D)
+        if (dav1d != nullptr) {
+            dav1d_close(&dav1d);
+        }
+#endif
         context.reset();
         hardware.reset();
     }
+
+#if defined(HAS_DAV1D)
+    void PushDav1dPicture(Dav1dPicture& pic, std::vector<Nx2Picture>* pictures) {
+        if (pictures == nullptr) {
+            dav1d_picture_unref(&pic);
+            return;
+        }
+        AVPixelFormat pix_fmt = AV_PIX_FMT_NONE;
+        switch (pic.p.layout) {
+        case DAV1D_PIXEL_LAYOUT_I400:
+            pix_fmt = pic.p.bpc == 8    ? AV_PIX_FMT_GRAY8
+                      : pic.p.bpc == 10 ? AV_PIX_FMT_GRAY10LE
+                      : pic.p.bpc == 12 ? AV_PIX_FMT_GRAY12LE
+                                        : AV_PIX_FMT_NONE;
+            break;
+        case DAV1D_PIXEL_LAYOUT_I420:
+            pix_fmt = pic.p.bpc == 8    ? AV_PIX_FMT_YUV420P
+                      : pic.p.bpc == 10 ? AV_PIX_FMT_YUV420P10LE
+                      : pic.p.bpc == 12 ? AV_PIX_FMT_YUV420P12LE
+                                        : AV_PIX_FMT_NONE;
+            break;
+        case DAV1D_PIXEL_LAYOUT_I422:
+            pix_fmt = pic.p.bpc == 8    ? AV_PIX_FMT_YUV422P
+                      : pic.p.bpc == 10 ? AV_PIX_FMT_YUV422P10LE
+                      : pic.p.bpc == 12 ? AV_PIX_FMT_YUV422P12LE
+                                        : AV_PIX_FMT_NONE;
+            break;
+        case DAV1D_PIXEL_LAYOUT_I444:
+            pix_fmt = pic.p.bpc == 8    ? AV_PIX_FMT_YUV444P
+                      : pic.p.bpc == 10 ? AV_PIX_FMT_YUV444P10LE
+                      : pic.p.bpc == 12 ? AV_PIX_FMT_YUV444P12LE
+                                        : AV_PIX_FMT_NONE;
+            break;
+        }
+        if (pix_fmt == AV_PIX_FMT_NONE || pic.p.w <= 0 || pic.p.h <= 0) {
+            dav1d_picture_unref(&pic);
+            return;
+        }
+        auto* held_pic = new Dav1dPicture(pic);
+        std::memset(&pic, 0, sizeof(pic));
+
+        auto frame = std::make_shared<FFmpeg::Frame>();
+        AVFrame* const f = frame->GetFrame();
+        f->buf[0] = av_buffer_create(
+            static_cast<u8*>(held_pic->data[0]), 0,
+            [](void* opaque, u8*) {
+                auto* p = static_cast<Dav1dPicture*>(opaque);
+                dav1d_picture_unref(p);
+                delete p;
+            },
+            held_pic, AV_BUFFER_FLAG_READONLY);
+        if (f->buf[0] == nullptr) {
+            dav1d_picture_unref(held_pic);
+            delete held_pic;
+            return;
+        }
+        f->data[0] = static_cast<u8*>(held_pic->data[0]);
+        f->data[1] = static_cast<u8*>(held_pic->data[1]);
+        f->data[2] = static_cast<u8*>(held_pic->data[2]);
+        f->linesize[0] = static_cast<int>(held_pic->stride[0]);
+        f->linesize[1] = static_cast<int>(held_pic->stride[1]);
+        f->linesize[2] = held_pic->p.layout == DAV1D_PIXEL_LAYOUT_I400
+                             ? 0
+                             : static_cast<int>(held_pic->stride[1]);
+        f->width = held_pic->p.w;
+        f->height = held_pic->p.h;
+        f->format = pix_fmt;
+        if (held_pic->seq_hdr != nullptr) {
+            f->color_range = held_pic->seq_hdr->color_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+            f->color_primaries = static_cast<AVColorPrimaries>(held_pic->seq_hdr->pri);
+            f->color_trc = static_cast<AVColorTransferCharacteristic>(held_pic->seq_hdr->trc);
+            f->colorspace = static_cast<AVColorSpace>(held_pic->seq_hdr->mtrx);
+        }
+
+        u64 out_pts{};
+        if (held_pic->m.timestamp != (std::numeric_limits<s64>::min)()) {
+            out_pts = static_cast<u64>(held_pic->m.timestamp);
+            if (const auto it = pending_pts.find(out_pts); it != pending_pts.end()) {
+                pending_pts.erase(it);
+            }
+        } else if (!pending_pts.empty()) {
+            out_pts = *pending_pts.begin();
+            pending_pts.erase(pending_pts.begin());
+        }
+        f->pts = static_cast<s64>(out_pts);
+        f->best_effort_timestamp = static_cast<s64>(out_pts);
+        pictures->push_back(
+            {static_cast<u32>(f->width), static_cast<u32>(f->height), out_pts, std::move(frame)});
+    }
+
+    void ReceiveDav1d(std::vector<Nx2Picture>* pictures) {
+        if (dav1d == nullptr) {
+            return;
+        }
+        while (true) {
+            Dav1dPicture pic{};
+            const int res = dav1d_get_picture(dav1d, &pic);
+            if (res < 0) {
+                if (res != DAV1D_ERR(EAGAIN)) {
+                    LOG_WARNING(HW_GPU, "nx2 video: dav1d_get_picture error {}", res);
+                }
+                break;
+            }
+            PushDav1dPicture(pic, pictures);
+        }
+    }
+
+    void SendDav1dPacket(std::span<const u8> data, u64 pts, std::vector<Nx2Picture>* pictures,
+                         bool track_pts) {
+        if (dav1d == nullptr || data.empty()) {
+            return;
+        }
+        Dav1dData ddata{};
+        u8* const buf = dav1d_data_create(&ddata, data.size());
+        if (buf == nullptr) {
+            LOG_ERROR(HW_GPU, "nx2 video: dav1d_data_create({}B) failed", data.size());
+            return;
+        }
+        std::memcpy(buf, data.data(), data.size());
+        if (track_pts) {
+            ddata.m.timestamp = static_cast<s64>(pts);
+            if (pending_pts.size() >= 64) {
+                pending_pts.erase(pending_pts.begin());
+            }
+            pending_pts.insert(pts);
+        }
+        while (ddata.sz > 0) {
+            const int send_res = dav1d_send_data(dav1d, &ddata);
+            if (send_res < 0 && send_res != DAV1D_ERR(EAGAIN)) {
+                LOG_WARNING(HW_GPU, "nx2 video: dav1d_send_data error {} ({}B, pts {})", send_res,
+                            data.size(), pts);
+                dav1d_data_unref(&ddata);
+                break;
+            }
+            ReceiveDav1d(pictures);
+            if (send_res == DAV1D_ERR(EAGAIN) && ddata.sz > 0) {
+                Dav1dPicture extra{};
+                if (dav1d_get_picture(dav1d, &extra) == 0) {
+                    PushDav1dPicture(extra, pictures);
+                } else {
+                    dav1d_data_unref(&ddata);
+                    break;
+                }
+            }
+        }
+        ReceiveDav1d(pictures);
+    }
+
+    void FeedDav1dExtradata() {
+        if (dav1d == nullptr || raw_extradata.empty()) {
+            return;
+        }
+        std::span<const u8> obus{raw_extradata};
+        // ISO/IEC 14496-12 AV1CodecConfigurationRecord (av1C): marker=1, version=1 (0x81) + 3 bytes
+        // followed by configOBUs. Raw AV1 OBUs always have obu_forbidden_bit (bit 7) == 0.
+        if (obus.size() > 4 && obus[0] == 0x81) {
+            obus = obus.subspan(4);
+        } else if ((obus[0] & 0x80) != 0) {
+            return;
+        }
+        SendDav1dPacket(obus, 0, nullptr, false);
+    }
+#endif
 
     void Receive(std::vector<Nx2Picture>& pictures) {
         while (auto frame = context->ReceiveFrame()) {
@@ -200,19 +377,49 @@ Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime, std::span<const u8> extr
     impl->extradata = impl->is_h264 ? NormalizeH264Extradata(extradata) : impl->raw_extradata;
     impl->prepend_extradata = impl->is_h264 && !impl->extradata.empty();
     impl->decoder.emplace(*codec);
-    if (impl->decoder->GetCodec() == nullptr) {
+    const bool has_ffmpeg_codec = impl->decoder->GetCodec() != nullptr;
+    AVCodecContext* context = nullptr;
+    std::string_view decoder_name;
+    const bool gpu = Settings::values.nvdec_emulation.GetValue() == Settings::NvdecEmulation::Gpu;
+    if (has_ffmpeg_codec) {
+        impl->context.emplace(*impl->decoder);
+        context = impl->context->GetCodecContext();
+        decoder_name = impl->decoder->GetCodec()->name;
+        if (gpu) {
+            impl->hardware.emplace();
+            impl->hardware->InitializeForDecoder(*impl->context, *impl->decoder);
+        }
+        impl->open = impl->context->OpenContext(*impl->decoder, impl->extradata);
+    }
+#if defined(HAS_DAV1D)
+    if (!impl->open && *codec == NvdecCommon::VideoCodec::AV1) {
+        impl->context.reset();
+        impl->hardware.reset();
+        Dav1dSettings settings{};
+        dav1d_default_settings(&settings);
+        settings.n_threads = 4;
+        settings.max_frame_delay = 1;
+        if (const int err = dav1d_open(&impl->dav1d, &settings); err == 0 && impl->dav1d != nullptr) {
+            impl->use_dav1d = true;
+            impl->open = true;
+            impl->FeedDav1dExtradata();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+            LOG_INFO(HW_GPU,
+                     "nx2 video: \"{}\" decodes on the CPU with libdav1d {}, {} threads "
+                     "(low-latency, extradata {}B), opened in {} ms",
+                     mime, dav1d_version(), settings.n_threads, impl->raw_extradata.size(), ms);
+            return;
+        } else {
+            LOG_ERROR(HW_GPU, "nx2 video: libdav1d failed to open for \"{}\" (err={})", mime, err);
+        }
+    }
+#endif
+    if (!has_ffmpeg_codec) {
         LOG_ERROR(HW_GPU, "nx2 video: FFmpeg has no decoder for \"{}\"", mime);
         return;
     }
-    impl->context.emplace(*impl->decoder);
-    AVCodecContext* const context = impl->context->GetCodecContext();
-    const std::string_view decoder_name = impl->decoder->GetCodec()->name;
-    const bool gpu = Settings::values.nvdec_emulation.GetValue() == Settings::NvdecEmulation::Gpu;
-    if (gpu) {
-        impl->hardware.emplace();
-        impl->hardware->InitializeForDecoder(*impl->context, *impl->decoder);
-    }
-    impl->open = impl->context->OpenContext(*impl->decoder, impl->extradata);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)
                         .count();
@@ -252,6 +459,12 @@ void Nx2VideoDecoder::Decode(std::span<const u8> data, u64 pts, std::vector<Nx2P
     if (!impl->open || data.empty()) {
         return;
     }
+#if defined(HAS_DAV1D)
+    if (impl->use_dav1d) {
+        impl->SendDav1dPacket(data, pts, &pictures, true);
+        return;
+    }
+#endif
     impl->scratch.assign(data.begin(), data.end());
 
     // Convert MP4/avcC length-prefixed NALUs to Annex-B start codes for FFmpeg if needed.
@@ -283,12 +496,29 @@ void Nx2VideoDecoder::Drain(std::vector<Nx2Picture>& pictures) {
     if (!impl->open) {
         return;
     }
+#if defined(HAS_DAV1D)
+    if (impl->use_dav1d) {
+        impl->ReceiveDav1d(&pictures);
+        Reset();
+        return;
+    }
+#endif
     avcodec_send_packet(impl->context->GetCodecContext(), nullptr);
     impl->Receive(pictures);
     Reset();
 }
 
 void Nx2VideoDecoder::Reset() {
+#if defined(HAS_DAV1D)
+    if (impl->use_dav1d) {
+        if (impl->dav1d != nullptr) {
+            dav1d_flush(impl->dav1d);
+            impl->FeedDav1dExtradata();
+        }
+        impl->pending_pts.clear();
+        return;
+    }
+#endif
     if (impl->open) {
         avcodec_flush_buffers(impl->context->GetCodecContext());
     }

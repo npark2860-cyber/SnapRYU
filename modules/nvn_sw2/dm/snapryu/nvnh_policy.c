@@ -116,6 +116,9 @@ static const nvnh_game_profile_t g_game_profiles[] = {
         .mode      = NVNH_MODE_DEFAULT,
         .overrides = {
             { NVNH_OPT_ASYNC_REPLAY,            1 },
+            { NVNH_OPT_SW2_PERF,                1 },  // Switch 2 fast paths: shrunk driver UBOs, s45_drv push-bank cache, pay_memo, barrier dedup
+            { NVNH_OPT_BARRIER_POLICY,          2 },  // s64=2: defer non-feedback barriers inside open render passes
+            { NVNH_OPT_BARRIER_MODE,            3 },  // s63=3: deduplicate no-work full barriers and use write-only srcAccessMask
             { NVNH_OPT_TEX_FLUSH_UPLOAD,        1 },
             { NVNH_OPT_TEX_DIRTY_UPLOAD,        1 },
             { NVNH_OPT_RENDER_COND,             1 },  // Owl's conditional clear protects prepass depth used by EQUAL passes
@@ -124,7 +127,7 @@ static const nvnh_game_profile_t g_game_profiles[] = {
             { NVNH_OPT_OOT_OCC_UNKNOWN_VISIBLE, 1 },
             { NVNH_OPT_OOT_LIGHTING_SAMPLERS,   1 },
             { NVNH_OPT_OOT_EAGER_POOLS,         1 },
-            { NVNH_OPT_OOT_JOIN_REPLAY_PRESENT, 1 },
+            { NVNH_OPT_OOT_JOIN_REPLAY_PRESENT, 1 },  // keep present_lead=0 on 16 GB unified RAM to prevent PR138 paging stalls
             OPT_END,
         },
     },

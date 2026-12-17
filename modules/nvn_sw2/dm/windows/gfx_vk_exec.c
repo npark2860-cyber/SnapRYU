@@ -42,6 +42,7 @@ static struct {
 } S;
 static p_tf_bind g_tf[4]; static uint64_t g_tf_off[4]; static int g_tf_on, g_tf_in_pass; static uint32_t g_tf_verts;   // transform feedback: buffers, bytes written into each, capture on, a capture in the open pass (xfb_begin), vertices captured since Begin
 static int g_rc_skip;   // a render-enable block evaluated false is active (persists per NVN queue)
+static int g_rcg_on, g_rcg_inv, g_rcg_binv; static uint32_t g_rcg_off, g_rcg_boff; static VkCommandBuffer g_rcg_cb;   // occ-s3: GPU conditional rendering state
 static int g_depth_zero = 1, g_lower_left;
 void mtl_set_depth_zero(int on) { g_depth_zero = on; }
 void mtl_set_origin_lower_left(int on) { g_lower_left = on; }
@@ -66,28 +67,28 @@ static void state_reset(void) {
     for (int i = 0; i < 8; i++) { S.blend[i].target = i; S.blend[i].src_rgb = S.blend[i].src_a = 2; S.blend[i].dst_rgb = S.blend[i].dst_a = 1; S.blend[i].eq_rgb = S.blend[i].eq_a = 1; }
 }
 // r72 (Switch 1 thread's audit, 11-07): the replay's NVN state per queue, as nvn_mtl.m mtl_queue_activate.
-typedef struct vq_state { uint64_t serial; typeof(S) s; p_tf_bind tf[4]; uint64_t tf_off[4]; int tf_on, rc_skip; struct vq_state *next; } vq_state;
+typedef struct vq_state { uint64_t serial; typeof(S) s; p_tf_bind tf[4]; uint64_t tf_off[4]; int tf_on, rc_skip, rcg_on, rcg_inv; uint32_t rcg_off; struct vq_state *next; } vq_state;
 static vq_state *g_vq, *g_vq_cur;
 void mtl_queue_activate(uint64_t serial) {
     if (g_vq_cur && g_vq_cur->serial == serial) return;
-    if (g_vq_cur) { g_vq_cur->s = S; memcpy(g_vq_cur->tf, g_tf, sizeof g_tf); memcpy(g_vq_cur->tf_off, g_tf_off, sizeof g_tf_off); g_vq_cur->tf_on = g_tf_on; g_vq_cur->rc_skip = g_rc_skip; }
+    if (g_vq_cur) { g_vq_cur->s = S; memcpy(g_vq_cur->tf, g_tf, sizeof g_tf); memcpy(g_vq_cur->tf_off, g_tf_off, sizeof g_tf_off); g_vq_cur->tf_on = g_tf_on; g_vq_cur->rc_skip = g_rc_skip; g_vq_cur->rcg_on = g_rcg_on; g_vq_cur->rcg_inv = g_rcg_inv; g_vq_cur->rcg_off = g_rcg_off; }
     vq_state *q = g_vq; while (q && q->serial != serial) q = q->next;
-    if (q) { S = q->s; memcpy(g_tf, q->tf, sizeof g_tf); memcpy(g_tf_off, q->tf_off, sizeof g_tf_off); g_tf_on = q->tf_on; g_rc_skip = q->rc_skip; }
+    if (q) { S = q->s; memcpy(g_tf, q->tf, sizeof g_tf); memcpy(g_tf_off, q->tf_off, sizeof g_tf_off); g_tf_on = q->tf_on; g_rc_skip = q->rc_skip; g_rcg_on = q->rcg_on; g_rcg_inv = q->rcg_inv; g_rcg_off = q->rcg_off; }
     else {
         q = calloc(1, sizeof *q); if (!q) { VKRED_ONCE(110, "queue state allocation failed: the queues share one state"); return; }
         q->serial = serial; q->next = g_vq;
-        if (g_vq) { state_reset(); memset(g_tf, 0, sizeof g_tf); memset(g_tf_off, 0, sizeof g_tf_off); g_tf_on = 0; g_rc_skip = 0; }   // (the first queue keeps the state as it is)
+        if (g_vq) { state_reset(); memset(g_tf, 0, sizeof g_tf); memset(g_tf_off, 0, sizeof g_tf_off); g_tf_on = 0; g_rc_skip = 0; g_rcg_on = g_rcg_inv = 0; g_rcg_off = 0; }   // (the first queue keeps the state as it is)
         g_vq = q;
         { static int n; if (++n == 2) VKLOG("r72: a second NVN queue submits: each queue keeps its own bindings and state"); }
     }
-    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE;
+    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_rcg_cb = VK_NULL_HANDLE;
     g_vq_cur = q;
 }
 void mtl_queue_forget(uint64_t serial) {
     vq_state **pp = &g_vq; while (*pp && (*pp)->serial != serial) pp = &(*pp)->next;
     if (!*pp) return;
     vq_state *q = *pp; *pp = q->next;
-    if (g_vq_cur == q) { g_vq_cur = NULL; state_reset(); memset(g_tf, 0, sizeof g_tf); memset(g_tf_off, 0, sizeof g_tf_off); g_tf_on = 0; g_rc_skip = 0; }
+    if (g_vq_cur == q) { g_vq_cur = NULL; state_reset(); memset(g_tf, 0, sizeof g_tf); memset(g_tf_off, 0, sizeof g_tf_off); g_tf_on = 0; g_rc_skip = 0; g_rcg_on = g_rcg_inv = 0; g_rcg_off = 0; g_rcg_cb = VK_NULL_HANDLE; }
     free(q);
 }
 void mtl_prog_forget(const prog_t *p) {
@@ -505,29 +506,39 @@ static void x_read(void) { ctl_poll(); int r136_np = g_sub_pass; g_sub_pass = 0;
 static struct { uint64_t addr; int kind; } g_rc_pend[RC_PEND]; static int g_rc_npend;   // reports replayed in this submission: kind 1 = timestamp (counter 0), 2 = another counter (unknown)
 // r52: a condition on a samples-passed report (r50's real occlusion queries) is evaluated from its value once the submission that last reported there has completed.
 // timestamp: 0 = occlusion/other report, 1 = timestamp report, 2 = overwritten by a buffer copy/clear/update (read guest memory directly).
-typedef struct { uint64_t a, f; int timestamp; } rc_occ_t;
+typedef struct { uint64_t a, f; int timestamp; uint64_t rs; } rc_occ_t;
+uint64_t g_vk_pends;
 static rc_occ_t *g_rc_occ; static uint32_t g_rc_ocap, g_rc_on;   // addresses ever written by a non-timestamp report (open addressing, a power of two)
 static uint64_t g_rc_n[7];   // census: conditions, evaluated false, occlusion values real / this submission / in flight / not measured, draws and clears dropped
 static rc_occ_t *rc_occ_find(uint64_t a) {
     if (!g_rc_ocap) return NULL;
     for (uint32_t i = (uint32_t)(a >> 4) & (g_rc_ocap - 1);; i = (i + 1) & (g_rc_ocap - 1)) { if (g_rc_occ[i].a == a) return &g_rc_occ[i]; if (!g_rc_occ[i].a) return NULL; }
 }
-static void rc_occ_set(uint64_t a, uint64_t f, int timestamp) {
-    rc_occ_t *e = rc_occ_find(a); if (e) { e->f = f; e->timestamp = timestamp; return; }
+static void rc_occ_set(uint64_t a, uint64_t f, int timestamp, uint64_t rs) {
+    rc_occ_t *e = rc_occ_find(a); if (e) { e->f = f; e->timestamp = timestamp; e->rs = rs; return; }
     if ((g_rc_on + 1) * 2 > g_rc_ocap) {
         uint32_t oc = g_rc_ocap;
         const uint64_t done = vk_fence_done();
+        const uint64_t rnow = oc >= 65536 && g_occ2 >= 2 ? vk_occ2_rseq() : 0;
         uint32_t live = 0;
         if (oc >= 65536) {
-            for (uint32_t i = 0; i < oc; i++)
-                if (g_rc_occ[i].a && g_rc_occ[i].timestamp != 2 && !(g_rc_occ[i].f != ~0ull && g_rc_occ[i].f <= done)) live++;
+            for (uint32_t i = 0; i < oc; i++) {
+                const rc_occ_t *o = &g_rc_occ[i];
+                if (!o->a || o->timestamp == 2) continue;
+                const int rs_live = o->rs && !o->timestamp && o->rs - 1 < rnow && rnow - (o->rs - 1) <= 64000;
+                if (o->f == ~0ull || o->f > done || rs_live) live++;
+            }
         } else live = g_rc_on;
-        uint32_t nc = !oc ? 4096 : (oc >= 65536 && (live + 1) * 4 <= oc ? oc : oc * 2);
+        uint32_t nc = !oc ? 4096 : (oc >= 65536 && (live + 1) * 2 <= oc ? oc : oc * 2);
         rc_occ_t *old = g_rc_occ, *t = calloc(nc, sizeof *t); if (!t) die("[vk] no memory for the report address table");
         uint32_t kept = 0;
         for (uint32_t i = 0; i < oc; i++) {
             if (!old[i].a) continue;
-            if (oc >= 65536 && (old[i].timestamp == 2 || (old[i].f != ~0ull && old[i].f <= done))) continue;
+            if (oc >= 65536) {
+                const rc_occ_t *o = &old[i];
+                const int rs_live = o->rs && !o->timestamp && o->rs - 1 < rnow && rnow - (o->rs - 1) <= 64000;
+                if (o->timestamp == 2 || (o->f != ~0ull && o->f <= done && !rs_live)) continue;
+            }
             uint32_t j = (uint32_t)(old[i].a >> 4) & (nc - 1);
             while (t[j].a) j = (j + 1) & (nc - 1);
             t[j] = old[i]; kept++;
@@ -535,28 +546,27 @@ static void rc_occ_set(uint64_t a, uint64_t f, int timestamp) {
         g_rc_occ = t; g_rc_ocap = nc; g_rc_on = kept; free(old);
     }
     uint32_t i = (uint32_t)(a >> 4) & (g_rc_ocap - 1); while (g_rc_occ[i].a) i = (i + 1) & (g_rc_ocap - 1);
-    g_rc_occ[i] = (rc_occ_t){a, f, timestamp}; g_rc_on++;
+    g_rc_occ[i] = (rc_occ_t){a, f, timestamp, rs}; g_rc_on++;
 }
 void vk_rc_occ_overwrite(uint64_t a, uint64_t n) {
     if (!g_rc_ocap || !n) return;
-    const uint64_t hi = a + n;
-    if (n <= 256) {
-        for (uint64_t p = a & ~15ull; p < hi; p += 16) {
-            rc_occ_t *e = rc_occ_find(p);
-            if (e && e->a < hi && a < e->a + 16) { e->f = 0; e->timestamp = 2; }
+    const uint64_t cur = mtl_last_fence() + 1;
+    if (n <= 4096) {
+        for (uint64_t w = a & ~15ull; w < a + n; w += 16) {
+            rc_occ_t *e = rc_occ_find(w);
+            if (e && e->f != ~0ull) { e->rs = 0; e->f = cur; e->timestamp = 0; }
         }
         return;
     }
-    for (uint32_t i = 0; i < g_rc_ocap; i++)
-        if (g_rc_occ[i].a && g_rc_occ[i].a < hi && a < g_rc_occ[i].a + 16) { g_rc_occ[i].f = 0; g_rc_occ[i].timestamp = 2; }
-}
-static void rc_note(uint64_t a, int kind) {   // kind 1 = timestamp (counter 0), 2 = samples passed, 3 = another counter (written as 0)
-    if (kind == 1) {
-        if (rc_occ_find(a)) rc_occ_set(a, mtl_last_fence() + 1, 1);
-    } else {
-        const int keyed = kind == 2 && vk_occ_keyed_on();
-        rc_occ_set(a, (kind == 2 && (vk_oq_real() || keyed)) ? mtl_last_fence() + 1 : ~0ull, 0);
+    for (uint32_t i = 0; i < g_rc_ocap; i++) {
+        rc_occ_t *e = &g_rc_occ[i];
+        if (e->a && e->a + 16 > a && e->a < a + n && e->f != ~0ull) { e->rs = 0; e->f = cur; e->timestamp = 0; }
     }
+}
+static void rc_note(uint64_t a, int kind, uint64_t rs) {   // kind 1 = timestamp (counter 0), 2 = samples passed, 3 = another counter (written as 0)
+    const int keyed = kind == 2 && g_occ2 < 2 && vk_occ_keyed_on();
+    uint64_t fence = kind == 1 || (kind == 2 && (vk_oq_real() || keyed)) ? mtl_last_fence() + 1 : ~0ull;
+    rc_occ_set(a, fence, kind == 1, kind == 2 ? rs : 0);
     for (int i = 0; i < g_rc_npend; i++) if (g_rc_pend[i].addr == a) { g_rc_pend[i].kind = kind; return; }
     if (g_rc_npend < RC_PEND) { g_rc_pend[g_rc_npend].addr = a; g_rc_pend[g_rc_npend++].kind = kind; }
 }
@@ -572,7 +582,7 @@ static int rc_value(uint64_t a, uint64_t *v) {   // 0 = unknown at replay time
     for (int i = g_rc_npend - 1; i >= 0; i--) {
         if (g_rc_pend[i].addr == a) {
             if (g_rc_pend[i].kind == 1) { *v = 0; return 1; }
-            if (g_rc_pend[i].kind == 2 && vk_occ_keyed_on()) { *v = *(const volatile uint64_t *)(uintptr_t)a; return 1; }
+            if (g_rc_pend[i].kind == 2 && g_occ2 < 2 && vk_occ_keyed_on()) { *v = *(const volatile uint64_t *)(uintptr_t)a; return 1; }
             g_rc_n[3]++; return 0;
         }
     }
@@ -582,7 +592,7 @@ static int rc_value(uint64_t a, uint64_t *v) {   // 0 = unknown at replay time
         if (e->timestamp == 1) { *v = e->f > vk_fence_done() ? 0 : *(const volatile uint64_t *)(uintptr_t)a; return 1; }
         uint64_t f = e->f;
         if (f == ~0ull || !g_rc_real) { g_rc_n[5]++; return 0; }
-        if (f > vk_fence_done() && !vk_occ_keyed_on()) { g_rc_n[f == mtl_last_fence() + 1 ? 3 : 4]++; return 0; }
+        if (f > vk_fence_done() && (g_occ2 >= 2 || !vk_occ_keyed_on())) { g_rc_n[f == mtl_last_fence() + 1 ? 3 : 4]++; return 0; }
         g_rc_n[2]++; *v = *(const volatile uint64_t *)(uintptr_t)a; return 1;
     }
     *v = *(const volatile uint64_t *)(uintptr_t)a; return 1;
@@ -628,17 +638,74 @@ void snapryu_rc127(uint64_t out[5]) {
     for (int i = 0; i < 4; i++) out[i] = __atomic_load_n(&g127_rc[i], __ATOMIC_RELAXED);
     out[4] = __atomic_load_n(&g_rc_n[6], __ATOMIC_RELAXED);
 }
-static void render_cond(const p_render_cond *rc) {
-    if (rc->mode >= 2) { g_rc_skip = rc->mode == 3; return; }
-    uint64_t x = 0, y = 0; int known = rc_value(rc->addr, &x) & rc_value(rc->addr + 16, &y);
-    g_rc_skip = known && (rc->mode ? x == y : x != y);
-    __atomic_fetch_add(&g127_rc[0], 1, __ATOMIC_RELAXED); if (g_rc_skip) __atomic_fetch_add(&g127_rc[1], 1, __ATOMIC_RELAXED);   // bak127
+typedef struct { uint64_t rx, ry, yc; uint8_t yrep, ymem, inv; } rcg_t;
+static struct { uint64_t cond, gpu, flag, ts, mem, fb, gd, gc; } g_o3c;
+static int rcg_rs_ok(const rc_occ_t *e, uint64_t rnow) { return e && !e->timestamp && e->rs && e->rs - 1 < rnow && rnow - (e->rs - 1) <= 64000; }
+static int rcg_class(const p_render_cond *rc, const rc_occ_t *ex, const rc_occ_t *ey, uint64_t rnow, rcg_t *g) {
+    if (g_occ2 < 3 || rc->mode >= 2 || !g_rc_real) return 0;
+    const int xr = rcg_rs_ok(ex, rnow), yr = rcg_rs_ok(ey, rnow);
+    memset(g, 0, sizeof *g); g->inv = rc->mode == 0;
+    if (xr && yr) { g->rx = ex->rs - 1; g->ry = ey->rs - 1; g->yrep = 1; return 1; }
+    if (xr && !ey) { g->rx = ex->rs - 1; g->yc = *(const volatile uint64_t *)(uintptr_t)(rc->addr + 16); g->ymem = 1; return 1; }
+    if (yr && !ex) { g->rx = ey->rs - 1; g->yc = *(const volatile uint64_t *)(uintptr_t)rc->addr; g->ymem = 1; return 1; }
+    return 0;
+}
+static void rcg_census(const rc_occ_t *ex, const rc_occ_t *ey) {
+    if ((ex && ex->rs) || (ey && ey->rs)) g_o3c.fb++;
+    else if ((ex && ex->timestamp) || (ey && ey->timestamp)) g_o3c.ts++;
+    else if (ex || ey) g_o3c.flag++;
+    else g_o3c.mem++;
+}
+static int rcg_apply(const rcg_t *g) {
+    vk_occ3_q q = {g->rx, g->ry, g->yc, g->yrep}; uint32_t off = 0;
+    if (!vk_occ3_pred(&q, &off)) return 0;
+    g_rcg_on = 1; g_rcg_off = off; g_rcg_inv = g->inv; g_rc_skip = 0; g_o3c.gpu++;
+    return 1;
+}
+static int rcg_try(const p_render_cond *rc, const rc_occ_t *ex, const rc_occ_t *ey) {
+    rcg_t g; g_o3c.cond++;
+    if (rcg_class(rc, ex, ey, vk_occ2_rseq(), &g) && rcg_apply(&g)) return 1;
+    rcg_census(ex, ey);
+    const rc_occ_t *r = ex && ex->rs ? ex : ey && ey->rs ? ey : NULL;
+    if (r) (void)vk_occ3_wait(r->rs - 1);
+    return 0;
+}
+static void rcg_end(void) { if (!g_rcg_cb) return; vk_occ3_end(g_rcg_cb); g_rcg_cb = VK_NULL_HANDLE; }
+static void rcg_begin(VkCommandBuffer cb, int clear) {
+    if (!g_rcg_on || S.pass_open != 1) return;
+    if (clear) __atomic_fetch_add(&g_o3c.gc, 1, __ATOMIC_RELAXED); else __atomic_fetch_add(&g_o3c.gd, 1, __ATOMIC_RELAXED);
+    if (g_rcg_cb) { if (g_rcg_cb == cb && g_rcg_boff == g_rcg_off && g_rcg_binv == g_rcg_inv) return; rcg_end(); }
+    vk_occ3_begin(cb, g_rcg_off, g_rcg_inv); g_rcg_cb = cb; g_rcg_boff = g_rcg_off; g_rcg_binv = g_rcg_inv;
+}
+static void rcg_settle(void) { if (g_rcg_cb && (!g_rcg_on || g_rcg_boff != g_rcg_off || g_rcg_binv != g_rcg_inv)) rcg_end(); }
+void vk_occ3_exec_log(double f, const uint64_t *c) {
+    VKLOG("occ-s3 (1/2) render conditions %.1f a frame: on the GPU %.1f (forced resolves %.2f, not taken: deferred %.2f, outring %.2f), CPU flag %.1f, CPU ts %.1f, CPU mem %.1f",
+          g_o3c.cond / f, g_o3c.gpu / f, c[0] / f, c[1] / f, c[2] / f, g_o3c.flag / f, g_o3c.ts / f, g_o3c.mem / f);
+    VKLOG("occ-s3 (2/2) fallback %.2f a frame (cpu waits %.2f, %.2f ms); conditional blocks %.1f a frame for gated draws %.0f, gated clears %.1f",
+          g_o3c.fb / f, c[3] / f, c[4] / 1e6 / f, c[5] / f, g_o3c.gd / f, g_o3c.gc / f);
+    memset(&g_o3c, 0, sizeof g_o3c);
+}
+static void render_cond_note(const p_render_cond *rc, int known, int skip, uint64_t x, uint64_t y) {
+    __atomic_fetch_add(&g127_rc[0], 1, __ATOMIC_RELAXED); if (skip) __atomic_fetch_add(&g127_rc[1], 1, __ATOMIC_RELAXED);
     if (!known) __atomic_fetch_add(&g127_rc[2], 1, __ATOMIC_RELAXED); if (vk_gpu_pending(rc->addr, 24)) __atomic_fetch_add(&g127_rc[3], 1, __ATOMIC_RELAXED);
-    if (rcd_on()) { rcd_note(rc->addr, known, g_rc_skip, x, y); rcd_report(); void vk_pool_kind_note(uint64_t, int); vk_pool_kind_note(rc->addr, 1); }   // bak88, bak89
-    g_rc_n[1] += (uint64_t)g_rc_skip;
+    if (rcd_on()) { rcd_note(rc->addr, known, skip, x, y); rcd_report(); void vk_pool_kind_note(uint64_t, int); vk_pool_kind_note(rc->addr, 1); }
+    g_rc_n[1] += (uint64_t)skip;
     if (dm_perf_log_on() && !(++g_rc_n[0] & 0xfff)) VKLOG("render_cond: %llu conditions, %llu false; occlusion values %llu real, %llu this submission, %llu in flight, %llu not measured%s; %llu draws and clears dropped",
         (unsigned long long)g_rc_n[0], (unsigned long long)g_rc_n[1], (unsigned long long)g_rc_n[2], (unsigned long long)g_rc_n[3], (unsigned long long)g_rc_n[4],
         (unsigned long long)g_rc_n[5], g_rc_real ? "" : " (DM_VK_RC_OCC=0)", (unsigned long long)g_rc_n[6]);
+}
+static void render_cond(const p_render_cond *rc) {
+    g_rcg_on = 0;
+    if (rc->mode >= 2) { g_rc_skip = rc->mode == 3; return; }
+    const rc_occ_t *ex = rc_occ_find(rc->addr), *ey = rc_occ_find(rc->addr + 16);
+    if (g_occ2 >= 3 && rcg_try(rc, ex, ey)) { render_cond_note(rc, 1, 0, 0, 0); return; }
+    uint64_t x = 0, y = 0; int known = rc_value(rc->addr, &x) & rc_value(rc->addr + 16, &y);
+    g_rc_skip = known && (rc->mode ? x == y : x != y);
+    render_cond_note(rc, known, g_rc_skip, x, y);
+    if (g_occ2 >= 2) {
+        const int k = (ex && ex->timestamp == 1) || (ey && ey->timestamp == 1) ? 1 : (ex && !ex->rs) || (ey && !ey->rs) ? 2 : 0;
+        if (k) vk_o3f_cond_note(rc->addr, k, g_rc_skip);
+    }
 }
 
 static void s61_log(void) {   // s61: every 2 s, at a submission's start when DM_VK_PERF_LOG=1
@@ -664,11 +731,12 @@ static void s61_log(void) {   // s61: every 2 s, at a submission's start when DM
       memset(g_s64_end, 0, sizeof g_s64_end); memset(g_s64_bit, 0, sizeof g_s64_bit); memset(g_s64_dpp, 0, sizeof g_s64_dpp); g_s64_passes = g_s64_bar = g_s64_bar_open = g_s64_ab_n = g_s64_ab_fb = 0; }
     sent0 = g_s61_sent; ns0 = g_s61_sub_ns; g_s61_subs = g_s61_cuts = g_s61_cutdraws = g_s61_refused = g_s61_cap = 0; g_s61_t0 = t;
 }
+static int g_pass_mesh = -1;
 void vk_exec_reset(void) {   // a new submission: NVN state persists on its queue (vq_state), open pass/epoch reset here
     s61_log();   // s61 (the counters of the submission before)
     g_s64_pend = 0; g_s64_pwrite = 0;   // s64: a new submission has no pass
     static int inited; if (!inited) { inited = 1; state_reset(); prewarm_start(); }
-    g_rc_npend = 0;
+    g_rc_npend = 0; g_pass_mesh = -1; g_rcg_cb = VK_NULL_HANDLE;
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; g_set_epoch++; x_read();
 }
 
@@ -1254,21 +1322,39 @@ void vk_pass_dump_poll(uint64_t done_fence) {   // gfx_vk_present.c, every prese
 // DM_VK_CRUMBS=1 (start-up), for a device lost (a GPU hang): every pass end and dispatch writes {submission, pass} into host-visible memory after a full barrier, and the host
 // keeps the shaders each pass drew with; when the device is lost (vk_crumbs_report), the last work the GPU finished and the passes after it are logged
 static int g_crumbs = -1; static VkBuffer g_crumb_buf; static volatile uint32_t *g_crumb;
-typedef struct { uint32_t sub; int pass, n; uint64_t k[8][3]; } crumb_t; static crumb_t g_cring[512]; static unsigned g_cn;
+typedef struct {
+    uint32_t sub, w, h, cfmt, dfmt, draws;
+    int pass, n, mesh, ncol;
+    uint64_t k[8][3], ind[8], mcnt[8];
+    int32_t cnt[8], fst[8];
+} crumb_t;
+static crumb_t g_cring[512]; static unsigned g_cn;
 static int crumbs_on(void) {
-    if (g_crumbs < 0) { const char *e = getenv("DM_VK_CRUMBS"); g_crumbs = e && atoi(e);
+    if (g_crumbs < 0) { const char *e = getenv("DM_VK_CRUMBS"); g_crumbs = e ? atoi(e) : 0;
         if (g_crumbs) { VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
             VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &g_crumb_buf)); VkMemoryRequirements rq; vkGetBufferMemoryRequirements(V.dev, g_crumb_buf, &rq);
             VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
-            VkDeviceMemory m; VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &m)); VKCHK(vkBindBufferMemory(V.dev, g_crumb_buf, m, 0)); void *p; VKCHK(vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &p)); g_crumb = p; g_crumb[0] = 0; } }
+            VkDeviceMemory m; VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &m)); VKCHK(vkBindBufferMemory(V.dev, g_crumb_buf, m, 0)); void *p; VKCHK(vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &p)); g_crumb = p; g_crumb[0] = 0; g_crumb[1] = 0; } }
     return g_crumbs;
 }
 static crumb_t *crumb_cur(void) { crumb_t *c = &g_cring[(g_cn ? g_cn - 1 : 0) % 512]; uint32_t sub = (uint32_t)mtl_last_fence() + 1;
-    if (!g_cn || c->sub != sub || c->pass != g_sub_pass - 1) { c = &g_cring[g_cn++ % 512]; memset(c, 0, sizeof *c); c->sub = sub; c->pass = g_sub_pass - 1; } return c; }
-static void crumb_draw(uint64_t a, uint64_t b, uint64_t c3) { if (!crumbs_on()) return; crumb_t *c = crumb_cur();
-    for (int i = 0; i < c->n; i++) if (c->k[i][0] == a && c->k[i][1] == b && c->k[i][2] == c3) return; if (c->n < 8) { c->k[c->n][0] = a; c->k[c->n][1] = b; c->k[c->n][2] = c3; c->n++; } }
+    if (!g_cn || c->sub != sub || c->pass < 0 || c->pass != g_sub_pass - 1) { c = &g_cring[g_cn++ % 512]; memset(c, 0, sizeof *c); c->sub = sub; c->pass = g_sub_pass - 1; }
+    c->w = S.pass_w; c->h = S.pass_h; c->ncol = S.ncol; c->cfmt = (uint32_t)S.cfmt[0]; c->dfmt = (uint32_t)S.dfmt; c->mesh = g_pass_mesh; c->draws++;
+    return c; }
+static void crumb_draw_ex(uint64_t a, uint64_t b, uint64_t c3, int32_t cnt, int32_t fst, uint64_t ind, uint64_t mcnt) {
+    if (!crumbs_on()) return;
+    crumb_t *c = crumb_cur();
+    for (int i = 0; i < c->n; i++) if (c->k[i][0] == a && c->k[i][1] == b && c->k[i][2] == c3) return;
+    if (c->n < 8) {
+        c->k[c->n][0] = a; c->k[c->n][1] = b; c->k[c->n][2] = c3;
+        c->cnt[c->n] = cnt; c->fst[c->n] = fst; c->ind[c->n] = ind; c->mcnt[c->n] = mcnt;
+        c->n++;
+    }
+}
+static void crumb_draw(uint64_t a, uint64_t b, uint64_t c3) { crumb_draw_ex(a, b, c3, 0, 0, 0, 0); }
 static void crumb_mark(int dispatch) { if (!crumbs_on()) return; VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
-    vkCmdFillBuffer(cb, g_crumb_buf, 0, 4, ((uint32_t)(mtl_last_fence() + 1) & 0xffff) << 16 | (dispatch ? 0x8000u : 0) | ((uint32_t)(g_sub_pass - 1) & 0x7fff)); }
+    vkCmdFillBuffer(cb, g_crumb_buf, 0, 4, ((uint32_t)(mtl_last_fence() + 1) & 0xffff) << 16 | (dispatch ? 0x8000u : 0) | ((uint32_t)(g_sub_pass - 1) & 0x7fff));
+    vkCmdFillBuffer(cb, g_crumb_buf, 4, 4, g_cn); }
 static struct { uint64_t lo, hi, key; } g_cwr[256]; static unsigned g_cwr_n;
 static void crumb_writer(uint64_t a, uint64_t n, uint64_t key) {
     if (!crumbs_on()) return;
@@ -1276,13 +1362,35 @@ static void crumb_writer(uint64_t a, uint64_t n, uint64_t key) {
 }
 void vk_crumbs_report(void) {
     if (g_crumbs <= 0 || !g_crumb) return;
-    uint32_t v = g_crumb[0], sub = v >> 16, pass = v & 0x7fff;
-    VKLOG("[crumbs] the GPU last finished submission %u (low 16 bits) %s %u", sub, v & 0x8000 ? "a dispatch after pass" : "pass", pass);
+    uint32_t v = g_crumb[0], done_cn = g_crumb[1], sub = v >> 16, pass = v & 0x7fff;
+    VKLOG("[crumbs] the GPU last finished ring_idx=%u (recorded=%u) submission %u (low 16 bits) %s %u", done_cn, g_cn, sub, v & 0x8000 ? "a dispatch after pass" : "pass", pass);
+    unsigned start = done_cn && g_cn >= done_cn && g_cn - done_cn < 510 ? (done_cn > 2 ? done_cn - 2 : 0) : (g_cn > 16 ? g_cn - 16 : 0);
     int shown = 0;
-    for (unsigned i = g_cn > 512 ? g_cn - 512 : 0; i < g_cn && shown < 12; i++) { crumb_t *c = &g_cring[i % 512];
-        if ((c->sub & 0xffff) < sub || ((c->sub & 0xffff) == sub && c->pass <= (int)pass)) continue;
-        shown++; VKLOG("[crumbs] then submission %u pass %d:", c->sub, c->pass);
-        for (int k = 0; k < c->n; k++) VKLOG("[crumbs]   shaders %016llx %016llx %016llx", (unsigned long long)c->k[k][0], (unsigned long long)c->k[k][1], (unsigned long long)c->k[k][2]); }
+    for (unsigned i = start; i < g_cn && shown < 16; i++) {
+        crumb_t *c = &g_cring[i % 512];
+        shown++;
+        const char *tag = (i + 1 == done_cn) ? " [LAST DONE]" : (i == done_cn) ? " [HUNG HERE]" : "";
+        if (c->pass < 0) {
+            VKLOG("[crumbs] idx=%u sub=%u dispatch cs=%016llx grid=%llux%llux%llu ind=%d%s", i + 1, c->sub,
+                  (unsigned long long)c->k[0][2], (unsigned long long)c->k[0][0],
+                  (unsigned long long)(c->k[0][1] >> 32), (unsigned long long)(c->k[0][1] & 0xffffffffu),
+                  c->pass == -2 ? 1 : 0, tag);
+        } else {
+            VKLOG("[crumbs] idx=%u sub=%u pass=%d (%ux%u ncol=%d cfmt=%u dfmt=%u mesh=%d draws=%u sets=%d)%s:",
+                  i + 1, c->sub, c->pass, c->w, c->h, c->ncol, c->cfmt, c->dfmt, c->mesh, c->draws, c->n, tag);
+            for (int k = 0; k < c->n; k++) {
+                uint32_t iw[5] = {0}, mc = 0;
+                int has_iw = c->ind[k] && vk_pool_of(c->ind[k], 20) != NULL;
+                int has_mc = c->mcnt[k] && vk_pool_of(c->mcnt[k], 4) != NULL;
+                if (has_iw) memcpy(iw, (const void *)(uintptr_t)c->ind[k], 20);
+                if (has_mc) memcpy(&mc, (const void *)(uintptr_t)c->mcnt[k], 4);
+                VKLOG("[crumbs]   shaders %016llx %016llx %016llx cnt=%d fst=%d ind=%#llx[%u,%u,%u,%u,%u] mcnt=%#llx[%u]",
+                      (unsigned long long)c->k[k][0], (unsigned long long)c->k[k][1], (unsigned long long)c->k[k][2],
+                      c->cnt[k], c->fst[k], (unsigned long long)c->ind[k], iw[0], iw[1], iw[2], iw[3], iw[4],
+                      (unsigned long long)c->mcnt[k], mc);
+            }
+        }
+    }
     for (unsigned i = g_cwr_n > 16 ? g_cwr_n - 16 : 0; i < g_cwr_n; i++) {
         const typeof(g_cwr[0]) *w = &g_cwr[i & 255u];
         VKLOG("[crumbs] recent SSBO writer %016llx -> %#llx..%#llx", (unsigned long long)w->key, (unsigned long long)w->lo, (unsigned long long)w->hi);
@@ -1336,7 +1444,8 @@ void vk_end_pass(void) {
     const int s64p = g_s64_pend && S.pass_open == 1; g_s64_pend = 0;   // s64: the pending barrier goes right after this pass end
     if (g_x_listpasses && S.pass_open == 1) { Dl_info di; void *ra = __builtin_return_address(0); uintptr_t base = dladdr((void *)vk_end_pass, &di) ? (uintptr_t)di.dli_fbase : 0; VKLOG("    ended from %#llx (%llu draws)", (unsigned long long)((uintptr_t)ra - base), (unsigned long long)g_pass_draws); }   // (DM_VK_TRACE_PASS=-2: who ends each pass)
     if (S.pass_open == 2 && P_cleared) (void)pass_commit();   // only clears: the pass still runs, for its load ops
-    if (S.pass_open == 1) { vk_oq_pass_end(); if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));  pass_dump(); expo_grab(); ind_grab(); xprobe_pass_end(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
+    const int o2end = S.pass_open == 1 && g_occ2 >= 2;
+    if (S.pass_open == 1) { g_vk_pends++; rcg_end(); vk_oq_pass_end(); if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));  pass_dump(); expo_grab(); ind_grab(); xprobe_pass_end(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
     if (S.pass_open == 1) {   // s64a: a pass ends: by which op, how many draws, and the pass after a barrier-ended one
         uint64_t d = g_pass_draws; g_s64_passes++; g_s64_end[g_xo_op < 64 ? g_xo_op : 63]++;
         g_s64_dpp[d == 0 ? 0 : d == 1 ? 1 : d < 4 ? 2 : d < 8 ? 3 : d < 16 ? 4 : d < 64 ? 5 : 6]++;
@@ -1345,19 +1454,24 @@ void vk_end_pass(void) {
     if (S.pass_open == 1) crumb_mark(0);
     int vk_z4_on(void);
     if (S.pass_open == 1 && (dm_profile_key(3) || vk_z4_on())) s56_pass_end();   // s56 (off: nothing); z4: linear targets for every title
-    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0;
+    S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0; g_pass_mesh = -1;
     g_s64_pwrite = 0; if (s64p) vk_img_barrier_all(vk_cmd());   // s64
+    if (o2end) vk_occ2_pass_end();
 }
 // a pass end before something that reads or writes pool memory other than through a uniform binding (copies, fills, dispatches, buffer ↔ texture
 // copies, the submission's end): the deferred uniform updates land first (draws read them through their shadows, so ordinary pass ends keep them)
 void vk_end_pass_land(void) { vk_end_pass(); if (vk_sub_open()) vk_ubd_land(vk_cmd()); }
-static int pass_whole(VkRect2D r) { return !r.offset.x && !r.offset.y && r.extent.width >= S.pass_w && r.extent.height >= S.pass_h; }
+static int pass_whole(VkRect2D r) { return !r.offset.x && !r.offset.y && !r.offset.x && r.extent.width >= S.pass_w && r.extent.height >= S.pass_h; }
 // r76: layered rendering (nvn_mtl.m rp_begin_ex)
 static int g_layered_on = -1, g_pass_layered; static uint64_t g_layered_n;
-static int draw_layered(void) {
+static int draw_layered_for(int mesh) {
     if (g_layered_on < 0) { const char *e = getenv("DM_VK_LAYERED"); g_layered_on = !e || atoi(e) != 0; }
-    return g_layered_on && ((S.sh[0] && S.sh[0]->layer_out) || (S.sh[2] && S.sh[2]->layer_out) || (S.sh[4] && S.sh[4]->layer_out));
+    if (!g_layered_on) return 0;
+    if (mesh) return S.sh[4] && S.sh[4]->stage == 7 && S.sh[4]->layer_out;
+    return (S.sh[0] && S.sh[0]->layer_out) || (S.sh[2] && S.sh[2]->layer_out) ||
+           (S.sh[4] && S.sh[4]->stage == 4 && S.sh[4]->layer_out);
 }
+static int draw_layered(void) { return draw_layered_for(0); }
 static void pass_set_layered(int lay) {
     uint32_t nl = UINT32_MAX;
     if (lay) { for (int i = 0; i < S.ncol; i++) if (P_ca[i].imageView && P_att[i].layers < nl) nl = P_att[i].layers;
@@ -1535,7 +1649,7 @@ static int clear_draw(int idx, uint32_t cmask, const uint32_t *bits, int ft, int
     if (smask) vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, sref & 0xff);
     struct { uint32_t c[4]; float z; } pc = {{0, 0, 0, 0}, z < 0 ? 0 : z > 1 ? 1 : z}; if (bits) memcpy(pc.c, bits, 16);
     vkCmdPushConstants(cb, g_cd.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 20, &pc);
-    if (sc.extent.width && sc.extent.height) vkCmdDraw(cb, 3, 1, 0, 0);
+    if (sc.extent.width && sc.extent.height) { rcg_begin(cb, 1); vkCmdDraw(cb, 3, 1, 0, 0); }
     { extern uint64_t g_cmd_gen; g_cmd_gen++; } S.bound_pipe = VK_NULL_HANDLE;   // the draws bind their pipeline, state and sets again
     uint64_t c = ++g_cd.draws; if (c <= 4 || !(c & (c - 1)))
         VKLOG("r76: masked clear drawn: %s mask %#x (%llu so far; DM_VK_CLEAR_DRAW=0 off)", idx >= 0 ? "colour target channel" : "stencil", idx >= 0 ? cmask : smask, (unsigned long long)c);
@@ -1554,13 +1668,14 @@ static void clear_color(const p_clear_color *c) {
     if ((c->mask & 0xf) != 0xf) {   // r76: a partial channel mask, drawn
         if (clear_draw(c->index, c->mask & 0xf, a.clearValue.color.uint32, f && f->is_int ? (f->is_sint ? 2 : 1) : 0, 0, 0.0f, 0, 0)) { vk_clrdiag_done(P_att[c->index].im); if (rd) rd_mark(51); return; }
         VKRED_ONCE(31, "partial channel clear mask %#x cleared in full", c->mask); }
-    if (S.pass_open == 2 && (c->mask & 0xf) == 0xf && pass_whole(r.rect)) {   // the whole attachment before any draw: its load op
+    const int gated = g_rcg_on;
+    if (!gated && S.pass_open == 2 && (c->mask & 0xf) == 0xf && pass_whole(r.rect)) {   // the whole attachment before any draw: its load op
         if (clear_whole(c->index, (VkClearValue){.color = a.clearValue.color}, VK_IMAGE_ASPECT_COLOR_BIT)) { vk_clrdiag_done(P_att[c->index].im); if (rd) rd_mark(52); return; }
         P_ca[c->index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; P_ca[c->index].clearValue.color = a.clearValue.color; P_cleared = 1; g_vkst.folded++; vk_clrdiag_fold(P_att[c->index].im); if (rd) rd_mark(53); return;
     }
     if (!pass_commit()) return;
     vk_clrdiag_done(P_att[c->index].im);
-    if (r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
+    if (r.rect.extent.width && r.rect.extent.height) { if (gated) rcg_begin(vk_cmd(), 1); vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r); }
     if (rd) rd_mark(54);
 }
 static void clear_ds(const p_clear_ds *c) {
@@ -1574,7 +1689,8 @@ static void clear_ds(const p_clear_ds *c) {
     if ((as & VK_IMAGE_ASPECT_STENCIL_BIT) && (c->stencil_mask & 0xff) != 0xff) {   // r76: a partial stencil mask, drawn (with the depth when it is cleared too)
         if (clear_draw(-1, 0, NULL, 0, (as & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, c->depth, c->stencil_mask & 0xff, (uint32_t)c->stencil)) { vk_clrdiag_done(P_att[8].im); if (rd) rd_mark(56); return; }
         VKRED_ONCE(169, "r76: stencil clear with mask %#x cleared in full", c->stencil_mask); }
-    if (S.pass_open == 2 && pass_whole(r.rect) && (!(as & VK_IMAGE_ASPECT_STENCIL_BIT) || (c->stencil_mask & 0xff) == 0xff)) {   // into the load ops
+    const int gated = g_rcg_on;
+    if (!gated && S.pass_open == 2 && pass_whole(r.rect) && (!(as & VK_IMAGE_ASPECT_STENCIL_BIT) || (c->stencil_mask & 0xff) == 0xff)) {   // into the load ops
         if (clear_whole(8, (VkClearValue){.depthStencil = a.clearValue.depthStencil}, as)) { vk_clrdiag_done(P_att[8].im); if (rd) rd_mark(57); return; }
         if (as & VK_IMAGE_ASPECT_DEPTH_BIT) { P_da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; P_da.clearValue.depthStencil = a.clearValue.depthStencil; }
         if (as & VK_IMAGE_ASPECT_STENCIL_BIT) { P_sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; P_sa.clearValue.depthStencil = a.clearValue.depthStencil; }
@@ -1582,7 +1698,7 @@ static void clear_ds(const p_clear_ds *c) {
     }
     if (!pass_commit()) return;
     vk_clrdiag_done(P_att[8].im);
-    if (r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
+    if (r.rect.extent.width && r.rect.extent.height) { if (gated) rcg_begin(vk_cmd(), 1); vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r); }
     if (rd) rd_mark(59);
 }
 
@@ -1913,9 +2029,12 @@ static void drv_segment(int st, int bank, uint8_t *d) {
     const VkDeviceSize sz = drv_segment_size(st, bank);
     memset(d, 0, sz);
     if (is_push_bank(bank)) {
-        const int blk = bank == 17 ? 1 : 0;
-        const uint8_t *src = st == 5 ? S.push_cs[blk] : S.push_gfx[st >= 0 && st < 5 ? st : 0];
-        memcpy(d, src, DMSH_PUSH_SIZE);
+        if (st == 5) {
+            memcpy(d, S.push_cs[0], DMSH_PUSH_SIZE);
+            memcpy(d + DMSH_PUSH_SIZE, S.push_cs[1], DMSH_PUSH_SIZE);
+        } else {
+            for (int k = 0; k < 6; k++) memcpy(d + (size_t)k * DMSH_PUSH_SIZE, S.push_gfx[k], DMSH_PUSH_SIZE);
+        }
         return;
     }
     if (bank == 0) {
@@ -2080,8 +2199,9 @@ static void drv_shared(int st, int bank, VkBuffer *buf, VkDeviceSize *off) {   /
     uint8_t d[0x1000]; drv_segment(st, bank, d);
     const VkDeviceSize sz = drv_segment_size(st, bank);
     if (g_drv_fresh && st == 5 && bank == 0) { uint8_t *p = vk_scratch(sz, V.props.limits.minUniformBufferOffsetAlignment, buf, off); memcpy(p, d, (size_t)sz); g_drv_lb = *buf; g_drv_lo = *off; return; }
-    const size_t hash_len = is_push_bank(bank) ? DMSH_PUSH_SIZE : bank == 2 ? 0x968 : (size_t)sz;
-    uint64_t h = fnv(0xcbf29ce484222325ull ^ ((uint64_t)(unsigned)bank << 32), d, hash_len); unsigned k = (unsigned)(h % DRVC);
+    const size_t hash_len = is_push_bank(bank) ? (size_t)(st == 5 ? 2 : 6) * DMSH_PUSH_SIZE : bank == 2 ? 0x968 : (size_t)sz;
+    const uint64_t sb_seed = bank == 0 ? (uint64_t)(uint32_t)storage_table_offset(st) << 40 : 0;
+    uint64_t h = fnv(0xcbf29ce484222325ull ^ ((uint64_t)(unsigned)bank << 32) ^ sb_seed ^ ((uint64_t)sz << 48), d, hash_len); unsigned k = (unsigned)(h % DRVC);
     if (g_drvc[k].epoch == g_set_epoch && g_drvc[k].h == h && !g_x_nodrvc) { *buf = g_drvc[k].b; *off = g_drvc[k].o; return; }
     uint8_t *p = vk_scratch(sz, V.props.limits.minUniformBufferOffsetAlignment, buf, off); memcpy(p, d, (size_t)sz);
     g_drvc[k].h = h; g_drvc[k].epoch = g_set_epoch; g_drvc[k].b = *buf; g_drvc[k].o = *off;
@@ -2495,13 +2615,17 @@ static int prepare_draw(int prim, int indexed, const p_draw *arrays, const p_dra
         int vk_cmd_parts_left(void); if (vk_cmd_parts_left() > 0) { { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) after %llu draws, depth %d", g_sub_pass - 1, S.pass_w, S.pass_h, (unsigned long long)g_pass_draws, S.dfmt); }
             vk_end_pass(); g_psplit_now = 1; } }
     else if (g_psplit > 0 && S.pass_open == 1 && g_pass_draws == (uint64_t)g_psplit && S.daspect && !g_psplit_depth) { static int n; if (n++ < 3) VKLOG("pass split: pass %d (%ux%u) has depth (format %d): not split", g_sub_pass - 1, S.pass_w, S.pass_h, S.dfmt); }
-    { int lay = draw_layered(); if (S.pass_open == 2 && g_pass_layered != lay) pass_set_layered(lay); else if (S.pass_open == 1 && g_pass_layered != lay) vk_end_pass(); }   // r76: layered or not as the draw
+    if (S.pass_open == 1 && g_pass_mesh >= 0 && g_pass_mesh != mesh) vk_end_pass();
+    { int lay = draw_layered_for(mesh); if (S.pass_open == 2 && g_pass_layered != lay) pass_set_layered(lay); else if (S.pass_open == 1 && g_pass_layered != lay) vk_end_pass(); }   // r76: layered or not as the draw
     if (g_s64_pend && S.pass_open == 1) {   // s64: 1 = any attachment overlap, 2 = sampled-only feedback
         const int fb = s64_draw_feedback(prim, g_s64_pend == 2);
         if (fb) { g_s64_fbend++; vk_end_pass(); }
         else { if (g_s64_pend == 1 || sw2_perf_on()) g_s64_pend = 0; g_s64_kept++; }
     }
-    if (!begin_pass() || !pass_commit()) { g_vkst.skip_rt++; return 0; }
+    if (!begin_pass()) { g_vkst.skip_rt++; return 0; }
+    { int lay = draw_layered_for(mesh); if (S.pass_open == 2 && g_pass_layered != lay) pass_set_layered(lay); }
+    if (!pass_commit()) { g_vkst.skip_rt++; return 0; }
+    g_pass_mesh = mesh;
     if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) g_tracing = 1;
     const int prof = draw_timers_on();
     uint64_t t0 = prof ? tick() : 0;
@@ -2892,11 +3016,15 @@ static inline void dr_mark(int k) { uint64_t t = now_ns(); if (g_dr_k >= 0) g_ss
 #define DR(k) do { if (g_ss_on > 0) dr_mark(k); } while (0)
 static _Thread_local VkDescriptorBufferInfo mesh_draw_args;
 static void draw_mesh_tasks(const p_draw *d) {
+    static PFN_vkCmdDrawMeshTasksEXT draw_direct;
     static PFN_vkCmdDrawMeshTasksIndirectEXT draw_indirect;
     static PFN_vkCmdDrawMeshTasksIndirectCountEXT draw_indirect_count;
+    if (!draw_direct)
+        draw_direct = (PFN_vkCmdDrawMeshTasksEXT)vkGetDeviceProcAddr(V.dev, "vkCmdDrawMeshTasksEXT");
     if (!draw_indirect)
         draw_indirect = (PFN_vkCmdDrawMeshTasksIndirectEXT)vkGetDeviceProcAddr(V.dev, "vkCmdDrawMeshTasksIndirectEXT");
-    if (!draw_indirect) { VKRED_ONCE(198, "NVN mesh draw requires VK_EXT_mesh_shader"); return; }
+    if (!draw_direct || !draw_indirect) { VKRED_ONCE(198, "NVN mesh draw requires VK_EXT_mesh_shader"); return; }
+    if (!d->ind && d->count <= 0) return;
     const int multi = d->ind && (d->mdi_cnt || d->count > 1);
     const uint32_t ndraw = multi ? (d->count > 4096 ? 4096u : d->count > 0 ? (uint32_t)d->count : 1u) : 1u;
     const uint64_t st = multi && g_mdi_stride >= 8 ? g_mdi_stride : 8ull;
@@ -2951,12 +3079,14 @@ static void draw_mesh_tasks(const p_draw *d) {
     }
     if (!prepare_draw(DM_PRIM_MESH_TASKS, 0, d, NULL) || !draw_allowed() || (dbg_draw() & 1)) return;
     VkCommandBuffer cb = vk_cmd();
-    vk_oq_draw(cb);
+    vk_oq_draw(cb); if (g_occ2) vk_occ2_begin(cb, vk_occ2_serial() - 1); if (g_rcg_on) rcg_begin(cb, 0);
     vk_bar_flush(cb);
-    if (cnt_buf) draw_indirect_count(cb, mesh_draw_args.buffer, mesh_draw_args.offset, cnt_buf, cnt_offset, ndraw, 16);
+    if (!src) draw_direct(cb, (uint32_t)d->count, 1, 1);
+    else if (cnt_buf) draw_indirect_count(cb, mesh_draw_args.buffer, mesh_draw_args.offset, cnt_buf, cnt_offset, ndraw, 16);
     else draw_indirect(cb, mesh_draw_args.buffer, mesh_draw_args.offset, ndraw, multi ? 16 : (uint32_t)sizeof(VkDrawMeshTasksIndirectCommandEXT));
+    if (g_occ2) vk_occ2_end();
     static int logged;
-    if (!logged) { logged = 1; VKLOG("NVN mesh draw submitted (EXT, GPU firstTask, indirect=%d, multi=%d, count=%d)", !!src, multi, !!cnt_buf); }
+    if (logged < 8) { logged++; VKLOG("NVN mesh draw submitted (EXT, GPU firstTask, indirect=%d, multi=%d, count=%d, groups=%d, first=%d)", !!src, multi, !!cnt_buf, d->count, d->first); }
 }
 // Cross-chunk index buffer staging (DM_VK_IDX_SPAN=1, default on): lazy 64 MiB ring allocated only if an index span crosses ZC_CHUNK boundaries.
 enum { IMIR_BYTES = 64u << 20 };
@@ -2999,7 +3129,7 @@ static int idx_span_fix(const p_draw_idx *d, uint64_t ilen, VkBuffer *ib, VkDevi
     return 1;
 }
 static void draw_body(const p_draw *d);
-static void draw(const p_draw *d) { if (mdi_follower(d->mdi_cnt, d->mdi_i)) return; DR(0); draw_body(d); DR(-1); }
+static void draw(const p_draw *d) { if (mdi_follower(d->mdi_cnt, d->mdi_i)) return; DR(0); draw_body(d); if (g_occ2) vk_occ2_end(); DR(-1); }
 static void draw_body(const p_draw *d) {
     if (d->prim == DM_PRIM_MESH_TASKS) { g_draw_binst = 0; draw_mesh_tasks(d); return; }
     if (d->mdi_cnt && !mdi_on()) VKRED_ONCE(52, "multi-draw indirect with a count: drawn once");
@@ -3010,7 +3140,7 @@ static void draw_body(const p_draw *d) {
     DR(1);   // s18
     if (!prepare_draw(prim == 7 ? 4 : prim, prim == 7, d, NULL)) return;
     DR(2);   // s18
-    VkCommandBuffer cb = vk_cmd(); vk_oq_draw(cb);
+    VkCommandBuffer cb = vk_cmd(); vk_oq_draw(cb); if (g_occ2) vk_occ2_begin(cb, vk_occ2_serial() - 1); if (g_rcg_on) rcg_begin(cb, 0);
     int g_ok = draw_allowed(); if (g_x_listpasses) r136_draw("draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, d->ind, g_ok); if (g_ok == 2 || (g_tracing && g_x_tracepass >= 0)) trace_draw("draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, -1);
     if (g_nskip && skip_fs()) g_ok = 0;
     if (g_var_now == 10 && prim == 7) g_ok = 0; if (g_var_now == 11 && prim != 7) g_ok = 0;
@@ -3047,13 +3177,15 @@ static void draw_body(const p_draw *d) {
         for (int r = r131_draw(0, (uint32_t)d->count, inst, xf); r > 0; r--) vkCmdDraw(cb, (uint32_t)d->count, inst, (uint32_t)d->first, bi);
         if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst); }
 }
-static void draw_idx(const p_draw_idx *d) {
+static void draw_idx_body(const p_draw_idx *d);
+static void draw_idx(const p_draw_idx *d) { draw_idx_body(d); if (g_occ2) vk_occ2_end(); }
+static void draw_idx_body(const p_draw_idx *d) {
     if (mdi_follower(d->mdi_cnt, d->mdi_i)) return;
     if (d->mdi_cnt && !mdi_on()) VKRED_ONCE(55, "multi-draw indirect (indexed) with a count: drawn once");
     int prim = d->prim;
     g_draw_binst = d->ind ? 0 : (uint32_t)d->base_instance;
     if (!prepare_draw(prim == 7 ? 4 : prim, 1 + (g_x_irun && !d->ind && prim != 7 && !d->base_instance && !g_x_inst && (d->instances ? (uint32_t)d->instances : 1) <= IRUN_CAP), NULL, d)) return;
-    VkCommandBuffer cb = vk_cmd(); vk_oq_draw(cb);
+    VkCommandBuffer cb = vk_cmd(); vk_oq_draw(cb); if (g_occ2) vk_occ2_begin(cb, vk_occ2_serial() - 1); if (g_rcg_on) rcg_begin(cb, 0);
     int g_ok = draw_allowed(); if (g_x_listpasses) r136_draw("indexed draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, d->ind, g_ok); if (g_ok == 2 || (g_tracing && g_x_tracepass >= 0)) trace_draw("indexed draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, d->itype);
     if (g_nskip && skip_fs()) g_ok = 0;
     if (g_var_now == 11) g_ok = 0;
@@ -3170,7 +3302,8 @@ static struct {
 
 static int gsr_direct_target(const vkimg_t *dst) {
 #if defined(DM_SNAPRYU) && defined(_WIN32)
-    return g_vk_turnip && nvnh_title_id() == 0x040074A01BF12000ULL && V.has_dynrender &&
+    const uint64_t tid = nvnh_title_id();
+    return g_vk_turnip && (tid == 0x040074A01BF12000ULL || tid == 0x0400486024DEC000ULL) && V.has_dynrender &&
            dst->fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
 #else
     (void)dst;
@@ -3297,6 +3430,10 @@ static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   //
         if (t != thr || h != shp || br != bri || sa != sat || co != con || sr != srgb) VKLOG("GSR1 edge threshold %.1f / 255, edge sharpness %.2f, brightness %.2f, saturation %.2f, contrast %.2f, sRGB-to-linear output %s (DM_GSR_SRGB_OUT=1 turns it on)", t, h, br, sa, co, sr > 0.5f ? "on" : "off");
         thr = t; shp = h; bri = br; sat = sa; con = co; srgb = sr; }
     pc.tune[0] = thr / 255.0f; pc.tune[1] = shp; pc.tune[2] = 1.0f / bri; pc.tune[3] = sat; pc.tune2[0] = con; pc.tune2[1] = srgb;
+#if defined(DM_SNAPRYU)
+    pc.tune2[2] = (nvnh_opt(NVNH_OPT_OOT_UPSCALE_STANDIN) && sf && sf->vk == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+                   df && df->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32) ? 1.0f : 0.0f;
+#endif
     if (direct) {
         gsr_direct_draw(cb, sv, dv, &pc);
         vk_img_barrier_all(cb);
@@ -3665,7 +3802,7 @@ static void ootcs_dropped(const vkshader_t *cs, const char *why) {
     if (fresh || !(total & 4095)) VKLOG("[RED] dispatch %016llx dropped: %s (%llu dispatches dropped so far)", (unsigned long long)cs->key, why, (unsigned long long)total);
 }
 // dispcond (Longshot vk_replay.cpp: a dispatch runs only while render_enabled): a false render condition or SetRenderEnable(false) drops dispatches as it drops draws.
-static _Atomic uint64_t g_dc_st[2];   // 0 dropped, 1 all dispatches
+static _Atomic uint64_t g_dc_st[4];   // 0 dropped, 1 gated, 2 meter ungated, 3 all dispatches
 static int dcond_on(void) {
     static int v = -1;
     if (v < 0) {
@@ -3674,17 +3811,29 @@ static int dcond_on(void) {
     }
     return v;
 }
-static void dcond_note(int dropped) {
+static void dcond_note(int what) {   // what: 0 run, 1 dropped, 2 gated, 3 run ungated under a GPU condition
     static uint64_t logged;
-    g_dc_st[1]++;
-    if (dropped) g_dc_st[0]++;
+    g_dc_st[3]++;
+    if (what) g_dc_st[what - 1]++;
     if (g_tex_frame >= logged + 600) {
         logged = g_tex_frame;
-        if (dm_perf_log_on() || g_dc_st[0])
-            VKLOG("dispcond: present %llu: %llu dispatches, %llu dropped by a false render condition",
-                  (unsigned long long)g_tex_frame, (unsigned long long)g_dc_st[1], (unsigned long long)g_dc_st[0]);
+        if (dm_perf_log_on() || g_dc_st[0] || g_dc_st[2])
+            VKLOG("dispcond: present %llu: %llu dispatches, %llu dropped by a false render condition, %llu gated on the GPU, %llu meter dispatches run ungated under a GPU condition",
+                  (unsigned long long)g_tex_frame, (unsigned long long)g_dc_st[3], (unsigned long long)g_dc_st[0], (unsigned long long)g_dc_st[1], (unsigned long long)g_dc_st[2]);
     }
 }
+static int dcond_begin(VkCommandBuffer cb, uint64_t key) {
+    if (!dcond_on() || !g_rcg_on) { dcond_note(0); return 0; }
+#if defined(DM_SNAPRYU)
+    if (nvn_meter_shader(key)) { dcond_note(3); return 0; }
+#else
+    (void)key;
+#endif
+    vk_occ3_begin(cb, g_rcg_off, g_rcg_inv);
+    dcond_note(2);
+    return 1;
+}
+static void dcond_end(VkCommandBuffer cb, int begun) { if (begun) vk_occ3_end(cb); }
 static int dcond_drop(void) {
     if (!dcond_on() || !g_rc_skip) return 0;
     dcond_note(1);
@@ -3710,7 +3859,6 @@ static void dispatch_(const p_dispatch *d) {
 #else
     const unsigned meter_mode = 0;
 #endif
-    dcond_note(0);
     g_vkst.dispatches++;
     g_dispatch[0] = (uint32_t)d->x; g_dispatch[1] = (uint32_t)d->y; g_dispatch[2] = (uint32_t)d->z;
     g_dispatch_ind = d->ind != 0; g_dispatch_indaddr = d->ind;
@@ -3806,7 +3954,9 @@ static void dispatch_(const p_dispatch *d) {
                 vk_img_barrier_all(cb); vkCmdCopyBuffer(cb, b, g_drv_lb, dm_sdk_ounce() ? 2u : 1u, c); vk_img_barrier_all(cb);
                 uint64_t n = ++g_ind_c0_n; if (n <= 2 || !(n & (n - 1))) VKLOG("r75: indirect dispatch %016llx: its group counts copied into c0 + 0x200 on the GPU (%llu so far; DM_VK_IND_C0=0 off)", (unsigned long long)cs->key, (unsigned long long)n);
             }
+            const int gate = dcond_begin(cb, cs->key);
             vkCmdDispatchIndirect(cb, b, o);
+            dcond_end(cb, gate);
         } else {
             ootcs_dropped(cs, "indirect arguments not found");
         }
@@ -3829,14 +3979,16 @@ static void dispatch_(const p_dispatch *d) {
                     meter->bindings > 1 ? NVN_METER_AMBIGUOUS_BINDING : NVN_METER_UNSUPPORTED_DISPATCH);
             static unsigned reasons;
             const unsigned bit = nvn_meter_shader(cs->key);
-            if (!(reasons & bit)) {
+            if (bit && !(reasons & bit)) {
                 reasons |= bit;
                 VKLOG("exposure meter: shader=%016llx skipped bindings=%u groups=%dx%dx%d",
                       (unsigned long long)cs->key, meter->bindings, d->x, d->y, d->z);
             }
         }
 #endif
+        const int gate = dcond_begin(cb, cs->key);
         vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
+        dcond_end(cb, gate);
 #if defined(DM_SNAPRYU)
         if (meter_buffer)
             meter_publish = eden_meter_finish(cb, meter, cs->key, meter_buffer, meter_offset);
@@ -3875,7 +4027,12 @@ static void dispatch_(const p_dispatch *d) {
     }
 #endif
     if (rd) rd_mark(25);
-    if (crumbs_on()) { crumb_t *c = crumb_cur(); if (c->n < 8) { c->k[c->n][0] = 0; c->k[c->n][1] = 0; c->k[c->n][2] = cs->key; c->n++; } crumb_mark(1); }
+    if (crumbs_on()) {
+        crumb_t *c = &g_cring[g_cn++ % 512]; memset(c, 0, sizeof *c);
+        c->sub = (uint32_t)mtl_last_fence() + 1; c->pass = d->ind ? -2 : -1;
+        c->k[0][0] = (uint64_t)(uint32_t)d->x; c->k[0][1] = ((uint64_t)(uint32_t)d->y << 32) | (uint32_t)d->z; c->k[0][2] = cs->key; c->n = 1;
+        crumb_mark(1);
+    }
     if (g_x_tracepass == -2) VKLOG("--- dispatch %016llx %dx%dx%d%s after pass %d (Eden hash %016llx)", (unsigned long long)cs->key, d->x, d->y, d->z, d->ind ? " (indirect)" : "", g_sub_pass - 1,
                                    (unsigned long long)(cs->eden ? nvn_eden_shader_hash(cs->eden) : 0));
 }
@@ -4182,6 +4339,7 @@ static void bind_handles_rec(uint32_t op, const void *a) {
 extern uint64_t g_occ_key, g_occ_key2;
 static uint32_t g_occ_draws;
 static uint64_t g_oser;
+uint64_t vk_occ2_serial(void) { return g_oser; }
 static void occ_key_make(uint64_t addr) {
     uint64_t h = 0xcbf29ce484222325ull;
     const uint64_t vk = S.sh[0] ? S.sh[0]->key : 0, fk = S.sh[1] ? S.sh[1]->key : 0;
@@ -4318,11 +4476,125 @@ void vk_rd_log(double frames) {
     vk_rdi_log();
     memset(g_rd_ns, 0, sizeof g_rd_ns); memset(g_rd_n, 0, sizeof g_rd_n);
 }
+static uint64_t skip_ops(void) {
+    static uint64_t skip = ~0ull;
+    if (skip == ~0ull) {
+        skip = 0;
+        const char *e = getenv("DM_VK_SKIP_OPS");
+        for (const char *q = e; q && *q;) { char *n; long v = strtol(q, &n, 10); if (n == q) break; if (v > 0 && v < 64) skip |= 1ull << v; q = *n ? n + 1 : n; }
+    }
+    return skip;
+}
+// occ-s3fast: resolve planner for top-level command lists
+#define O3P_OPP (S45_B(OP_SET_RT) | S45_B(OP_COPY_B2B) | S45_B(OP_CLEAR_BUF) | S45_B(OP_COPY_B2T) | S45_B(OP_COPY_T2B) | S45_B(OP_COPY_T2T) | S45_B(OP_CLEAR_TEX) | S45_B(OP_DISPATCH))
+enum { O3P_NH = 8192 };
+static uint16_t g_o3p_pgl[O3P_NH / 2];
+typedef struct { uint64_t ser, need; } o3p_need;
+static struct {
+    o3p_need *n; uint32_t nn, capn, ni; uint64_t *o; uint32_t no, capo, oi;
+    int on; uint64_t ser, rs0, rs; const uint8_t *prt; uint32_t prt_n;
+    struct { uint64_t a, rs; uint32_t gen; } h[O3P_NH]; struct { uint64_t pg, rs; uint32_t gen; } pgh[O3P_NH]; uint32_t gen, nh, npg;
+    uint64_t lists, off, needs, opps, mism, want, keep, nolist;
+} g_o3p;
+static int o3p_grow(void **p, uint32_t *cap, uint32_t n, size_t el) { if (n < *cap) return 1; const uint32_t c = *cap ? 2 * *cap : 1024; void *q = realloc(*p, (size_t)c * el); if (!q) return 0; *p = q; *cap = c; return 1; }
+static void o3p_report(uint64_t a) {
+    if (dm_sdk_ounce() && a && !vk_pool_of(a, 16)) { uint64_t av = 0, pa = nvn_vpool_phys(a, &av); if (pa && av >= 16) a = pa; }
+    const uint64_t rs = g_o3p.rs++;
+    uint32_t i = (uint32_t)((a >> 4) * 0x9E3779B97F4A7C15ull >> 51) & (O3P_NH - 1);
+    for (uint32_t k = 0; k < O3P_NH; k++, i = (i + 1) & (O3P_NH - 1)) { if (g_o3p.h[i].gen != g_o3p.gen) { if (g_o3p.nh * 2 >= O3P_NH) { g_o3p.on = 0; return; } g_o3p.h[i].gen = g_o3p.gen; g_o3p.h[i].a = a; g_o3p.nh++; break; } if (g_o3p.h[i].a == a) break; }
+    g_o3p.h[i].rs = rs;
+    const uint64_t pg = a >> 12; uint32_t j = (uint32_t)(pg * 0x9E3779B97F4A7C15ull >> 51) & (O3P_NH - 1);
+    for (uint32_t k = 0; k < O3P_NH; k++, j = (j + 1) & (O3P_NH - 1)) { if (g_o3p.pgh[j].gen != g_o3p.gen) { if (g_o3p.npg * 2 >= O3P_NH) { g_o3p.on = 0; return; } g_o3p.pgh[j].gen = g_o3p.gen; g_o3p.pgh[j].pg = pg; g_o3p_pgl[g_o3p.npg] = (uint16_t)j; g_o3p.npg++; break; } if (g_o3p.pgh[j].pg == pg) break; }
+    g_o3p.pgh[j].rs = rs;
+}
+static int o3p_word(uint64_t a, uint64_t *rs) {
+    uint32_t i = (uint32_t)((a >> 4) * 0x9E3779B97F4A7C15ull >> 51) & (O3P_NH - 1);
+    for (uint32_t k = 0; k < O3P_NH; k++, i = (i + 1) & (O3P_NH - 1)) { if (g_o3p.h[i].gen != g_o3p.gen) break; if (g_o3p.h[i].a == a) { *rs = g_o3p.h[i].rs; return 1; } }
+    const rc_occ_t *e = rc_occ_find(a);
+    if (e && !e->timestamp && e->rs) { *rs = e->rs - 1; return 1; }
+    return 0;
+}
+static void o3p_need_at(uint64_t need) { if (!o3p_grow((void **)&g_o3p.n, &g_o3p.capn, g_o3p.nn, sizeof *g_o3p.n)) { g_o3p.on = 0; return; } g_o3p.n[g_o3p.nn++] = (o3p_need){g_o3p.ser, need}; g_o3p.needs++; }
+static void o3p_reader(uint64_t a, uint64_t n) {
+    if (!n) return;
+    uint64_t best = 0; int hit = 0; const uint64_t p0 = a >> 12, p1 = (a + n - 1) >> 12;
+    for (uint64_t pg = p0; pg <= p1 && pg - p0 < 64; pg++) { uint32_t j = (uint32_t)(pg * 0x9E3779B97F4A7C15ull >> 51) & (O3P_NH - 1);
+        for (uint32_t k = 0; k < O3P_NH; k++, j = (j + 1) & (O3P_NH - 1)) { if (g_o3p.pgh[j].gen != g_o3p.gen) break; if (g_o3p.pgh[j].pg == pg) { if (!hit || g_o3p.pgh[j].rs > best) best = g_o3p.pgh[j].rs; hit = 1; break; } } }
+    if (p1 - p0 >= 64) for (uint32_t q = 0; q < g_o3p.npg; q++) { const uint32_t j = g_o3p_pgl[q]; if (g_o3p.pgh[j].gen == g_o3p.gen && g_o3p.pgh[j].pg >= p0 && g_o3p.pgh[j].pg <= p1) { if (!hit || g_o3p.pgh[j].rs > best) best = g_o3p.pgh[j].rs; hit = 1; } }
+    if (!hit && g_o3p.rs0 && vk_occ2_unres_in(a, n)) { best = g_o3p.rs0 - 1; hit = 1; }
+    if (hit) o3p_need_at(best);
+}
+static void o3p_walk(const uint8_t *p, int depth, uint64_t skip) {
+    for (int guard = 0; guard < 1 << 22 && g_o3p.on; guard++) {
+        op_hdr h; memcpy(&h, p, sizeof h);
+        if (h.op >= OP_COUNT_ || h.size < 8 || (h.size & 7) || h.size > (1u << 20)) return;
+        if (h.op < 64 && h.op > 3 && (skip >> h.op & 1)) { p += h.size; continue; }
+        const uint8_t *a = p + 8;
+        if (h.op < 64 && (O3P_OPP >> h.op & 1)) {
+            int opp = 1;
+            if (h.op == OP_SET_RT) { opp = !(g_o3p.prt && g_o3p.prt_n == h.size - 8 && !memcmp(g_o3p.prt, a, h.size - 8)); g_o3p.prt = a; g_o3p.prt_n = h.size - 8; }
+            if (opp && (!g_o3p.no || g_o3p.o[g_o3p.no - 1] != g_o3p.ser)) { if (!o3p_grow((void **)&g_o3p.o, &g_o3p.capo, g_o3p.no, sizeof *g_o3p.o)) { g_o3p.on = 0; return; } g_o3p.o[g_o3p.no++] = g_o3p.ser; g_o3p.opps++; } }
+        switch (h.op) {
+        case OP_END: return;
+        case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!dm_nvn_jump_ok(t)) return; p = t; continue; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) o3p_walk((const uint8_t *)(uintptr_t)t, depth + 1, skip); break; }
+        case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: case OP_DRAW_TEX: g_o3p.ser++; break;
+        case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) o3p_report(ad); break; }
+        case OP_RENDER_COND: { const p_render_cond *rc = (const p_render_cond *)a; uint64_t rx = 0, ry = 0;
+            if (g_occ2 < 3 || rc->mode >= 2) break;
+            const int hx = o3p_word(rc->addr, &rx), hy = o3p_word(rc->addr + 16, &ry);
+            if (hx || hy) o3p_need_at(hx && hy ? (rx > ry ? rx : ry) : hx ? rx : ry);
+            break; }
+        case OP_COPY_B2B: { uint64_t s_, n; memcpy(&s_, a, 8); memcpy(&n, a + 16, 8); o3p_reader(s_, n); break; }
+        case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: { p_bind_buf tb; const p_bind_buf *b = h.op == OP_BIND_SSBO ? (const p_bind_buf *)a : bind_buf_rec(h.op, a, &tb);
+            if ((h.op == OP_BIND_UBO || h.op == OP_BIND_SSBO) && (b->stage & BIND_BUF_DEFER)) {
+                uint64_t src_a = b->addr; const int cnt = (b->index >> 8) & 0xff;
+                if (src_a && cnt > 0 && cnt <= 16 && !vk_pool_of(src_a, 16u * (uint64_t)cnt) && dm_sdk_ounce()) {
+                    uint64_t av = 0, pa = nvn_vpool_phys(src_a, &av);
+                    if (pa && av >= 16u * (uint64_t)cnt) src_a = pa;
+                }
+                const NVNbufferRange *rg = (const NVNbufferRange *)(uintptr_t)src_a;
+                if (rg) for (int k = 0; k < cnt && k < 16; k++) o3p_reader(rg[k].address, rg[k].size);
+            } else o3p_reader(b->addr, b->size);
+            break; }
+        default: break;
+        }
+        p += h.size;
+    }
+}
+static void o3p_list(const uint8_t *p) {
+    g_o3p.lists++;
+    if (!++g_o3p.gen) { memset(g_o3p.h, 0, sizeof g_o3p.h); memset(g_o3p.pgh, 0, sizeof g_o3p.pgh); g_o3p.gen = 1; }
+    g_o3p.nh = g_o3p.npg = 0; g_o3p.nn = g_o3p.no = g_o3p.ni = g_o3p.oi = 0; g_o3p.prt = NULL; g_o3p.prt_n = 0;
+    g_o3p.ser = g_oser; g_o3p.rs0 = g_o3p.rs = vk_occ2_rseq(); g_o3p.on = 1;
+    o3p_walk(p, 0, skip_ops());
+    if (!g_o3p.on) { g_o3p.off++; return; }
+    g_o3p.on = 2;
+    if (!S.pass_open) vk_occ2_opp();
+}
+static void o3p_end(void) {
+    if (g_o3p.on == 2 && (g_oser != g_o3p.ser || vk_occ2_rseq() != g_o3p.rs)) g_o3p.mism++;
+    g_o3p.on = 0;
+}
+int vk_o3p_want(uint64_t ser, uint64_t plo, uint64_t phi) {
+    if (g_o3p.on != 2) { g_o3p.nolist++; return 1; }
+    while (g_o3p.ni < g_o3p.nn && g_o3p.n[g_o3p.ni].ser < ser) g_o3p.ni++;
+    uint32_t j = g_o3p.ni; while (j < g_o3p.nn && !(g_o3p.n[j].need >= plo && g_o3p.n[j].need < phi)) j++;
+    if (j == g_o3p.nn) { g_o3p.keep++; return 0; }
+    while (g_o3p.oi < g_o3p.no && g_o3p.o[g_o3p.oi] <= ser) g_o3p.oi++;
+    if (g_o3p.oi < g_o3p.no && g_o3p.o[g_o3p.oi] < g_o3p.n[j].ser) { g_o3p.keep++; return 0; }
+    g_o3p.want++; return 1;
+}
+void vk_o3p_log(double f) {
+    VKLOG("occ-s3fast plan: lists %.1f a frame (no plan %llu, walk mismatch %llu), readers %.1f a frame, opps %.1f a frame; resolve now %.1f, keep %.1f, no plan %.1f",
+          g_o3p.lists / f, (unsigned long long)g_o3p.off, (unsigned long long)g_o3p.mism, g_o3p.needs / f, g_o3p.opps / f, g_o3p.want / f, g_o3p.keep / f, g_o3p.nolist / f);
+    g_o3p.lists = g_o3p.off = g_o3p.mism = g_o3p.needs = g_o3p.opps = g_o3p.want = g_o3p.keep = g_o3p.nolist = 0;
+}
 static int prescan_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_IND_PRESCAN"); on = !(e && *e == '0'); VKLOG("r127: indirect draw arguments' pool chunks made before each list is replayed: %s", on ? "on (DM_VK_IND_PRESCAN=0 off)" : "off"); } return on; }
 void mtl_exec(const uint8_t *p) {   // timed at the top level only (OP_CALL nests)
-    static int depth; uint64_t t0 = depth ? 0 : now_ns(); depth++; if (depth == 1) { g_s45_kgen++; g_s45_list++; prof_tick(); if (g_ss_on > 0) ss_mark(63); if (prescan_on()) ind_prescan(p, 0); ind_args_window(); }   // r127
+    static int depth; uint64_t t0 = depth ? 0 : now_ns(); depth++; if (depth == 1) { g_s45_kgen++; g_s45_list++; prof_tick(); if (g_ss_on > 0) ss_mark(63); if (prescan_on()) ind_prescan(p, 0); ind_args_window(); if (g_occ2 >= 2) o3p_list(p); }   // r127
     exec_ops(p);
-    if (!--depth) { g_xo_op = 63; /* s64a: what ends a pass from here on is the submission's end */ g_vkst.ns_exec += now_ns() - t0; if (g_ss_on > 0) ss_mark(-1); }   // s15
+    if (!--depth) { if (g_occ2 >= 2) o3p_end(); g_xo_op = 63; /* s64a: what ends a pass from here on is the submission's end */ g_vkst.ns_exec += now_ns() - t0; if (g_ss_on > 0) ss_mark(-1); }   // s15
 }
 static const uint8_t *g_rec_prev; static op_hdr g_rec_prev_h; static const uint8_t *g_rec_jump_from, *g_rec_jump_to;
 static void bad_record(const uint8_t *p, op_hdr h) {
@@ -4346,12 +4618,13 @@ static void exec_ops(const uint8_t *p) {
         if (g_ss_on > 0) ss_mark(h.op);   // s15
         if (g_oplog_seg) { g_oplog_cnt[h.op]++; if (g_rc_skip && (h.op == OP_DRAW || h.op == OP_DRAW_IDX || h.op == OP_MULTI_DRAW)) g_oplog_rcskip++; }   // r81 DM_VK_OPLOG
         if (h.op < 64) g_sub_ops[h.op]++;
-        static uint64_t skip = ~0ull; if (skip == ~0ull) { skip = 0; const char *e = getenv("DM_VK_SKIP_OPS"); for (const char *q = e; q && *q;) { char *n; long v = strtol(q, &n, 10); if (n == q) break; if (v > 0 && v < 64) skip |= 1ull << v; q = *n ? n + 1 : n; } }
+        const uint64_t skip = skip_ops();
         if (h.op < 64 && h.op > 3 && (skip >> h.op & 1)) { p += h.size; continue; }
         const uint8_t *a = p + 8;
         g_xo_next = p + h.size; g_xo_op = h.op; if (!(ksafe >> h.op & 1)) g_s45_kgen++;
         const uint64_t allow = g_s64_pend == 2 ? cache_allow : S64_ALLOW;
         if (g_s64_pend && !(allow >> h.op & 1)) { g_s64_opend++; vk_end_pass(); }
+        if (g_occ2 >= 2 && h.op < 64 && (O3P_OPP >> h.op & 1) && S.pass_open == 0) vk_occ2_opp();
         if (full_barrier_current && h.op != OP_BARRIER && !(FB_KEEP >> h.op & 1)) full_barrier_current = 0;
         if (h.op == OP_DRAW || h.op == OP_DRAW_IDX || h.op == OP_MULTI_DRAW || h.op == OP_CLEAR_COLOR || h.op == OP_CLEAR_DS) full_barrier_current = 0;
         switch (h.op) {
@@ -4369,9 +4642,11 @@ static void exec_ops(const uint8_t *p) {
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); g_rec_jump_from = p; g_rec_jump_to = t; if (!dm_nvn_jump_ok(t)) return; p = t; continue; }
         case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (dm_nvn_call_check((const void *)(uintptr_t)t)) exec_ops((const uint8_t *)(uintptr_t)t); break; }
         case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, a + 8, 4); memcpy(&v, a + 12, 4); mtl_sub_event(val, m, v); break; }
-        case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8); cnt_note(1, t, ad);
-            if (DM_GAME_RENDER_COND) rc_note(ad, t == 0 || t == 0x10 ? 1 : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 2 : 3);
-            if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) occ_key_make(ad);
+        case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8);
+            if (dm_sdk_ounce() && ad && !vk_pool_of(ad, 16)) { uint64_t av = 0, pa = nvn_vpool_phys(ad, &av); if (pa && av >= 16) ad = pa; }
+            cnt_note(1, t, ad);
+            if (DM_GAME_RENDER_COND) rc_note(ad, t == 0 || t == 0x10 ? 1 : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 2 : 3, g_occ2 >= 3 && t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1 + vk_occ2_rseq() : 0);
+            if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED && g_occ2 < 2) occ_key_make(ad);
             mtl_sub_counter(ad, (uint32_t)t);
             g_occ_key = g_occ_key2 = 0;
             break; }
@@ -4435,6 +4710,8 @@ static void exec_ops(const uint8_t *p) {
                     for (int i = 0; i < cnt && first + i < 16; i++) {
                         const int slot = first + i;
                         p_bind_buf nb = {st, slot, rg[i].address, rg[i].size};
+                        if (g_occ2 >= 2) vk_occ2_bind_read(nb.addr, nb.size);
+                        if (g_occdiag || g_occ2 >= 2) vk_occd_read(nb.addr, nb.size, 2);
                         if (S.ubo_snap[st][slot] || memcmp(&S.ubo[st][slot], &nb, sizeof nb)) {
                             S.ubo[st][slot] = nb; S.ubo_snap[st][slot] = 0; g_ubo_gen[st]++;
                         }
@@ -4442,6 +4719,8 @@ static void exec_ops(const uint8_t *p) {
                 }
                 break;
             }
+            if (g_occ2 >= 2) vk_occ2_bind_read(b->addr, b->size);
+            if (g_occdiag || g_occ2 >= 2) vk_occd_read(b->addr, b->size, 2);
             if (b->index >= 0 && b->index < 16) {
                 p_bind_buf nb = {st, b->index, b->addr, b->size};
                 if (S.ubo_snap[st][b->index] || memcmp(&S.ubo[st][b->index], &nb, sizeof nb)) {
@@ -4465,11 +4744,15 @@ static void exec_ops(const uint8_t *p) {
                     for (int i = 0; i < cnt && first + i < 16; i++) {
                         const int slot = first + i;
                         p_bind_buf nb = {st, slot, rg[i].address, rg[i].size};
+                        if (g_occ2 >= 2) vk_occ2_bind_read(nb.addr, nb.size);
+                        if (g_occdiag || g_occ2 >= 2) vk_occd_read(nb.addr, nb.size, 3);
                         if (memcmp(&S.ssbo[st][slot], &nb, sizeof nb)) { S.ssbo[st][slot] = nb; g_bind_gen[st]++; }
                     }
                 }
                 break;
             }
+            if (g_occ2 >= 2) vk_occ2_bind_read(b->addr, b->size);
+            if (g_occdiag || g_occ2 >= 2) vk_occd_read(b->addr, b->size, 3);
             if (b->index >= 0 && b->index < 16) {
                 p_bind_buf nb = {st, b->index, b->addr, b->size};
                 if (memcmp(&S.ssbo[st][b->index], &nb, sizeof nb)) { S.ssbo[st][b->index] = nb; g_bind_gen[st]++; }
@@ -4489,26 +4772,23 @@ static void exec_ops(const uint8_t *p) {
                 break;
             }
             if (b->compute) {
-                const unsigned blk = b->block & 1u;
-                S.push_cs_set[blk] = 1;
-                if (memcmp(S.push_cs[blk] + b->offset, b->data, b->size)) {
-                    memcpy(S.push_cs[blk] + b->offset, b->data, b->size);
+                const unsigned cblk = b->block < 2 ? b->block : 0;
+                if (!S.push_cs_set[cblk] || memcmp(S.push_cs[cblk] + b->offset, b->data, b->size)) {
+                    memcpy(S.push_cs[cblk] + b->offset, b->data, b->size);
+                    S.push_cs_set[cblk] = 1;
+                    if (cblk == 0) memcpy(S.push[1] + b->offset, b->data, b->size);
                     g_bind_gen[5]++;
                 }
-                if (blk == 0) memcpy(S.push[1] + b->offset, b->data, b->size);
             } else {
-                const unsigned mask = b->block == 0 ? 0x1fu : (b->block <= 5 ? (1u << (b->block - 1u)) : 0x1fu);
-                for (int st = 0; st < 5; st++) {
-                    if (!(mask >> st & 1)) continue;
-                    if (memcmp(S.push_gfx[st] + b->offset, b->data, b->size)) {
-                        memcpy(S.push_gfx[st] + b->offset, b->data, b->size);
-                        g_bind_gen[st]++;
-                    }
+                const unsigned pblk = b->block < 6 ? b->block : 0;
+                if (memcmp(S.push_gfx[pblk] + b->offset, b->data, b->size)) {
+                    memcpy(S.push_gfx[pblk] + b->offset, b->data, b->size);
+                    if (pblk == 0) memcpy(S.push[0] + b->offset, b->data, b->size);
+                    for (int st = 0; st < 5; st++) g_bind_gen[st]++;
                 }
-                if (b->block == 0) memcpy(S.push[0] + b->offset, b->data, b->size);
             }
             break; }
-        case OP_DRAW_TEX: VKRED_ONCE(91, "DrawTexture not replayed yet"); break;
+        case OP_DRAW_TEX: g_oser++; VKRED_ONCE(91, "DrawTexture not replayed yet"); break;
         case OP_DLSS:
             if (h.size >= sizeof(op_hdr) + sizeof(p_dlss)) replay_dlss((const p_dlss *)a);
             else VKRED_ONCE(92, "OP_DLSS truncated parameters");
@@ -4519,8 +4799,8 @@ static void exec_ops(const uint8_t *p) {
         case OP_PATCH_SIZE: S.patch_n = ((const p_patch_size *)a)->n; break;
         case OP_DEPTH_BOUNDS: { const p_depth_bounds *b = (const p_depth_bounds *)a; S.db_on = b->on; S.db_lo = b->lo; S.db_hi = b->hi; break; }
         case OP_DRAW: {
-            if (g_rc_skip) { g_rc_n[6]++; g_rcd_drop_draw++; break; }
             g_oser++; g_occ_draws++;
+            if (g_rc_skip) { g_rc_n[6]++; g_rcd_drop_draw++; break; }
             p_draw t; const p_draw *d = draw_rec(a, h.size, &t);
             if (d->ind) {
                 vk_pool_id_args(d->ind, d->prim == DM_PRIM_MESH_TASKS ? 8 : 16, 0);
@@ -4531,8 +4811,8 @@ static void exec_ops(const uint8_t *p) {
             draw(d);
             break; }
         case OP_DRAW_IDX: {
-            if (g_rc_skip) { g_rc_n[6]++; g_rcd_drop_draw++; break; }
             g_oser++; g_occ_draws++;
+            if (g_rc_skip) { g_rc_n[6]++; g_rcd_drop_draw++; break; }
             p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t);
             if (d->ind) {
                 vk_pool_id_args(d->ind, 20, 0);
@@ -4543,10 +4823,10 @@ static void exec_ops(const uint8_t *p) {
             draw_idx(d);
             break; }
         case OP_MULTI_DRAW: {
+            g_oser++; g_occ_draws++;
             if (g_rc_skip) { g_rc_n[6]++; g_rcd_drop_draw++; break; }
             p_multi_draw m; memset(&m, 0, sizeof m); memcpy(&m, a, h.size - 8 < sizeof m ? h.size - 8 : sizeof m);
             if (m.max <= 0 || !m.ind) break;
-            g_oser++; g_occ_draws++;
             if (m.prim == DM_PRIM_MESH_TASKS) {
                 g_mdi_cnt = m.cnt; g_mdi_n = m.max; g_mdi_stride = m.stride > 0 ? (uint64_t)m.stride : 8;
                 p_draw d = {.prim = DM_PRIM_MESH_TASKS, .count = m.max, .instances = 1, .ind = m.ind, .mdi_cnt = m.cnt};
@@ -4593,7 +4873,7 @@ static void exec_ops(const uint8_t *p) {
         case OP_COPY_T2B: copy_b2t((const p_copy_b2t *)a, 0); break;
         case OP_COPY_T2T: copy_t2t((const p_copy_t2t *)a); break;
         case OP_CLEAR_TEX: clear_tex((const p_clear_tex *)a); break;
-        case OP_RENDER_COND: render_cond((const p_render_cond *)a); break;
+        case OP_RENDER_COND: render_cond((const p_render_cond *)a); if (g_rcg_cb) rcg_settle(); break;
         case OP_TF_BIND: { const p_tf_bind *b = (const p_tf_bind *)a; if (b->index >= 0 && b->index < 4) g_tf[b->index] = *b; break; }
         case OP_TF_STATE: if (!V.has_xfb) VKRED_ONCE(80, "transform feedback: the device has none, its draws write nothing"); tf_state((const p_tf_state *)a); break;
         case OP_VP_SWIZZLE: { const p_vp_swizzle *b = (const p_vp_swizzle *)a; if (b->first >= 0 && b->n > 0 && b->first + b->n <= 16) { memcpy(S.vp_sw[b->first], b->sw, 4 * (size_t)b->n); S.vpm_gen++; } break; }

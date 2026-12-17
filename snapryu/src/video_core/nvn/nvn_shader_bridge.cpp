@@ -437,7 +437,7 @@ struct PipelineRecord {
 
 std::mutex g_pipe_mutex;
 uint64_t g_records_graphics, g_records_compute;   // (under g_pipe_mutex) nvn_eden_pipeline_counts
-u32 DynOf(const Vulkan::FixedPipelineState& s);   // B4b, below
+u32 DynOf(const Vulkan::FixedPipelineState& s, bool is_mesh = false);   // B4b, below
 ankerl::unordered_dense::map<const void*, std::unique_ptr<PipelineRecord>> g_records;
 
 // Eden's stage index (vk_graphics_pipeline NUM_STAGES order) -> NVN stage
@@ -993,7 +993,7 @@ int nvn_eden_pipeline_get(nvn_eden_pipeline* p, nvn_eden_pipeline_info* info, in
     info->compute = r->compute ? 1 : 0;
     if (r->graphics) {
         const auto& infos = r->graphics->NvnStageInfos();
-        info->dyn = DynOf(r->graphics->NvnKey().state);
+        info->dyn = DynOf(r->graphics->NvnKey().state, r->graphics->IsMeshPipeline());
         if (const Vulkan::Device* const device = Vulkan::NvnBridge::GetDevice()) {   // MakePipeline's
             info->num_viewports = (std::min<u32>)(device->GetMaxViewports(), VideoCommon::Nvn::Maxwell::NumViewports);
             info->vertex_buffer_sizes = device->IsExtExtendedDynamicStateSupported();
@@ -1038,15 +1038,15 @@ const PipelineRecord* RecordOf(nvn_eden_pipeline* p) {
 }
 
 // vk_graphics_pipeline.cpp MakePipeline's dynamic state list, as NVN_ED_* bits
-u32 DynOf(const Vulkan::FixedPipelineState& s) {
+u32 DynOf(const Vulkan::FixedPipelineState& s, bool is_mesh) {
     u32 d = 0;
     if (s.extended_dynamic_state) {
         d |= NVN_ED_EDS1;
-        if (!s.dynamic_vertex_input) {
+        if (!s.dynamic_vertex_input && !is_mesh) {
             d |= NVN_ED_STRIDE;
         }
     }
-    if (s.dynamic_vertex_input) {
+    if (s.dynamic_vertex_input && !is_mesh) {
         d |= NVN_ED_VERTEX_INPUT;
     }
     if (s.extended_dynamic_state_2) {
@@ -1150,9 +1150,20 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
     }
 
     // RasterizerVulkan::UpdateDynamicStates, every group the pipeline has, nothing cached
-    const u32 dyn = DynOf(g.NvnKey().state);
-    const auto topology = static_cast<Maxwell::PrimitiveTopology>(d->primitive);
-    const VkPrimitiveTopology vk_topology = MaxwellToVK::PrimitiveTopology(*device, topology);
+    const bool is_mesh = g.IsMeshPipeline();
+    const u32 dyn = DynOf(g.NvnKey().state, is_mesh);
+    VkPrimitiveTopology vk_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    if (!is_mesh) {
+        const auto topology = d->primitive < 0x10
+                                  ? static_cast<Maxwell::PrimitiveTopology>(d->primitive)
+                                  : Maxwell::PrimitiveTopology::Triangles;
+        vk_topology = MaxwellToVK::PrimitiveTopology(*device, topology);
+        if (g.HasTessellationStages()) {
+            vk_topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        } else if (vk_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
+            vk_topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        }
+    }
     const auto pick = [](int32_t v, auto from_draw) { return v >= 0 ? static_cast<u32>(v) : static_cast<u32>(from_draw); };
     if (dyn & NVN_ED_EDS1) {
         const Maxwell::CullFace face = d->cull_face == 1   ? Maxwell::CullFace::Front
@@ -1179,16 +1190,20 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
         cmd.SetDepthTestEnableEXT(pick(o->depth_test, d->depth_test) != 0);
         cmd.SetDepthWriteEnableEXT(pick(o->depth_write, d->depth_write) != 0);
         cmd.SetStencilTestEnableEXT(pick(o->stencil_test, d->stencil_test) != 0);
-        cmd.SetPrimitiveTopologyEXT(vk_topology);
+        if (!is_mesh) {
+            cmd.SetPrimitiveTopologyEXT(vk_topology);
+        }
     }
     if (dyn & NVN_ED_EDS2) {
-        bool restart = d->primitive_restart != 0;
-        if (device->IsMoltenVK()) {
-            restart = true;
-        } else if (restart) {
-            restart = RestartSupported(*device, vk_topology);
+        if (!is_mesh) {
+            bool restart = d->primitive_restart != 0;
+            if (device->IsMoltenVK()) {
+                restart = true;
+            } else if (restart) {
+                restart = RestartSupported(*device, vk_topology);
+            }
+            cmd.SetPrimitiveRestartEnableEXT(pick(o->primitive_restart, restart) != 0);
         }
-        cmd.SetPrimitiveRestartEnableEXT(pick(o->primitive_restart, restart) != 0);
         cmd.SetRasterizerDiscardEnableEXT(pick(o->rasterizer_discard, d->rasterizer_discard) != 0);
         const u32 cls = POLYGON_OFFSET_CLASS[d->primitive < 15 ? d->primitive : 4];
         cmd.SetDepthBiasEnableEXT(pick(o->depth_bias_enable, (d->polygon_offset >> cls) & 1) != 0);
@@ -1269,8 +1284,13 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
             (std::min<size_t>)(Maxwell::NumVertexArrays, device->GetMaxVertexInputBindings()));
         const u32 max_attributes = static_cast<u32>(
             (std::min<size_t>)(Maxwell::NumVertexAttributes, device->GetMaxVertexInputAttributes()));
+        const auto& vs_info = r->graphics->NvnStageInfos()[0];
+        u32 used_bindings = 0;
         for (u32 a = 0; a < d->num_attribs && a < 16; ++a) {
             const auto& in = d->attrib[a];
+            if (!vs_info.loads.Generic(in.location)) {
+                continue;
+            }
             Maxwell::VertexAttribute::Size size;
             Maxwell::VertexAttribute::Type type;
             if (in.location >= max_attributes || in.stream >= max_bindings ||
@@ -1282,6 +1302,7 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
                 }
                 continue;   // a constant attribute (FillNvnRegs leaves it constant too)
             }
+            used_bindings |= 1u << in.stream;
             attributes.push_back({
                 .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
                 .pNext = nullptr,
@@ -1291,7 +1312,13 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
                 .offset = in.offset,
             });
         }
+        if (used_bindings == 0 && (dyn & NVN_ED_STRIDE) != 0 && max_bindings > 0) {
+            used_bindings = 1u;
+        }
         for (u32 b = 0; b < max_bindings; ++b) {
+            if (((used_bindings >> b) & 1u) == 0) {
+                continue;
+            }
             const bool have = b < d->num_streams && b < 16;
             const u32 divisor = have ? d->stream[b].divisor : 0;
             bindings.push_back({
@@ -1324,7 +1351,7 @@ void nvn_eden_cmd_vertex_buffers(void* cmdbuf, nvn_eden_pipeline* p, const nvn_e
         offs[i] = offsets[i];
         lens[i] = sizes && sizes[i] ? sizes[i] : VK_WHOLE_SIZE;
     }
-    const bool dyn_stride = (DynOf(r->graphics->NvnKey().state) & NVN_ED_STRIDE) != 0;
+    const bool dyn_stride = (DynOf(r->graphics->NvnKey().state, r->graphics->IsMeshPipeline()) & NVN_ED_STRIDE) != 0;
     if (dyn_stride) {
         std::array<VkDeviceSize, 32> strides;
         for (u32 i = 0; i < count; ++i) {

@@ -2364,9 +2364,12 @@ void EmitContext::DefineMesh(const IR::Program& program) {
     mesh_info = program.mesh;
     mesh_threads = program.workgroup_size[0];
     // The task's output region, which its mesh workgroups read as their input region. In the
-    // emulation it is plain workgroup memory, copied through the task payload buffer.
-    const spv::StorageClass payload_class{as_compute ? spv::StorageClass::Workgroup
-                                                     : spv::StorageClass::TaskPayloadWorkgroupEXT};
+    // emulation (and in Mesh-only pipelines without a Task stage) it is plain workgroup memory.
+    const bool payload_in_workgroup{as_compute ||
+                                    (stage == Stage::Mesh && !runtime_info.has_task_shader)};
+    const spv::StorageClass payload_class{payload_in_workgroup
+                                              ? spv::StorageClass::Workgroup
+                                              : spv::StorageClass::TaskPayloadWorkgroupEXT};
     const Id payload_type{TypeArray(U32[1], Const((std::max)(mesh_info.payload_words, 1U)))};
     mesh_payload = DefineVariable(*this, payload_type, std::nullopt, payload_class);
     Name(mesh_payload, "task_payload");

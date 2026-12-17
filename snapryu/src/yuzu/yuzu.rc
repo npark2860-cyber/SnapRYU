@@ -22,8 +22,8 @@ IDI_ICON1               ICON                    "../../dist/snapryu.ico"
 0                       RT_MANIFEST             "../../dist/yuzu.manifest"
 
 1 VERSIONINFO
- FILEVERSION 2,1,0,0
- PRODUCTVERSION 2,1,0,0
+ FILEVERSION 2,2,0,0
+ PRODUCTVERSION 2,2,0,0
  FILEOS 0x40004L
  FILETYPE 0x1L
 BEGIN
@@ -32,12 +32,12 @@ BEGIN
   BLOCK "040904b0"
   BEGIN
    VALUE "CompanyName", "SnapRYU contributors\0"
-   VALUE "FileDescription", "SnapRYU 2.1\0"
-   VALUE "FileVersion", "2.1.0.0\0"
+   VALUE "FileDescription", "SnapRYU 2.2\0"
+   VALUE "FileVersion", "2.2.0.0\0"
    VALUE "InternalName", "SnapRYU\0"
    VALUE "OriginalFilename", "SnapRYU.exe\0"
-   VALUE "ProductName", "SnapRYU 2.1\0"
-   VALUE "ProductVersion", "2.1.0.0\0"
+   VALUE "ProductName", "SnapRYU 2.2\0"
+   VALUE "ProductVersion", "2.2.0.0\0"
    VALUE "LegalCopyright", "SnapRYU, Eden and yuzu contributors; see licenses\0"
   END
  END

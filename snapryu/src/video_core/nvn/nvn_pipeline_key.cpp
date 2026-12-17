@@ -508,9 +508,13 @@ void FillNvnGraphicsKey(FixedPipelineState& s, const Maxwell& regs,
     s.tessellation_clockwise.Assign(regs.tessellation.params.output_primitives.Value() ==
                                     Maxwell::Tessellation::OutputPrimitives::Triangles_CW);
     s.patch_control_points_minus_one.Assign(regs.patch_vertices - 1);
+    const auto safe_topology =
+        static_cast<size_t>(topology_) < TOPOLOGY_CLASS_REPRESENTATIVE_LUT.size()
+            ? topology_
+            : Maxwell::PrimitiveTopology::Triangles;
     const bool collapse = features.has_extended_dynamic_state && features.has_extended_dynamic_state_2;
-    s.topology.Assign(collapse ? TOPOLOGY_CLASS_REPRESENTATIVE_LUT[static_cast<size_t>(topology_)]
-                               : topology_);
+    s.topology.Assign(collapse ? TOPOLOGY_CLASS_REPRESENTATIVE_LUT[static_cast<size_t>(safe_topology)]
+                               : safe_topology);
     s.msaa_mode.Assign(regs.anti_alias_samples_mode);
     s.attachment0_dual_source_blend.Assign(Attachment0DualSource(regs) ? 1 : 0);
 
@@ -592,7 +596,7 @@ void FillNvnGraphicsKey(FixedPipelineState& s, const Maxwell& regs,
                                [](const auto& a) { return static_cast<u16>(a.stride.Value()); });
     }
     if (!s.extended_dynamic_state_2_logic_op) {
-        s.dynamic_state.Refresh2(regs, topology_, s.extended_dynamic_state_2);
+        s.dynamic_state.Refresh2(regs, safe_topology, s.extended_dynamic_state_2);
     }
     if (!s.extended_dynamic_state_3_blend) {
         for (size_t i = 0; i < s.attachments.size(); ++i) {
