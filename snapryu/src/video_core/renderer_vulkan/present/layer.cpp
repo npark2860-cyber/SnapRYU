@@ -59,7 +59,7 @@ VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
 
 } // Anonymous namespace
 
-Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler& scheduler_, Tegra::MaxwellDeviceMemoryManager& device_memory_, size_t image_count_, VkExtent2D output_size, VkDescriptorSetLayout layout, const PresentFilters& filters_, std::shared_ptr<Fsr4Npu>& fsr4_state_)
+Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler& scheduler_, Tegra::MaxwellDeviceMemoryManager& device_memory_, size_t image_count_, VkExtent2D output_size, VkDescriptorSetLayout layout, const PresentFilters& filters_, std::shared_ptr<Fsr4Npu>& fsr4_state_, std::shared_ptr<QuickSrNpu>& quicksr_state_)
     : memory_allocator(memory_allocator_)
     , scheduler(scheduler_)
     , device_memory(device_memory_)
@@ -68,13 +68,14 @@ Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler
 {
     CreateDescriptorPool(device);
     CreateDescriptorSets(device, layout);
-    if (filters.get_scaling_filter() == Settings::ScalingFilter::Fsr) {
+    const auto filter = filters.get_scaling_filter();
+    if (filter == Settings::ScalingFilter::Fsr) {
         sr_filter.emplace<FSR>(device, memory_allocator, image_count, output_size);
-    } else if (filters.get_scaling_filter() == Settings::ScalingFilter::Sgsr) {
+    } else if (filter == Settings::ScalingFilter::Sgsr) {
         sr_filter.emplace<SGSR>(device, memory_allocator, image_count, output_size, false);
-    } else if (filters.get_scaling_filter() == Settings::ScalingFilter::SgsrEdge) {
+    } else if (filter == Settings::ScalingFilter::SgsrEdge) {
         sr_filter.emplace<SGSR>(device, memory_allocator, image_count, output_size, true);
-    } else if (filters.get_scaling_filter() == Settings::ScalingFilter::Fsr4Npu && image_count_ > 1) {
+    } else if (filter == Settings::ScalingFilter::Fsr4Npu && image_count_ > 1) {
         // Only the swapchain blit runs FSR4. The applet capture layer (RenderAppletCaptureLayer, every
         // frame) and screenshots blit with one image: there FSR4 made a second NPU instance whose
         // sync wait and HTP session ran beside the visible one each frame (two "FSR4 NPU mode" lines).
@@ -93,6 +94,22 @@ Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler
         // bak116: the FSR1 that takes the frames FSR4 cannot improve when fsr4_fallback_fsr1 is on (read each frame,
         // ConfigureDraw); made with FSR4 so the setting can be switched while running
         fsr4_fallback.emplace(device, memory_allocator, image_count, output_size);
+    } else if ((filter == Settings::ScalingFilter::NpuQuickSrSharp ||
+                filter == Settings::ScalingFilter::NpuQuickSrQuality) &&
+               image_count_ > 1) {
+        quicksr_state = &quicksr_state_;
+        const auto preset = filter == Settings::ScalingFilter::NpuQuickSrQuality
+                                ? QuickSrDetail::Preset::Quality
+                                : QuickSrDetail::Preset::Sharp;
+        if (!quicksr_state_ || !quicksr_state_->CanServe(image_count, output_size, preset)) {
+            if (quicksr_state_) {
+                scheduler.Finish();
+                device.GetLogical().WaitIdle();
+                quicksr_state_.reset();
+            }
+            quicksr_state_ = std::make_shared<QuickSrNpu>(device, memory_allocator, image_count,
+                                                          output_size, preset);
+        }
     }
 }
 
@@ -195,6 +212,13 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
                 source_image_view = fsr4->Draw(device, scheduler, image_index, source_image,
                                                source_image_view, render_extent, crop_rect);
             }
+            crop_rect = {0, 0, 1, 1};
+        }
+    } else if (quicksr_state && *quicksr_state && fsr4_allowed) {
+        if (!QuickSrNpu::WasActiveInGamePassRecently()) {
+            source_image_view = (*quicksr_state)
+                                    ->Draw(device, scheduler, image_index, source_image,
+                                           source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};
         }
     }

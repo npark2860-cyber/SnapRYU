@@ -3522,6 +3522,82 @@ void vk_cmd_split(void) {
     gpupart_begin(s);   // gpupart
     g_st_split_ns += core_tick_ns() - sp_t0; g_st_split_n++;
 }   // outside a submission nothing may be recorded (present, a pool finalized between frames)
+// Split the current command buffer, submit all work recorded so far with a fence, wait for GPU completion,
+// and begin a fresh command buffer. Used by in-frame synchronous Hexagon NPU upscaling (QuickSR NDSR/DLSS).
+int vk_cmd_split_wait(void) {
+    vksub_t *s = cur();
+    if (!s || s->nmain_used == MAIN_CBS || s->nup_used == MAIN_CBS || s->cb_err) return 0;
+    const uint64_t sp_t0 = core_tick_ns();
+    if (g_occ2 >= 2) occ2_opp(O2R_PART);
+    pool_sync_host_barrier(s, s->main, 0);
+    gpupart_end(s);
+    if (vk_f0_result(vkEndCommandBuffer(s->main), "vkEndCommandBuffer(part-wait-main)", s->nmain_used) < 0) {
+        s->cb_err = 1;
+        return 0;
+    }
+    { void vk_rpt_flush(void); vk_rpt_flush(); }
+    pool_sync_pending(0, UINT64_MAX);
+    VkCommandBuffer cbs[2]; uint32_t n = 0;
+    if (s->up_used) {
+        vk_img_barrier_all(s->up);
+        if (vk_f0_result(vkEndCommandBuffer(s->up), "vkEndCommandBuffer(part-wait-upload)", s->nmain_used) < 0) {
+            s->cb_err = 1;
+            return 0;
+        }
+        cbs[n++] = s->up;
+    }
+    cbs[n++] = s->main;
+
+    VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
+    VkFence fence = VK_NULL_HANDLE;
+    if (vkCreateFence(V.dev, &fci, NULL, &fence) != VK_SUCCESS) return 0;
+
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, n, cbs, 0, NULL};
+    uint64_t s61t = now_ns();
+    uint64_t q0 = g_ss_on > 0 ? now_ns() : 0; vk_queue_lock(); uint64_t q1 = g_ss_on > 0 ? now_ns() : 0;
+    VkResult r = vkQueueSubmit(V.q, 1, &si, fence); vk_queue_unlock();
+    vk_f0_result(r, "vkQueueSubmit(part-wait)", s->nmain_used);
+#if defined(DM_SNAPRYU)
+    nvnc_accept(s->content_sub, s->nmain_used, s->nmain_used, r);
+#endif
+    g_s61_sent++; g_s61_sub_ns += now_ns() - s61t;
+    if (g_ss_on > 0) { g_ss_part_n++; g_ss_part_lock += q1 - q0; g_ss_part_sub += now_ns() - q1; }
+    if (r != VK_SUCCESS) {
+        vkDestroyFence(V.dev, fence, NULL);
+        die("[vk] vkQueueSubmit (part-wait): %d (device lost?)", r);
+    }
+    VkResult wr = vkWaitForFences(V.dev, 1, &fence, VK_TRUE, 2000000000ULL);
+    vkDestroyFence(V.dev, fence, NULL);
+    nvf0_accepted(&s->f0, s->nmain_used, 1);
+    s->nmain_sent = s->nmain_used;
+    if (s->up_used) {
+        if (s->nup_used == s->nup_alloc) {
+            VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            VKCHK(vkAllocateCommandBuffers(V.dev, &ai, &s->ups[s->nup_alloc]));
+            s->nup_alloc++;
+        }
+        s->up = s->ups[s->nup_used++];
+        s->up_used = 0;
+    }
+    if (s->nmain_used == s->nmain_alloc) {
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        VKCHK(vkAllocateCommandBuffers(V.dev, &ai, &s->mains[s->nmain_alloc]));
+        s->nmain_alloc++;
+    }
+    s->main = s->mains[s->nmain_used++];
+    g_main_cb = s->main;
+#if defined(DM_SNAPRYU)
+    nvnc_part((unsigned)s->nmain_used);
+#endif
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VKCHK(nvn2_begin(s->main, &bi, "vkBeginCommandBuffer (main-wait)"));
+    g_cmd_gen++;
+    g_main_dirty = 0;
+    gpupart_begin(s);
+    g_st_split_ns += core_tick_ns() - sp_t0;
+    g_st_split_n++;
+    return wr == VK_SUCCESS ? 1 : 0;
+}
 VkCommandBuffer vk_cmd(void) { VkCommandBuffer cb = cur()->main; g_main_dirty = 1; return cb; }
 VkCommandBuffer vk_cmd_peek(void) { return cur()->main; }
 int vk_main_dirty(void) { return g_main_dirty; }

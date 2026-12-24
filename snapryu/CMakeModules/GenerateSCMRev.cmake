@@ -58,7 +58,7 @@ set(CXX_COMPILER "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 
 # This downstream product must never update itself with upstream Eden binaries.
 set(REPO_NAME "SnapRYU")
-set(BUILD_VERSION "2.2")
+set(BUILD_VERSION "2.3")
 set(BUILD_ID "windows-arm64-go2-ui2")
 set(GIT_REFSPEC "v${BUILD_VERSION}")
 set(GIT_DESC "${REPO_NAME}-${BUILD_VERSION}")

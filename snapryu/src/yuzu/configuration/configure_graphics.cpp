@@ -325,25 +325,33 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         };
         auto* filter_widget =
             static_cast<ConfigurationShared::Widget*>(find(Settings::values.scaling_filter.Id()));
-        const std::array<QWidget*, 4> fsr4_rows{find(Settings::values.fsr4_quality.Id()),
-                                                find(Settings::values.fsr4_use_npu.Id()),
-                                                find(Settings::values.fsr4_npu_perf.Id()),
-                                                find(Settings::values.fsr4_fallback_fsr1.Id())};   // bak116
+        const std::array<QWidget*, 3> fsr4_only_rows{find(Settings::values.fsr4_quality.Id()),
+                                                     find(Settings::values.fsr4_use_npu.Id()),
+                                                     find(Settings::values.fsr4_fallback_fsr1.Id())};
+        QWidget* const npu_perf_row = find(Settings::values.fsr4_npu_perf.Id());
         if (filter_widget != nullptr && filter_widget->combobox != nullptr) {
             QComboBox* const combo = filter_widget->combobox;
             const u32 enum_index = Settings::EnumMetadata<Settings::ScalingFilter>::Index();
-            auto update = [this, combo, fsr4_rows, enum_index]() {
+            auto update = [this, combo, fsr4_only_rows, npu_perf_row, enum_index]() {
                 bool fsr4 = false;
+                bool any_npu = false;
                 const int i = combo->currentIndex();
                 const auto it = combobox_translations.find(enum_index);
                 if (it != combobox_translations.end() && i >= 0 &&
                     static_cast<size_t>(i) < it->second.size()) {
-                    fsr4 = it->second[i].first == static_cast<u32>(Settings::ScalingFilter::Fsr4Npu);
+                    const u32 val = it->second[i].first;
+                    fsr4 = val == static_cast<u32>(Settings::ScalingFilter::Fsr4Npu);
+                    any_npu = fsr4 ||
+                              val == static_cast<u32>(Settings::ScalingFilter::NpuQuickSrSharp) ||
+                              val == static_cast<u32>(Settings::ScalingFilter::NpuQuickSrQuality);
                 }
-                for (QWidget* row : fsr4_rows) {
+                for (QWidget* row : fsr4_only_rows) {
                     if (row != nullptr) {
                         row->setVisible(fsr4);
                     }
+                }
+                if (npu_perf_row != nullptr) {
+                    npu_perf_row->setVisible(any_npu);
                 }
             };
             connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,

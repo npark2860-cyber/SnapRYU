@@ -106,6 +106,8 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_totk_mv.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_mv.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_fsr4_img_down.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_npu_quicksr_pack.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_npu_quicksr_present.frag
 )
 
 if (HAIKUOS)

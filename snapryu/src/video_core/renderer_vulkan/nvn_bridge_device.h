@@ -42,6 +42,8 @@ void SetProgramId(u64 program_id);
 /// Runs PC Hexagon NPU FSR4 for Switch 2 OP_DLSS when enabled; returns 1 if recorded into params.cmdbuf, 0 otherwise.
 int RunFsr4Dlss(const nvn_eden_dlss_params& params);
 int RunFsr4Totk(nvn_eden_fsr4_ext& params);   // bak116: TotK's in-frame FSR4 (Fsr4Npu::RecordExternalImages)
+/// Runs PC Hexagon NPU QuickSRNet for Switch 2 NDSR / OP_DLSS (stage 0: query active, 1: pack, 2: NPU + present).
+int RunQuickSrNdsr(const nvn_eden_dlss_params* params, int stage);
 
 } // namespace NvnBridge
 } // namespace Vulkan

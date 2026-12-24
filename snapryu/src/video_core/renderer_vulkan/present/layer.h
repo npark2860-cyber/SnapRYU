@@ -14,6 +14,7 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
 #include "video_core/renderer_vulkan/present/fsr4_npu.h"
+#include "video_core/renderer_vulkan/present/quicksr_npu.h"
 #include "video_core/renderer_vulkan/present/sgsr.h"
 #include "video_core/renderer_vulkan/present/fxaa.h"
 #include "video_core/renderer_vulkan/present/smaa.h"
@@ -50,7 +51,8 @@ public:
     explicit Layer(const Device& device, MemoryAllocator& memory_allocator, Scheduler& scheduler,
                    Tegra::MaxwellDeviceMemoryManager& device_memory, size_t image_count,
                    VkExtent2D output_size, VkDescriptorSetLayout layout,
-                   const PresentFilters& filters, std::shared_ptr<Fsr4Npu>& fsr4_state);
+                   const PresentFilters& filters, std::shared_ptr<Fsr4Npu>& fsr4_state,
+                   std::shared_ptr<QuickSrNpu>& quicksr_state);
     ~Layer();
 
     void ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
@@ -102,8 +104,9 @@ private:
     Settings::AntiAliasing anti_alias_setting{};
     std::variant<std::monostate, FXAA, SMAA> anti_alias{};
     std::variant<std::monostate, SGSR, FSR> sr_filter{};
-    // FSR4: the owning BlitScreen's single state (null when this layer does not run FSR4).
+    // FSR4 / QuickSR NPU: the owning BlitScreen's single state (null when this layer does not run it).
     std::shared_ptr<Fsr4Npu>* fsr4_state{};
+    std::shared_ptr<QuickSrNpu>* quicksr_state{};
     bool fsr4_allowed{true};
     // bak115: FSR1 for frames whose source is larger than FSR4's model input (FSR4 would have to shrink it first)
     std::optional<FSR> fsr4_fallback{};

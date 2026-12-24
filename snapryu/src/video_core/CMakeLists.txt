@@ -149,9 +149,14 @@ add_library(video_core STATIC
     renderer_vulkan/present/fsr.h
     renderer_vulkan/present/fsr4_npu.cpp
     renderer_vulkan/present/fsr4_npu.h
+    renderer_vulkan/present/quicksr_npu.cpp
+    renderer_vulkan/present/quicksr_npu.h
     renderer_vulkan/totk_fsr4.cpp
     renderer_vulkan/totk_fsr4.h
     renderer_vulkan/totk_probe.h
+    frame_gen/npu/winml_qnn_runtime.h
+    frame_gen/npu/quicksr_graph_cache.h
+    frame_gen/npu/quicksr_npu_runtime.h
     frame_gen/npu/fsr4_npu_runtime.h
     renderer_vulkan/present/fxaa.cpp
     renderer_vulkan/present/fxaa.h

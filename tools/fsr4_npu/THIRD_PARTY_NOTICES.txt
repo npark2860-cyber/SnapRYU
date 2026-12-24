@@ -11,5 +11,17 @@ Third-Party Notices for SnapRYU PC FSR4 NPU Integration
    Copyright (c) 2017-2024 Advanced Micro Devices, Inc.
    Licensed under the MIT License.
 
+3. npu-game-upscaler / npu-play (https://github.com/AKMessi/npu-game-upscaler)
+   Copyright (c) 2026 AKMessi
+   Licensed under the MIT License.
+   Used as reference for Windows ML Qualcomm QNN EP zero-setup discovery, 5-tier HTP tuning/fallback,
+   C++20 ONNX dynamic resolution specialization, and packed RGB8/SSAA/RCAS/dither shader techniques,
+   adapted natively to SnapRYU's Vulkan 1.3 & Switch 2 NDSR/DLSS pipeline.
+
+4. Qualcomm AIMET Model Zoo — QuickSRNet Small & Medium INT8
+   (quicksrnet-small-rgb-x2-int8.onnx, quicksrnet-medium-rgb-x2-int8.onnx)
+   Copyright (c) Qualcomm Technologies, Inc.
+   Licensed under the BSD-3-Clause License.
+
 No proprietary AMD FSR4 neural weights, NVIDIA NGX binaries, or Qualcomm QAIRT SDK binaries
 are distributed in this repository.

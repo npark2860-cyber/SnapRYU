@@ -87,6 +87,7 @@ private:
     // Layer, so rebuilding the layers (resize, swapchain image count, layer count) keeps it, and
     // every layer draws through the same object. Declared before layers: destroyed after them.
     std::shared_ptr<Fsr4Npu> fsr4_state{};
+    std::shared_ptr<QuickSrNpu> quicksr_state{};
     std::list<Layer> layers{};
 };
 

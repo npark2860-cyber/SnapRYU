@@ -3467,6 +3467,83 @@ static int ndsr_key_slot(uint64_t key) {
     if (n < NDSR_LOG_SLOTS) { keys[n] = key; return n++; }
     return NDSR_LOG_SLOTS - 1;
 }
+static int quicksr_ndsr_run(const tex_t *in, const tex_t *out, const uint32_t rect[8], int square_out) {
+    if (!nvn_eden_quicksr_ndsr(NULL, 0)) return 0;
+    int vk_cmd_parts_left(void);
+    int vk_cmd_split_wait(void);
+    if (vk_cmd_parts_left() <= 1) return 0;
+
+    vk_end_pass();
+    vkimg_t *si = NULL, *di = vk_tex(out);
+    VkImageView sv = vk_tex_view(in, NULL, 1, 0, 0, &si);
+    VkFormatProperties dp = {0};
+    if (di) vkGetPhysicalDeviceFormatProperties(V.pd, di->fmt, &dp);
+    const vkfmt_t *sf = in ? vk_fmt(in->d.format) : NULL, *df = out ? vk_fmt(out->d.format) : NULL;
+    if (!sv || !si || !di || si == di || si->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        di->aspect != VK_IMAGE_ASPECT_COLOR_BIT || (sf && sf->is_int) || (df && df->is_int) ||
+        !(di->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !(dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || di->samples > 1) {
+        return 0;
+    }
+
+    VkImageView dv = VK_NULL_HANDLE;
+    if (V.has_dynrender && (di->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        vkimg_t *att = NULL;
+        VkImageView av = vk_tex_view(out, NULL, 0xff, 0, VK_VIEW_ATTACHMENT, &att);
+        if (av && att == di) dv = av;
+    }
+
+    vk_tex_own(di);
+    VkCommandBuffer cb = vk_cmd();
+    vk_tex_prepare(cb, si);
+    vk_tex_prepare(cb, di);
+    vk_img_barrier_all(cb);
+
+    nvn_eden_dlss_params p;
+    memset(&p, 0, sizeof p);
+    p.cmdbuf = cb;
+    p.color_image = si->img;
+    p.color_view = sv;
+    p.color_w = si->w;
+    p.color_h = si->h;
+    p.out_image = di->img;
+    p.out_view = dv;
+    p.out_vk_format = (int32_t)di->fmt;
+    p.out_w = di->w;
+    p.out_h = di->h;
+    p.mv_base[0] = (int32_t)si->fmt;
+    memcpy(p.rect, rect, sizeof p.rect);
+    p.reset = square_out ? 2u : 0u;
+
+    if (!nvn_eden_quicksr_ndsr(&p, 1)) {
+        return 0;
+    }
+    if (!vk_cmd_split_wait()) {
+        return 0;
+    }
+    cb = vk_cmd();
+    p.cmdbuf = cb;
+    if (!nvn_eden_quicksr_ndsr(&p, 2)) {
+        return 0;
+    }
+    vk_tex_gpu_mark(out);
+    vk_tex_content_changed(di);
+    di->gpu_w = 1;
+    g_cmd_gen++;
+    S.bound_pipe = VK_NULL_HANDLE;
+    vk_img_barrier_all(cb);
+
+    static int qlog = 0;
+    if (qlog < 4) {
+        qlog++;
+        VKLOG("QuickSR NPU replaced NDSR/DLSS pass: %ux%u (fmt %d) -> %ux%u (fmt %d, %s)",
+              rect[2] - rect[0] + 1, rect[3] - rect[1] + 1, (int)si->fmt,
+              rect[6] - rect[4] + 1, rect[7] - rect[5] + 1, (int)di->fmt,
+              dv ? "direct HDR/SDR attachment" : "offscreen+blit");
+    }
+    return 1;
+}
+
 static int ndsr_blit(const vkshader_t *cs) {
     static int mode = -1, sw_hmma = -1;
     if (mode < 0) { const char *e = getenv("DM_VK_NDSR"); mode = e ? atoi(e) : 0; }
@@ -3591,7 +3668,18 @@ static int ndsr_blit(const vkshader_t *cs) {
     const int pd_take = g_pd_state == 1 && g_pd_stream && !(g_pd_every > 1 && g_pd_tick % g_pd_every) && g_pd_ndsr_tick != g_pd_tick;
     if (pd_take) { g_pd_ndsr_tick = g_pd_tick; pd_capture_img(vk_tex(in), 1); }
     if (mode == 2) { p_clear_tex k; memset(&k, 0, sizeof k); k.tex = out; k.c.f[1] = 1; k.c.f[3] = 1; k.r = (NVNcopyRegion){0, 0, 0, (int)out->d.width, (int)out->d.height, 1}; k.mask = 0xf; clear_tex(&k); return 1; }
-    if (mode != 3 && (upscaling || mode == 4) && gsr_run(in, out, rect)) { if (pd_take) pd_capture_img(vk_tex(out), 2); return 1; }
+    if (mode != 3 && (upscaling || mode == 4)) {
+        int oot_sq = 0;
+#if defined(DM_SNAPRYU)
+        {
+            const vkfmt_t *sf = in ? vk_fmt(in->d.format) : NULL, *df = out ? vk_fmt(out->d.format) : NULL;
+            oot_sq = (nvnh_opt(NVNH_OPT_OOT_UPSCALE_STANDIN) && sf && sf->vk == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+                      df && df->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32) ? 1 : 0;
+        }
+#endif
+        if (quicksr_ndsr_run(in, out, rect, oot_sq)) { if (pd_take) pd_capture_img(vk_tex(out), 2); return 1; }
+        if (gsr_run(in, out, rect)) { if (pd_take) pd_capture_img(vk_tex(out), 2); return 1; }
+    }
     p_copy_t2t c; memset(&c, 0, sizeof c); c.src = in; c.dst = out; c.flags = 1;
     c.sr = (NVNcopyRegion){(int)rect[0], (int)rect[1], 0, (int)src_w, (int)src_h, 1};
     c.dr = (NVNcopyRegion){(int)rect[4], (int)rect[5], 0, (int)dst_w, (int)dst_h, 1};
@@ -3697,8 +3785,11 @@ static void replay_dlss(const p_dlss *record) {
         (uint32_t)dx, (uint32_t)dy, (uint32_t)(dx + ow - 1), (uint32_t)(dy + oh - 1)
     };
     const int upscaling = ow > iw || oh > ih;
-    int used_fsr4 = 0, used_gsr = 0;
+    int used_quicksr = 0, used_fsr4 = 0, used_gsr = 0;
     if ((mode == 1 || mode == 2) && upscaling && in->mem != out->mem &&
+        quicksr_ndsr_run(in, out, rect, 0)) {
+        used_quicksr = 1;
+    } else if ((mode == 1 || mode == 2) && upscaling && in->mem != out->mem &&
         fsr4_dlss_run(record, in, out, rect, mode == 2 ? 1 : 0)) {
         used_fsr4 = 1;
     } else if (mode != 3 && (upscaling || mode == 4) && in->mem != out->mem && gsr_run(in, out, rect)) {
@@ -3715,7 +3806,7 @@ static void replay_dlss(const p_dlss *record) {
     if (n <= 4 || (dm_perf_log_on() && n % 600 == 0)) {
         VKLOG("OP_DLSS #%llu: %dx%d -> %dx%d via %s (present %llu)",
               (unsigned long long)n, iw, ih, ow, oh,
-              used_fsr4 ? "FSR4-Hexagon-NPU" : used_gsr ? "GSR1" : (ow == iw && oh == ih ? "copy" : "bilinear-blit"),
+              used_quicksr ? "QuickSR-Hexagon-NPU" : used_fsr4 ? "FSR4-Hexagon-NPU" : used_gsr ? "GSR1" : (ow == iw && oh == ih ? "copy" : "bilinear-blit"),
               (unsigned long long)g_tex_frame);
     }
 }

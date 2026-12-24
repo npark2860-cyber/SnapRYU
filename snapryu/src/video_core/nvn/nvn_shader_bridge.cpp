@@ -1445,6 +1445,10 @@ int nvn_eden_fsr4_dlss(const nvn_eden_dlss_params* params) {
     return params ? Vulkan::NvnBridge::RunFsr4Dlss(*params) : 0;
 }
 
+int nvn_eden_quicksr_ndsr(const nvn_eden_dlss_params* params, int stage) {
+    return Vulkan::NvnBridge::RunQuickSrNdsr(params, stage);
+}
+
 int nvn_eden_fsr4_totk(nvn_eden_fsr4_ext* params) {   // bak116
     return params ? Vulkan::NvnBridge::RunFsr4Totk(*params) : 0;
 }

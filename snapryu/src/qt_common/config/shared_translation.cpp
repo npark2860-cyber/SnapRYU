@@ -550,6 +550,8 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(ScalingFilter, Sgsr, tr("Snapdragon Game Super Resolution")),
                               PAIR(ScalingFilter, SgsrEdge, tr("Snapdragon Game Super Resolution EdgeDir")),
                               PAIR(ScalingFilter, Fsr4Npu, tr("AMD FSR 4 (Snapdragon Hexagon NPU)")),
+                              PAIR(ScalingFilter, NpuQuickSrSharp, tr("QuickSR NPU - Sharp (Hexagon NPU)")),
+                              PAIR(ScalingFilter, NpuQuickSrQuality, tr("QuickSR NPU - Quality (Hexagon NPU)")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::AntiAliasing>::Index(),
                           {

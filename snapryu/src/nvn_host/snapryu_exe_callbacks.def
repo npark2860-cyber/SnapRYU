@@ -11,6 +11,7 @@ EXPORTS
     nvn_eden_eval_handle
     nvn_eden_fsr4_dlss
     nvn_eden_fsr4_totk
+    nvn_eden_quicksr_ndsr
     nvn_eden_graphics_pipeline
     nvn_eden_has_coopmat
     nvn_eden_lsfg_on

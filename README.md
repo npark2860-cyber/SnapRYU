@@ -1,12 +1,23 @@
-# SnapRYU 2.2
+# SnapRYU 2.3
 
-SnapRYU is a fork of the [Eden](https://git.eden-emu.dev/eden-emu/eden) Nintendo Switch emulator, built for **Windows on ARM (ARM64) PCs** with native ARM64 execution (**NCE**), physically separated **Switch 1 (`NVN1`) / Switch 2 (`NVN2`) modular NVN host backends**, an optional bundled **Turnip** Vulkan driver for Adreno X1-85, **LSFG ARM64** frame generation, optional **PC AMD FSR 4 (Snapdragon Hexagon NPU)** upscaling, and **Go mode** streaming for Android phones and tablets.
+SnapRYU is a fork of the [Eden](https://git.eden-emu.dev/eden-emu/eden) Nintendo Switch emulator, built for **Windows on ARM (ARM64) PCs** with native ARM64 execution (**NCE**), physically separated **Switch 1 (`NVN1`) / Switch 2 (`NVN2`) modular NVN host backends**, an optional bundled **Turnip** Vulkan driver for Adreno X1-85, **LSFG ARM64** frame generation, **zero-setup Windows ML Qualcomm Hexagon NPU** upscaling (**QuickSR Sharp / Quality** with in-frame Switch 2 **NDSR / DLSS** direct HDR hook, plus optional **AMD FSR 4 NPU**), and **Go mode** streaming for Android phones and tablets.
 
 SnapRYU targets Windows on ARM64 PCs. It has been tested only on Snapdragon X / Adreno X1-85 PCs; other GPUs and drivers have not been verified.
 
-> SnapRYU does not include games, keys, firmware, `Lossless.dll`, AMD FSR 4 weights, or Qualcomm QNN runtime binaries.
+> SnapRYU does not include games, keys, firmware, `Lossless.dll`, AMD FSR 4 weights, or Qualcomm QNN/ORT runtime DLLs (Windows 11 built-in Windows ML QNN EP is auto-discovered at runtime).
 
-## What's new in SnapRYU 2.2
+## What's new in SnapRYU 2.3
+
+- **Zero-setup Windows ML Qualcomm QNN EP auto-discovery:** Automatically discovers and loads Windows 11's system `Microsoft.WindowsAppRuntime.2` + `WinML.Qualcomm.QNN.EP*` packages via ONNX Runtime C API v22+ plugin EP registration (zero manual 245 MB `npu/runtime/` DLL bundle required). Includes ORT thread-pool spin suppression (`allow_spinning=0`, `force_spinning_stop=1`), `rpc_control_latency=10`, `qnn_context_priority=high`, and a 5-tier progressive HTP fallback — upgrading both **QuickSR NPU** and existing **FSR 4 NPU**.
+- **Built-in Vulkan In-Process `QuickSRNet` NPU 2× Upscaler (`QuickSR Sharp` & `QuickSR Quality`):**
+  - Bundled BSD-3-Clause Qualcomm AIMET INT8 models (`quicksrnet-small-rgb-x2-int8.onnx` 27 KB, `quicksrnet-medium-rgb-x2-int8.onnx` 58 KB under `npu/models/`).
+  - Pure C++20 ONNX Protobuf dynamic resolution specialization (zero Python dependency), persistent SHA-256 QNN context cache (`cache/npu_qnn/`), strict 1-frame Chrome Trace proof verifying **100% `QNNExecutionProvider`** (zero CPU fallback), 3-slot pre-bound ORT `IoBinding` ring directly over Vulkan UMA buffers (zero CPU `memcpy`), 2D coalesced GPU pack compute shader, and branchless packed RGB8 + ratio-adaptive SSAA + AMD RCAS + triangular dither present shader.
+  - Measured on Snapdragon X Elite (Hexagon HTP v73): **1.51 ms** (`Sharp`) / **2.17 ms** (`Quality`) at `960×540 → 1920×1080`, **2.61 ms** (`Sharp`) / **3.45 ms** (`Quality`) at `1280×720 → 2560×1440`, and **4.06 ms** (`Sharp`) / **6.08 ms** (`Quality`) at `1600×900 → 3200×1800`.
+- **Switch 2 In-Frame NDSR & `OP_DLSS` Direct HDR Hook (`Donkey Kong Bananza`, `Ocarina of Time`, etc.):**
+  - Hooks `QuickSR Sharp / Quality (NPU)` directly into `ndsr_blit()` and `replay_dlss()` inside `snapryu_nvn_sw2.dll` (`vk_cmd_split_wait()` same-frame sync, zero HUD-vs-world lag), replacing Adreno GPU `GSR1` before native-resolution HUD/UI compositing and automatically bypassing redundant `BlitScreen` upscaling.
+  - Uses analytic reversible linear HDR tone compression (`sqrt(c/(c+1))` ↔ `y²/(1-y²)`) with direct dynamic rendering (`vkCmdBeginRendering`) into `VK_FORMAT_B10G11R11_UFLOAT_PACK32` HDR attachments on Turnip — verified on *Donkey Kong Bananza* (`1280×720` / dynamic `960×540 → 1920×1080`, 0.2% luminance parity with GSR1, 1.51 ms Sharp / 2.17 ms Quality).
+
+## Previous highlights in SnapRYU 2.2
 
 - **The Legend of Zelda: Ocarina of Time (Switch 2 Edition) AV1 video decoding:** Statically links `libdav1d` into `SnapRYU.exe` (zero extra DLL dependencies) and integrates AV1 decoding in `nx2_video_decoder` so opening and in-game AV1 cutscenes play cleanly into live 3D gameplay.
 - **Adreno Wave64 / Wave128 subgroup lighting fix:** Initializes `Shader::Profile::max_subgroup_size` from the device's actual maximum subgroup size (`Device::GetMaxSubgroupSize()`, 128 on Adreno X1-85 Turnip) and fixes `BroadcastLane` in the SPIR-V warp backend to use `HostThreadId`, resolving black-crushed indoor global illumination and tone-mapping shaders in *Ocarina of Time* (36 affected shaders).
@@ -42,15 +53,16 @@ From the GitHub Releases page:
 
 | File | Description |
 |---|---|
-| [SnapRYU-2.2-Windows-ARM64.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.2/SnapRYU-2.2-Windows-ARM64.zip) | SnapRYU 2.2 Windows ARM64 binary package (zero VC++ runtime imports) |
-| [SnapRYU-2.2-source.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.2/SnapRYU-2.2-source.zip) | GPL source archive (`snapryu/`, `modules/`, `go-host/`, `native-lsfg/`, `turnip-patches/`, `tools/`, `docs/`) |
+| [SnapRYU-2.3-Windows-ARM64.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.3/SnapRYU-2.3-Windows-ARM64.zip) | SnapRYU 2.3 Windows ARM64 binary package (zero VC++ runtime imports, includes 85 KB BSD-3-Clause QuickSRNet INT8 models) |
+| [SnapRYU-2.3-source.zip](https://github.com/npark2860-cyber/SnapRYU/releases/download/v2.3/SnapRYU-2.3-source.zip) | GPL source archive (`snapryu/`, `modules/`, `assets/`, `go-host/`, `native-lsfg/`, `turnip-patches/`, `tools/`, `docs/`) |
 | `SnapRYU-Go-1.0-b110-ARM64.apk` | Android app for Go mode (unchanged; download from the `v1.0-b110` release) |
 
 ## Install
 
-1. Extract `SnapRYU-2.2-Windows-ARM64.zip` to any folder. Keep `SnapRYU.exe`, `snapryu_nvn_sw1.dll`, `snapryu_nvn_sw2.dll`, `snapryu_zbic.dll`, `snapryu_go_host.dll`, `lsfg_arm64.dll`, and the `turnip\` folder together.
-2. Run `SnapRYU.exe`. No Visual C++ Redistributable installation is required.
+1. Extract `SnapRYU-2.3-Windows-ARM64.zip` to any folder. Keep `SnapRYU.exe`, `snapryu_nvn_sw1.dll`, `snapryu_nvn_sw2.dll`, `snapryu_zbic.dll`, `snapryu_go_host.dll`, `lsfg_arm64.dll`, `turnip\`, and `npu\models\` together.
+2. Run `SnapRYU.exe`. No Visual C++ Redistributable or manual QNN runtime installation is required on Windows 11 Snapdragon X PCs.
 3. Add your own Switch keys and firmware under `%APPDATA%\SnapRYU` (or create a `user` folder next to `SnapRYU.exe` for portable mode).
+4. To enable zero-setup Hexagon NPU upscaling, select **QuickSR Sharp (NPU)** or **QuickSR Quality (NPU)** under **Graphics -> Window Adapting Filter**.
 
 ## Optional Add-ons (User-Supplied)
 
@@ -61,7 +73,7 @@ The bundled `lsfg_arm64.dll` is the clean public build with no embedded Lossless
 3. Enable **Enable LSFG 2X (GPU)** in **Graphics -> Advanced** (press `F10` in-game to pause/resume).
 
 ### PC AMD FSR 4 (Snapdragon Hexagon NPU)
-1. Place Windows ARM64 `onnxruntime-win-arm64-qnn` and Qualcomm QNN HTP DLLs under `<SnapRYU folder>\npu\runtime\`.
+1. On Windows 11 Snapdragon X PCs, SnapRYU automatically discovers system Windows ML QNN EP (no `npu\runtime\` DLLs required; manual `npu\runtime\` remains supported as fallback).
 2. Extract FSR 4 artifacts from your local AMD FidelityFX SDK 2.0.0 using `tools/fsr4_npu/build_fsr4_pc.ps1` into `<SnapRYU folder>\npu\fsr4\`.
 3. Select **AMD FSR 4 (Snapdragon Hexagon NPU)** under **Graphics -> Window Adapting Filter**.
 
@@ -91,4 +103,5 @@ python tools\build_nx2.py all --jobs 4 --targets yuzu snapryu_nvn_sw1 snapryu_nv
 - **[dav1d](https://code.videolan.org/videolan/dav1d)** (BSD-2-Clause): AV1 software video decoder statically linked for Switch 2 AV1 playback.
 - **[lsfg-vk-aarch64](https://github.com/FrankBarretta/lsfg-vk-aarch64)** / **[lsfg-vk](https://github.com/PancakeTAS/lsfg-vk)** & **Lossless Scaling** (THS): LSFG frame generation architecture and user-supplied shaders.
 - **[fsr4-hexagon](https://github.com/puzzled-pancake/fsr4-hexagon)** & **AMD FidelityFX-FSR** (MIT): Reference for FSR 4 quantization/graph structure and RCAS. See `tools/fsr4_npu/THIRD_PARTY_NOTICES.txt`.
+- **[npu-game-upscaler](https://github.com/AKMessi/npu-game-upscaler)** (MIT) & **Qualcomm AIMET Model Zoo QuickSRNet** (BSD-3-Clause): Reference for Windows ML QNN EP zero-setup discovery, HTP tuning/fallback, packed RGB8/RCAS shaders, and INT8 QuickSRNet weights.
 - **Pretendard**: Overlay font (`LICENSE-Pretendard-Std.txt`).

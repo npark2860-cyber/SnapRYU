@@ -286,6 +286,10 @@ typedef struct nvn_eden_dlss_params {
 } nvn_eden_dlss_params;
 
 int nvn_eden_fsr4_dlss(const nvn_eden_dlss_params* params);
+// Switch 2 NDSR / OP_DLSS -> PC-native QuickSRNet on Snapdragon Hexagon HTP NPU (2-stage sync):
+// stage 1: records Pack CS into params->cmdbuf when Ready (starts async compile & returns 0 until Ready).
+// stage 2: runs Hexagon HTP QuickSRNet and records Present into params->out_view/out_image.
+int nvn_eden_quicksr_ndsr(const nvn_eden_dlss_params* params, int stage);
 
 // bak116: TotK's in-frame FSR4 at its scaling pass (Switch 1 NVN host, gfx_vk_totkup.inc -> RunFsr4Totk ->
 // Fsr4Npu::RecordExternalImages). Everything on images and fragment render passes. bak118: stage 1 + 2 run it in one frame

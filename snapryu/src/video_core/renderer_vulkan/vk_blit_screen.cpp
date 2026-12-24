@@ -48,6 +48,10 @@ void BlitScreen::SetWindowAdaptPass(const Device& device) {
     if (scaling_filter != Settings::ScalingFilter::Fsr4Npu) {
         fsr4_state.reset(); // both callers waited for the device first
     }
+    if (scaling_filter != Settings::ScalingFilter::NpuQuickSrSharp &&
+        scaling_filter != Settings::ScalingFilter::NpuQuickSrQuality) {
+        quicksr_state.reset();
+    }
 
     switch (scaling_filter) {
     case Settings::ScalingFilter::NearestNeighbor:
@@ -85,6 +89,8 @@ void BlitScreen::SetWindowAdaptPass(const Device& device) {
         break;
     case Settings::ScalingFilter::Fsr:
     case Settings::ScalingFilter::Fsr4Npu:
+    case Settings::ScalingFilter::NpuQuickSrSharp:
+    case Settings::ScalingFilter::NpuQuickSrQuality:
     case Settings::ScalingFilter::Sgsr:
     case Settings::ScalingFilter::SgsrEdge:
     case Settings::ScalingFilter::Bilinear:
@@ -151,7 +157,7 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
         for (size_t i = 0; i < framebuffers.size(); ++i) {
             layers.emplace_back(device, memory_allocator, scheduler, device_memory, image_count,
                                 window_size, window_adapt->GetDescriptorSetLayout(), filters,
-                                fsr4_state);
+                                fsr4_state, quicksr_state);
         }
     }
 

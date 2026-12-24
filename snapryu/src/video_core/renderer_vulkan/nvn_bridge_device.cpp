@@ -14,6 +14,7 @@
 #include "video_core/nvn/nvn_shader_bridge.h"
 #include "video_core/renderer_vulkan/nvn_bridge_device.h"
 #include "video_core/renderer_vulkan/present/fsr4_npu.h"
+#include "video_core/renderer_vulkan/present/quicksr_npu.h"
 #include "video_core/renderer_vulkan/vk_hang_watch.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -36,6 +37,7 @@ std::unique_ptr<Fsr4Npu> g_dlss_fsr4;
 u32 g_dlss_fsr4_target_h{};
 std::unique_ptr<Fsr4Npu> g_totk_fsr4;   // bak116: TotK in-frame FSR4 (RunFsr4Totk), under g_dlss_fsr4_mutex
 u64 g_totk_fsr4_key{};
+std::unique_ptr<QuickSrNpu> g_ndsr_quicksr; // In-frame Switch 2 NDSR / OP_DLSS QuickSRNet NPU
 
 // nvnh_vk_device::ext points here: the enabled extension names, kept until the next handover (the host reads them in vk_init)
 std::vector<std::string> g_ext_names;
@@ -203,6 +205,7 @@ void FinishShutdown(VkResult idle_result) {
         g_dlss_fsr4_target_h = 0;
         g_totk_fsr4.reset();   // bak116
         g_totk_fsr4_key = 0;
+        g_ndsr_quicksr.reset();
     }
     if (!nvnh_vk_archive_finish_shutdown(idle_result == VK_SUCCESS)) {
         LOG_ERROR(Render_Vulkan, "NVN archive shutdown retained source references: device idle result {}",
@@ -331,6 +334,52 @@ int RunFsr4Totk(nvn_eden_fsr4_ext& params) {
         params.prev_valid = 0;   // a new history
     }
     return g_totk_fsr4->RecordExternalImages(*dev, params);
+}
+
+int RunQuickSrNdsr(const nvn_eden_dlss_params* params, int stage) {
+    const auto filter = Settings::values.scaling_filter.GetValue();
+    const bool is_quicksr = filter == Settings::ScalingFilter::NpuQuickSrSharp ||
+                            filter == Settings::ScalingFilter::NpuQuickSrQuality;
+    if (stage == 0) {
+        return is_quicksr ? 1 : 0;
+    }
+    if (!params || !params->cmdbuf || params->out_w == 0 || params->out_h == 0) {
+        return 0;
+    }
+    if (stage == 1 && !is_quicksr) {
+        return 0;
+    }
+    const Device* dev = g_device.load(std::memory_order_acquire);
+    MemoryAllocator* alloc = g_memory_allocator.load(std::memory_order_acquire);
+    if (!dev || !alloc) {
+        return 0;
+    }
+    std::scoped_lock lock{g_dlss_fsr4_mutex};
+    if (!g_device.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    if (stage == 2) {
+        return g_ndsr_quicksr && g_ndsr_quicksr->RunAndRecordExternalPresent(
+                                     *dev, reinterpret_cast<VkCommandBuffer>(params->cmdbuf),
+                                     *params)
+                   ? 1
+                   : 0;
+    }
+    const auto preset = (filter == Settings::ScalingFilter::NpuQuickSrQuality)
+                            ? QuickSrDetail::Preset::Quality
+                            : QuickSrDetail::Preset::Sharp;
+    if (!g_ndsr_quicksr || g_ndsr_quicksr->Preset() != preset) {
+        if (g_ndsr_quicksr) {
+            (void)dev->GetLogical().WaitIdle();
+            g_ndsr_quicksr.reset();
+        }
+        g_ndsr_quicksr = std::make_unique<QuickSrNpu>(
+            *dev, *alloc, 4, VkExtent2D{params->out_w, params->out_h}, preset, true);
+    }
+    return g_ndsr_quicksr->RecordExternalPack(
+               *dev, reinterpret_cast<VkCommandBuffer>(params->cmdbuf), *params)
+               ? 1
+               : 0;
 }
 
 } // namespace Vulkan::NvnBridge

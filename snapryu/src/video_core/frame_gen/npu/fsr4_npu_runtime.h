@@ -39,29 +39,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-
-#ifndef ORT_API_MANUAL_INIT
-#define ORT_API_MANUAL_INIT
-#endif
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wmacro-redefined"
-#pragma clang diagnostic ignored "-Wshadow-uncaptured-local"
-#endif
-#include <onnxruntime_cxx_api.h>
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#endif
-#endif
+#include "video_core/frame_gen/npu/winml_qnn_runtime.h"
 
 namespace Vulkan::Fsr4Detail {
 
@@ -112,21 +90,11 @@ namespace detail {
 namespace fs = std::filesystem;
 
 inline std::string PathToUtf8(const fs::path& p) noexcept {
-    try {
-        const auto u8 = p.u8string();
-        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-    } catch (...) {
-        return "<path>";
-    }
+    return NpuShared::PathToUtf8(p);
 }
 
 inline fs::path ExecutableDir() {
-    std::array<wchar_t, 32768> buf{};
-    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-    if (n == 0 || n >= buf.size()) {
-        return {};
-    }
-    return fs::path{std::wstring{buf.data(), n}}.parent_path();
+    return NpuShared::ExecutableDir();
 }
 
 inline std::optional<fs::path> FindModelDirectory() {
@@ -160,219 +128,8 @@ inline std::optional<fs::path> FindModelDirectory() {
     return std::nullopt;
 }
 
-inline std::optional<fs::path> FindRuntimeDirectory() {
-    if (const wchar_t* env_dir = _wgetenv(L"SNAPRYU_NPU_RUNTIME_DIR"); env_dir && *env_dir) {
-        std::error_code ec;
-        fs::path p{env_dir};
-        if (fs::is_directory(p, ec)) {
-            return p;
-        }
-    }
-    const fs::path exe = ExecutableDir();
-    const std::array<fs::path, 4> candidates{{
-        exe / L"npu" / L"runtime",
-        exe / L"npu" / L"fsr4" / L"runtime",
-        Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "npu" / "runtime",
-        exe,
-    }};
-    std::error_code ec;
-    for (const auto& c : candidates) {
-        if (!c.empty() && fs::is_regular_file(c / L"onnxruntime.dll", ec) &&
-            fs::is_regular_file(c / L"QnnHtp.dll", ec)) {
-            return c;
-        }
-    }
-    return std::nullopt;
-}
-
-inline std::optional<fs::path> DiscoverWindowsFastRpcDll(const fs::path& runtime_dir) {
-    std::error_code ec;
-    if (const wchar_t* env_rpc = _wgetenv(L"SNAPRYU_QNN_RPC_DLL"); env_rpc && *env_rpc) {
-        fs::path p{env_rpc};
-        if (fs::is_regular_file(p, ec)) {
-            return p;
-        }
-    }
-    // 1. Check rpc-path.txt if present and valid on this machine
-    if (fs::is_regular_file(runtime_dir / L"rpc-path.txt", ec)) {
-        std::wifstream rpc_file{runtime_dir / L"rpc-path.txt"};
-        std::wstring line;
-        std::getline(rpc_file, line);
-        while (!line.empty() && (line.back() == L'\r' || line.back() == L'\n' || line.back() == L' ')) {
-            line.pop_back();
-        }
-        fs::path p{line};
-        if (!p.empty() && fs::is_regular_file(p, ec)) {
-            return p;
-        }
-    }
-    // 2. Check runtime_dir and System32 directly
-    for (const fs::path& direct : {runtime_dir / L"libcdsprpc.dll",
-                                   fs::path{L"C:\\Windows\\System32\\libcdsprpc.dll"}}) {
-        if (fs::is_regular_file(direct, ec)) {
-            return direct;
-        }
-    }
-    // 3. Auto-discover from Windows 11 ARM64 DriverStore\FileRepository (Snapdragon X Elite / N1X)
-    const fs::path repo{L"C:\\Windows\\System32\\DriverStore\\FileRepository"};
-    if (fs::is_directory(repo, ec)) {
-        fs::path best_path;
-        fs::file_time_type best_time{};
-        bool has_best = false;
-        for (const auto& entry : fs::directory_iterator(repo, fs::directory_options::skip_permission_denied, ec)) {
-            if (!entry.is_directory(ec)) {
-                continue;
-            }
-            const std::wstring dirname = entry.path().filename().wstring();
-            if (dirname.find(L"qcadsprpc") == std::wstring::npos &&
-                dirname.find(L"qcnspmcdm") == std::wstring::npos) {
-                continue;
-            }
-            const fs::path candidate = entry.path() / L"libcdsprpc.dll";
-            if (fs::is_regular_file(candidate, ec)) {
-                const auto mtime = fs::last_write_time(candidate, ec);
-                if (!has_best || mtime > best_time) {
-                    best_path = candidate;
-                    best_time = mtime;
-                    has_best = true;
-                }
-            }
-        }
-        if (has_best) {
-            return best_path;
-        }
-    }
-    return std::nullopt;
-}
-
-struct SharedOrtProcessRuntime {
-    std::mutex mutex;
-    bool initialized{false};
-    fs::path runtime_dir;
-    HMODULE rpc_mod{nullptr};
-    HMODULE ort_mod{nullptr};
-    DLL_DIRECTORY_COOKIE cookie{nullptr};
-    std::unique_ptr<Ort::Env> env;
-};
-
-inline SharedOrtProcessRuntime& GetSharedOrtRuntime() {
-    static SharedOrtProcessRuntime instance;
-    return instance;
-}
-
-inline bool EnsureOrtInitialized(const fs::path& requested_dir, std::string& out_error) {
-    auto& shared = GetSharedOrtRuntime();
-    std::scoped_lock lock{shared.mutex};
-    if (shared.initialized) {
-        return true;
-    }
-
-    std::error_code ec;
-    const fs::path dir = fs::weakly_canonical(requested_dir, ec);
-    const std::array<const wchar_t*, 5> required_dlls{{
-        L"onnxruntime.dll",
-        L"onnxruntime_providers_qnn.dll",
-        L"onnxruntime_providers_shared.dll",
-        L"QnnHtp.dll",
-        L"QnnSystem.dll",
-    }};
-    for (const wchar_t* dll : required_dlls) {
-        if (!fs::is_regular_file(dir / dll, ec)) {
-            out_error = "Missing required NPU runtime DLL in " + PathToUtf8(dir);
-            return false;
-        }
-    }
-
-    const auto rpc_path = DiscoverWindowsFastRpcDll(dir);
-    if (!rpc_path) {
-        out_error = "Qualcomm FastRPC driver (libcdsprpc.dll) not found in DriverStore or rpc-path.txt";
-        return false;
-    }
-
-    // Ensure Hexagon DSP skel search path includes runtime dir on Windows ARM64
-    {
-        std::wstring adsp = dir.wstring();
-        wchar_t existing[2048]{};
-        if (GetEnvironmentVariableW(L"ADSP_LIBRARY_PATH", existing, 2048) > 0) {
-            adsp += L";" + std::wstring{existing};
-        }
-        SetEnvironmentVariableW(L"ADSP_LIBRARY_PATH", adsp.c_str());
-        SetEnvironmentVariableW(L"CDSP_LIBRARY_PATH", adsp.c_str());
-    }
-
-    constexpr DWORD kLoadFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-                                 LOAD_LIBRARY_SEARCH_DEFAULT_DIRS |
-                                 LOAD_LIBRARY_SEARCH_USER_DIRS;
-    DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(dir.c_str());
-    if (!cookie) {
-        out_error = "AddDllDirectory failed for NPU runtime";
-        return false;
-    }
-
-    HMODULE rpc = GetModuleHandleW(L"libcdsprpc.dll");
-    bool owns_rpc = false;
-    if (!rpc) {
-        rpc = LoadLibraryExW(rpc_path->c_str(), nullptr, kLoadFlags);
-        owns_rpc = (rpc != nullptr);
-    }
-    if (!rpc) {
-        RemoveDllDirectory(cookie);
-        out_error = "Failed to load Qualcomm FastRPC DLL: " + PathToUtf8(*rpc_path);
-        return false;
-    }
-
-    HMODULE ort = GetModuleHandleW(L"onnxruntime.dll");
-    bool owns_ort = false;
-    if (!ort) {
-        ort = LoadLibraryExW((dir / L"onnxruntime.dll").c_str(), nullptr, kLoadFlags);
-        owns_ort = (ort != nullptr);
-    }
-    if (!ort) {
-        if (owns_rpc) FreeLibrary(rpc);
-        RemoveDllDirectory(cookie);
-        out_error = "Failed to load onnxruntime.dll from " + PathToUtf8(dir);
-        return false;
-    }
-
-    using GetApiBaseFn = const OrtApiBase*(ORT_API_CALL*)();
-    const auto get_api_base = reinterpret_cast<GetApiBaseFn>(GetProcAddress(ort, "OrtGetApiBase"));
-    if (!get_api_base) {
-        if (owns_ort) FreeLibrary(ort);
-        if (owns_rpc) FreeLibrary(rpc);
-        RemoveDllDirectory(cookie);
-        out_error = "OrtGetApiBase missing in onnxruntime.dll";
-        return false;
-    }
-
-    const OrtApiBase* base = get_api_base();
-    const OrtApi* api = base ? base->GetApi(ORT_API_VERSION) : nullptr;
-    if (!api) {
-        if (owns_ort) FreeLibrary(ort);
-        if (owns_rpc) FreeLibrary(rpc);
-        RemoveDllDirectory(cookie);
-        out_error = "Incompatible ONNX Runtime C API version (expected >= 1.24)";
-        return false;
-    }
-
-    Ort::InitApi(api);
-    try {
-        shared.env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "snapryu-fsr4-npu");
-    } catch (const std::exception& e) {
-        if (owns_ort) FreeLibrary(ort);
-        if (owns_rpc) FreeLibrary(rpc);
-        RemoveDllDirectory(cookie);
-        out_error = std::string{"Ort::Env init failed: "} + e.what();
-        return false;
-    }
-
-    shared.runtime_dir = dir;
-    shared.rpc_mod = owns_rpc ? rpc : nullptr;
-    shared.ort_mod = owns_ort ? ort : nullptr;
-    shared.cookie = cookie;
-    shared.initialized = true;
-    LOG_INFO(Render_Vulkan, "FSR4 NPU PC runtime initialized: ORT {} + QNN HTP ({}), FastRPC={}",
-             base->GetVersionString(), PathToUtf8(dir), PathToUtf8(*rpc_path));
-    return true;
+inline bool EnsureOrtInitialized(std::string& out_error) {
+    return NpuShared::EnsureRuntimeInitialized(out_error);
 }
 
 // Minimal protobuf wire-format builder to wrap a raw QAIRT context binary (.bin)
@@ -519,29 +276,8 @@ inline QuantParams LoadQuantMeta(const fs::path& model_dir) {
     return qp;
 }
 
-// bak113: SNAPRYU_FSR4_PERF overrides the "NPU Performance" setting (fsr4_npu_perf)
 inline std::string SelectPcHtpPerfMode() {
-    if (const char* env = std::getenv("SNAPRYU_FSR4_PERF"); env && *env) {
-        const std::string_view v{env};
-        if (v == "burst" || v == "sustained_high_performance" || v == "high_performance" ||
-            v == "balanced") {
-            return std::string{v};
-        }
-        if (v == "turbo") {
-            return "burst";
-        }
-    }
-    switch (Settings::values.fsr4_npu_perf.GetValue()) {
-    case Settings::Fsr4NpuPerf::HighPerformance:
-        return "high_performance";
-    case Settings::Fsr4NpuPerf::Balanced:
-        return "balanced";
-    case Settings::Fsr4NpuPerf::SustainedHighPerformance:
-        return "sustained_high_performance";
-    case Settings::Fsr4NpuPerf::Burst:
-    default:
-        return "burst";
-    }
+    return NpuShared::SelectPcHtpPerfMode();
 }
 
 } // namespace detail
@@ -827,12 +563,13 @@ private:
                                                           const detail::fs::path& model_dir,
                                                           const TierSpec& spec,
                                                           const std::string& perf_mode) {
-        auto make_opts = [&](bool enable_ctx_dump) {
+        const auto [start_tier, end_tier] = NpuShared::GetQnnTierRange();
+        const std::string model_utf8 = detail::PathToUtf8(model_path);
+        const bool is_ctx = model_utf8.find(".ctx.onnx") != std::string::npos;
+
+        auto try_create_tier = [&](const detail::fs::path& path, bool enable_ctx_dump,
+                                   int tier) -> std::unique_ptr<Ort::Session> {
             Ort::SessionOptions opts;
-            opts.SetIntraOpNumThreads(1);
-            opts.SetInterOpNumThreads(1);
-            opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-            opts.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
             if (enable_ctx_dump) {
                 const auto cache_path =
                     model_dir / (std::string{"fsr4_"} + spec.tag + "_qdq.ctx.onnx");
@@ -841,68 +578,78 @@ private:
                 opts.AddConfigEntry("ep.context_embed_mode", "0");
                 opts.AddConfigEntry("ep.context_file_path", cache_utf8.c_str());
             }
-            // Bare "QnnHtp.dll" resolves via AddDllDirectory (safe on non-ASCII Windows paths)
-            opts.AppendExecutionProvider(
-                "QNN",
-                {
-                    {"backend_path", "QnnHtp.dll"},
-                    {"htp_performance_mode", perf_mode},
-                    {"rpc_control_latency", "100"},
-                    {"vtcm_mb", "8"},
-                    {"htp_graph_finalization_optimization_mode", "3"},
-                    {"enable_htp_fp16_precision", "1"},
-                    {"offload_graph_io_quantization", "0"},
-                    {"enable_htp_shared_memory_allocator", "1"},
-                    {"profiling_level", "off"},
-                });
-            return opts;
+            NpuShared::QnnSessionConfig cfg{
+                .perf_mode = perf_mode,
+                .enable_fp16 = true,
+                .enable_shared_mem = true,
+                .disable_io_quant_offload = true,
+            };
+            NpuShared::ConfigureQnnSessionOptions(opts, cfg, tier);
+            return std::make_unique<Ort::Session>(env, path.c_str(), opts);
         };
 
-        const std::string model_utf8 = detail::PathToUtf8(model_path);
-        const bool is_ctx = model_utf8.find(".ctx.onnx") != std::string::npos;
-        try {
-            auto opts = make_opts(!is_ctx);
-            return std::make_unique<Ort::Session>(env, model_path.c_str(), opts);
-        } catch (const std::exception& first_err) {
-            // If a pre-cached .ctx.onnx came from a different Hexagon SKU (e.g. V73 -> V81),
-            // purge the stale cache and recompile cleanly from fsr4_<tag>_qdq.onnx!
-            const auto qdq_fallback = ResolveQdqOnnxPath(model_dir, spec);
-            if (!is_ctx || !qdq_fallback) {
-                throw;
-            }
-            LOG_WARNING(Render_Vulkan,
-                        "FSR4 cached EPContext {} incompatible with current Hexagon HTP ({}); "
-                        "recompiling from {}...",
-                        detail::PathToUtf8(model_path.filename()), first_err.what(),
-                        detail::PathToUtf8(qdq_fallback->filename()));
-            std::error_code ec;
-            detail::fs::remove(model_path, ec);
-            const std::string prefix = std::string{"fsr4_"} + spec.tag + "_qdq.ctx";
-            for (const auto& entry : detail::fs::directory_iterator(model_dir, ec)) {
-                const std::string fn = detail::PathToUtf8(entry.path().filename());
-                if (fn.find(prefix) == 0) {
-                    detail::fs::remove(entry.path(), ec);
+        std::string last_err;
+        for (int tier = start_tier; tier < end_tier; ++tier) {
+            try {
+                auto sess = try_create_tier(model_path, !is_ctx, tier);
+                if (tier != start_tier) {
+                    NpuShared::RememberWorkingQnnTier(tier);
+                    LOG_INFO(Render_Vulkan, "FSR4 QNN HTP auto-selected compatible profile: {}",
+                             NpuShared::QnnTierLabel(tier, perf_mode));
+                }
+                return sess;
+            } catch (const std::exception& first_err) {
+                last_err = first_err.what();
+                // If a cached .ctx.onnx came from a different Hexagon SKU or ORT/QNN version,
+                // purge the stale cache and recompile once cleanly from fsr4_<tag>_qdq.onnx.
+                const auto qdq_fallback = ResolveQdqOnnxPath(model_dir, spec);
+                if (is_ctx && qdq_fallback) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FSR4 cached EPContext {} incompatible with current Hexagon HTP "
+                                "({}); recompiling from {}...",
+                                detail::PathToUtf8(model_path.filename()), first_err.what(),
+                                detail::PathToUtf8(qdq_fallback->filename()));
+                    std::error_code ec;
+                    detail::fs::remove(model_path, ec);
+                    const std::string prefix = std::string{"fsr4_"} + spec.tag + "_qdq.ctx";
+                    for (const auto& entry : detail::fs::directory_iterator(model_dir, ec)) {
+                        const std::string fn = detail::PathToUtf8(entry.path().filename());
+                        if (fn.find(prefix) == 0) {
+                            detail::fs::remove(entry.path(), ec);
+                        }
+                    }
+                    try {
+                        auto sess = try_create_tier(*qdq_fallback, true, tier);
+                        if (tier != start_tier) {
+                            NpuShared::RememberWorkingQnnTier(tier);
+                        }
+                        return sess;
+                    } catch (const std::exception& recompile_err) {
+                        last_err = recompile_err.what();
+                    }
+                }
+                if (tier + 1 < end_tier) {
+                    LOG_WARNING(Render_Vulkan,
+                                "FSR4 QNN HTP profile '{}' rejected ({}); retrying safer tier...",
+                                NpuShared::QnnTierLabel(tier, perf_mode), last_err);
                 }
             }
-            auto opts = make_opts(true);
-            return std::make_unique<Ort::Session>(env, qdq_fallback->c_str(), opts);
         }
+        throw std::runtime_error(last_err.empty() ? "All QNN HTP tiers failed" : last_err);
     }
 
     void WorkerLoop() noexcept {
         try {
             const auto model_dir = detail::FindModelDirectory();
-            const auto runtime_dir = detail::FindRuntimeDirectory();
-            if (!model_dir || !runtime_dir || m_pass0_wb.empty()) {
+            if (!model_dir || m_pass0_wb.empty()) {
                 static std::atomic<bool> logged_missing{false};
                 if (!logged_missing.exchange(true, std::memory_order_relaxed)) {
                     LOG_WARNING(
                         Render_Vulkan,
-                        "FSR4 NPU artifacts not found (model_dir={}, runtime_dir={}). "
+                        "FSR4 NPU model artifacts not found (model_dir={}). "
                         "Run tools/fsr4_npu/build_fsr4_pc.py to generate PC Hexagon HTP models; "
                         "using GPU FP32 spatial+RCAS fallback.",
-                        model_dir ? detail::PathToUtf8(*model_dir) : "<missing npu/fsr4>",
-                        runtime_dir ? detail::PathToUtf8(*runtime_dir) : "<missing npu/runtime>");
+                        model_dir ? detail::PathToUtf8(*model_dir) : "<missing npu/fsr4>");
                 }
                 m_state.store(RuntimeState::Unavailable, std::memory_order_release);
                 return;
@@ -921,13 +668,13 @@ private:
             }
 
             std::string err;
-            if (!detail::EnsureOrtInitialized(*runtime_dir, err)) {
+            if (!detail::EnsureOrtInitialized(err)) {
                 LOG_WARNING(Render_Vulkan, "FSR4 NPU runtime unavailable: {}", err);
                 m_state.store(RuntimeState::Unavailable, std::memory_order_release);
                 return;
             }
 
-            auto& shared = detail::GetSharedOrtRuntime();
+            auto& shared = NpuShared::GetSharedRuntime();
             const std::string perf_mode = m_perf_mode;
             const auto t_load = std::chrono::steady_clock::now();
             m_session = CreateQnnSession(*shared.env, *model_path, *model_dir, spec, perf_mode);
