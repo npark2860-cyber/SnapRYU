@@ -32,7 +32,9 @@
 #include "common/div_ceil.h"
 #include "common/game_presets.h"
 #include "common/memory_detect.h"
+#include "common/oot_longshot.h"
 #include "common/scope_exit.h"
+#include "common/steady_clock.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
@@ -3341,6 +3343,8 @@ private:
                  codec, w[5], w[6], w[7], extradata.size());
         {
             std::scoped_lock lk{m_mutex};
+            m_oot_movie = Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID()) &&
+                          Common::OotLongshot::IsFullRateMovie(codec, w[5], w[6], w[7]);
             m_codec = std::move(codec);
             m_extradata = std::move(extradata);
             m_width = w[5];
@@ -3690,6 +3694,11 @@ private:
                 const auto [width, height] = WriteImage(decoder.get(), image, frame, bytes);
                 lk.lock();
                 // Even an image written during a flush counts: the client waits for its value.
+                if (m_oot_movie && width == 1920 && height == 1080 &&
+                    Common::OotLongshot::Active()) {
+                    Common::OotLongshot::movie_frame_ns.store(Common::SteadyClockSignedNs(),
+                                                               std::memory_order_release);
+                }
                 m_outputs.push_back({image, width, height, frame.pts, frame.end});
                 if (frame.end) {
                     m_stream_ended = true;
@@ -4002,6 +4011,7 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::string m_codec;
+    bool m_oot_movie{};
     std::vector<u8> m_extradata;
     u32 m_width{};
     u32 m_height{};

@@ -102,6 +102,8 @@ struct StorageInfo {
     /// Paired accesses bind the loaded pointers that compete with their pair; cleared when those
     /// leave too few bindings.
     bool bind_competing_loaded{true};
+    u32 oot_store_mask{};
+    u32 paired_writes{};
     /// A paired access bound the loaded pointers that compete with its pair.
     bool competing_loaded_bound{};
     /// Pointer table entries reached through a phi or select of table pointers, or through a
@@ -1729,7 +1731,22 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         if (storage_buffer->index != 0 && geometry_stage && origins.load) {
             return false;
         }
-        if (origins.split && info.bind_competing_loaded && IsRuntimeRoutable(inst)) {
+        // These OoT kernels write records in driver buffers. The index
+        // can come from memory, but each record base is a paired c0 pointer.
+        // Require a unique low/high pair matching the bound descriptor.
+        // Loads, atomic operations and any ambiguous bases retain routing.
+        bool paired_store = false;
+        if (info.oot_store_mask && origins.split && storage_buffer->index == 0 &&
+            storage_buffer->offset <= 0x110 &&
+            (info.oot_store_mask & (1u << (storage_buffer->offset / 16))) &&
+            (storage_buffer->offset & 15) == 0 && storage_buffer->indirect == ~0U &&
+            (inst.GetOpcode() == IR::Opcode::WriteGlobal32 ||
+             inst.GetOpcode() == IR::Opcode::WriteGlobal64)) {
+            const auto pair = TrackPointerAddend(*low_addr_info, info.iterator_words, conditions);
+            paired_store = pair && *pair == *storage_buffer;
+            if (paired_store) ++info.paired_writes;
+        }
+        if (!paired_store && origins.split && info.bind_competing_loaded && IsRuntimeRoutable(inst)) {
             info.competing_loaded_bound = true;
             info.set.insert(*storage_buffer);
             if (IsGlobalMemoryWrite(inst)) {
@@ -2376,6 +2393,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
     info.iterator_words = CollectIteratorWords(program);
     info.atomic_pointers = CollectAtomicPointers(program);
     const auto collect = [&] {
+        info.oot_store_mask = program.stage == Stage::Compute ? host_info.nvn2_oot_store_mask : 0;
         for (IR::Block* const block : program.post_order_blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 if (!IsGlobalMemory(inst)) {
@@ -2418,6 +2436,12 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         // Binding only some of them would drop the accesses through the others.
         throw NotImplementedException("Binding {} storage buffers to a stage that binds {}",
                                       info.set.size(), max_ssbos);
+    }
+    if (info.oot_store_mask == 0x7c00) {
+        LOG_INFO(Shader, "OoT R4: {} paired record stores in 3677032bf766190d", info.paired_writes);
+    } else if (info.oot_store_mask) {
+        LOG_INFO(Shader, "OoT R6: {} paired record stores, mask {:#x}", info.paired_writes,
+                 info.oot_store_mask);
     }
     program.info.native_global_bounds |= info.native_runtime_bounds;
     // Store extents, before the accesses are rebased (the analysis reads the guest addresses).

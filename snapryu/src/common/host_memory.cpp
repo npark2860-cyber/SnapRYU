@@ -17,6 +17,8 @@
 #include <atomic>
 #include <cstdlib>
 #include "common/dynamic_library.h"
+#include "common/oot_longshot.h"
+#include "common/settings.h"
 
 #else // ^^^ Windows ^^^ vvv POSIX vvv
 
@@ -341,6 +343,23 @@ public:
         if (!backing_handle) {
             LOG_CRITICAL(HW_Memory, "Failed to allocate {} MiB of backing memory", backing_size >> 20);
             return false;
+        }
+        // On 16 GiB X1 machines, creating the 14 GiB section can succeed
+        // before Windows has grown the commit limit enough to map its view
+        // (ERROR_COMMITMENT_LIMIT). Keep the section and give Windows a
+        // bounded chance to finish. Do not touch page-file settings or RAM size.
+        if (backing_size == (14336ull << 20) &&
+            Settings::GetCurrentProgramID() == Common::OotLongshot::ProgramId &&
+            Common::OotLongshot::requested.load() != Common::OotLongshot::Mode::Off &&
+            Settings::values.scaling_filter.GetValue() == Settings::ScalingFilter::NpuQuickSrSharp) {
+            int polls = 0;
+            for (; polls < 30; ++polls) {
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof(ms);
+                if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPageFile >= (768ull << 20)) break;
+                Sleep(100);
+            }
+            if (polls) LOG_INFO(HW_Memory, "OoT R19 Sharp: waited {} ms for commit headroom", polls * 100);
         }
         // Allocate a virtual memory for the backing file map as placeholder
         backing_base = static_cast<u8*>(pfn_VirtualAlloc2(process, nullptr, backing_size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));

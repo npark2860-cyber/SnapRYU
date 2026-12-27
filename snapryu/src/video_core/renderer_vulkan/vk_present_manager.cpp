@@ -12,6 +12,8 @@
 #include <cstring>
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/oot_longshot.h"
+#include "common/steady_clock.h"
 #include "common/thread.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/host_shaders/blit_color_float_frag_spv.h"
@@ -20,6 +22,7 @@
 #ifdef HAS_LSFG
 #include "video_core/renderer_vulkan/present/lsfg_common.h"
 #endif
+#include "video_core/renderer_vulkan/vk_lsfg_arm64_oot.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -870,9 +873,14 @@ Frame* PresentManager::GetRenderFrame() try {
     return nullptr;
 }
 
-Frame* PresentManager::TryGetRenderFrame(u32 width, u32 height) try {
+Frame* PresentManager::TryGetRenderFrame(u32 width, u32 height, bool reserve_original) try {
     std::unique_lock lock{free_mutex, std::try_to_lock};
     if (!lock || HasFailed() || IsShuttingDown() || free_queue.empty()) {
+        return nullptr;
+    }
+    // OoT Auto may skip display of the interpolation, preserving the last
+    // pooled frame for the next original. Generation still advances history.
+    if (reserve_original && free_queue.size() == 1) {
         return nullptr;
     }
     for (auto it = free_queue.begin(); it != free_queue.end(); ++it) {
@@ -954,6 +962,14 @@ static bool Bak131LsfgFrame(const Device& device, Scheduler& scheduler, Frame* f
     const u64 value = frame->wait_value;
     frame->wait_timeline = VK_NULL_HANDLE;
     bool retire = frame->discard;
+    // The generation may have spent part of its budget waiting for the worker
+    // or the present thread. Retire expired pairs on their own queue as usual.
+    const s64 deadline = std::exchange(frame->oot_original_due_ns, 0);
+    if (deadline && !retire) {
+        const auto remaining = OotLsfgCadence::Remaining(deadline, Common::SteadyClockSignedNs());
+        wait_ns = (std::min)(wait_ns, static_cast<u64>(remaining));
+        retire = !wait_ns;
+    }
     if (!retire) {
         const auto t0 = std::chrono::steady_clock::now();
         const VkSemaphoreWaitInfo wait_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .pNext = nullptr, .flags = 0,
@@ -963,12 +979,12 @@ static bool Bak131LsfgFrame(const Device& device, Scheduler& scheduler, Frame* f
         wait_sum += ms;
         wait_max = (std::max)(wait_max, ms);
         ++waits;
-        if (r == VK_SUCCESS) {
+        if (r == VK_SUCCESS && (!deadline || Common::SteadyClockSignedNs() < deadline)) {
             ++ready;
         } else {
             retire = true;
             ++late;
-            if (r != VK_TIMEOUT) {
+            if (r != VK_TIMEOUT && r != VK_SUCCESS) {
                 LOG_WARNING(Render_Vulkan, "bak131: waiting for the generated frame's LSFG queue value {} failed (result {}); not shown", value, int(r));
             }
         }
@@ -1199,6 +1215,10 @@ s64 QueryDisplayRefreshPeriodNs(const Core::Frontend::EmuWindow& render_window) 
     return 0;
 }
 
+s64 PresentManager::DisplayRefreshPeriodNs() const {
+    return QueryDisplayRefreshPeriodNs(render_window);
+}
+
 void PresentManager::PresentThread(std::stop_token token) try {
     Common::SetCurrentThreadName("VulkanPresent");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
@@ -1211,6 +1231,7 @@ void PresentManager::PresentThread(std::stop_token token) try {
     s64 logged_period_ns = -1;
     int logged_present_mode = -1;
     int logged_hw_fifo = -1;
+    s64 movie_slot = 0;
     while (!token.stop_requested() && !HasFailed() && !IsShuttingDown()) {
         std::unique_lock lock{queue_mutex};
         // Wait for presentation frames
@@ -1244,6 +1265,26 @@ void PresentManager::PresentThread(std::stop_token token) try {
                 original_not_before_ns = 0;
                 original_pacing_authoritative = false;
             }
+            // A FIFO present may block with the NVN submit mutex held. Keep
+            // a 60 Hz source from building a burst of queued presents, and
+            // leave the mutex available between calls for the next replay.
+            if (!frame->generated && !frame->discard && !due_ns &&
+                Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID()) &&
+                device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP &&
+                swapchain.GetPresentMode() == VK_PRESENT_MODE_FIFO_KHR &&
+                Common::OotLongshot::MoviePlaying(Common::SteadyClockSignedNs())) {
+                const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                constexpr s64 period = 16'666'667;
+                if (!movie_slot || now >= movie_slot + 2 * period) {
+                    movie_slot = now;
+                } else {
+                    movie_slot += period;
+                    due_ns = (std::max)(movie_slot, now + s64{1'500'000});
+                }
+            } else {
+                movie_slot = 0;
+            }
             if (due_ns > 0) {
                 const auto due = std::chrono::steady_clock::time_point{
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -1260,6 +1301,7 @@ void PresentManager::PresentThread(std::stop_token token) try {
             }
             // bak131: a generated frame from the LSFG queue that is not done half an interval after it was due is dropped
             const bool bak131_frame = frame->wait_timeline != VK_NULL_HANDLE;
+            const s64 oot_deadline = frame->oot_original_due_ns;
             // Bananza on Turnip: leave time for the history copy and optical flow.
             // Limit the present thread's wait to three quarters of an input frame.
             // Never block queue 0 on unfinished queue 1 work. A late frame is
@@ -1361,6 +1403,9 @@ void PresentManager::PresentThread(std::stop_token token) try {
                                 pm_c1.time_since_epoch())
                                 .count() +
                             pace_ns;
+                        if (oot_deadline) {
+                            original_not_before_ns = (std::min)(original_not_before_ns, oot_deadline);
+                        }
                         original_pacing_authoritative = true;
                         original_skip_due = false;
                     } else {

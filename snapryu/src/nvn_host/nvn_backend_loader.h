@@ -26,4 +26,7 @@ bool GetLoadedModuleSpan(std::uintptr_t& base, std::size_t& size) noexcept;
 /// Update the loaded backend DLL's dm_fps_state pointer (r63 realtime frame step state page).
 void SetFpsState(std::uint8_t* ptr) noexcept;
 
+/// Optional R3 extension. Older backends retain the original raw-memory layout.
+bool SetOotGpu(bool enable) noexcept;
+
 } // namespace Core::NvnBackend

@@ -10,6 +10,7 @@
 
 #include <boost/algorithm/string/split.hpp>
 #include "common/fs/path_util.h"
+#include "yuzu/game/oot_longshot_config.h"
 #include "common/settings.h"
 #include "common/snapryu_go.h"
 #include "yuzu/snap_go_dialog.h"
@@ -2110,6 +2111,11 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         QtCommon::system->ApplySettings();
     }
 
+    if (title_id == Common::OotLongshot::ProgramId) {
+        Common::OotLongshot::requested.store(type == StartGameType::Normal
+                                                ? OotLongshotConfig::Read()
+                                                : Common::OotLongshot::Mode::Off);
+    }
     Settings::LogSettings();
     Settings::FreezeNpuProcessingProfile();
     Settings::LsfgRuntime::Reset();
@@ -2261,7 +2267,11 @@ bool MainWindow::OnShutdownBegin() {
     disconnect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
     discord_rpc->Pause();
 
-    RequestGameExit();
+    // This title panics when the applet exit IPC races the immediate Switch 2 stop.
+    // Keep the host stop and normal service teardown, without waking the guest for exit.
+    if (!Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID())) {
+        RequestGameExit();
+    }
     QtCommon::emu_thread->disconnect();
     QtCommon::emu_thread->SetRunning(true);
 

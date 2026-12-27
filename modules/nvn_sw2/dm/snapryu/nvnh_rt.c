@@ -40,8 +40,21 @@ FILE *nvnh_image_archive_file(uint64_t bytes) {
 // ---- s31: 2-channel policy & per-game mode forwarding (nvnh_policy.h / nvnh_policy.c) ----
 static _Atomic unsigned long long g_title;
 static _Atomic uint64_t g_title_session;
+// Optional R3 handshake. Only a host which checked this title's complete main
+// image and its NCE plan requests the extension. Never inherit the previous boot.
+static _Atomic int g_oot_gpu;
+int vk_oot_gpu_v1(int requested) {
+    const int enabled = requested && atomic_load(&g_title) == UINT64_C(0x0400486024dec000) &&
+                        nvnh_channel() == NVNH_CH_SWITCH2;
+    atomic_store_explicit(&g_oot_gpu, enabled, memory_order_release);
+    return enabled;
+}
+int nvnh_oot_gpu_active(void) {
+    return atomic_load_explicit(&g_oot_gpu, memory_order_acquire);
+}
 static void c1_catch_install(void);   // c1 (end of this file)
 void nvnh_set_title(unsigned long long id) {
+    atomic_store_explicit(&g_oot_gpu, 0, memory_order_release);
     atomic_store(&g_title, id);
     atomic_fetch_add(&g_title_session, 1);
     nvnh_policy_set_title((uint64_t)id);

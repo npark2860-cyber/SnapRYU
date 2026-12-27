@@ -17,6 +17,7 @@
 
 #include <fmt/ranges.h>
 
+#include "common/oot_longshot.h"
 #include "common/logging.h"
 #include "common/socket_types.h"
 #include "core/core.h"
@@ -648,7 +649,12 @@ std::pair<s32, Errno> BSD::EventFdPoll(std::vector<u8>& write_buffer, std::vecto
                 }
             }
         }
-        if (count > 0 || timeout == 0) {
+        // An infinite eventfd poll can outlive its suspended guest producer.
+        // Socket cancellation precedes CloseServices and stays set until the
+        // service threads have joined. Keep normal polling and timeouts intact.
+        if (count > 0 || timeout == 0 ||
+            (Network::SocketOperationsCancelled() &&
+             Settings::GetCurrentProgramID() == Common::OotLongshot::ProgramId)) {
             break;
         }
         const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();

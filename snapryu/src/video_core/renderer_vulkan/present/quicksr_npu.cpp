@@ -8,13 +8,18 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "common/common_types.h"
 #include "common/div_ceil.h"
 #include "common/logging.h"
+#include "common/oot_longshot.h"
 #include "common/settings.h"
 #include "video_core/host_shaders/vulkan_fidelityfx_fsr_vert_spv.h"
 #include "video_core/host_shaders/vulkan_npu_quicksr_pack_comp_spv.h"
+#include "video_core/host_shaders/vulkan_oot_sharp_frag_spv.h"
 #include "video_core/host_shaders/vulkan_npu_quicksr_present_frag_spv.h"
 #include "video_core/nvn/nvn_shader_bridge.h"
 #include "video_core/renderer_vulkan/present/quicksr_npu.h"
@@ -33,6 +38,85 @@ u64 NowSteadyNs() noexcept {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count());
+}
+
+// Only the profiled game's unscaled NVN2 images have these byte layouts. Preserve
+// the shader path for resampling, AA intermediates and other titles or drivers.
+bool OotSharpTransfer(const Device& device, QuickSrDetail::Preset preset) {
+    return preset == QuickSrDetail::Preset::Sharp &&
+           device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP &&
+           Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID());
+}
+
+// The compute pack path can return RGB data from the previous use of a slot on
+// X1-85. Copy the current source in the same command buffer and use the existing
+// Finish / NVN2 split fence before reading it. No extra queue submission.
+void CopyOotSharpInput(vk::CommandBuffer cmd, VkImage image, VkBuffer dst, VkExtent2D size) {
+    const VkMemoryBarrier source{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+    };
+    cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, source);
+    const VkBufferImageCopy region{
+        .bufferOffset = 0,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {size.width, size.height, 1},
+    };
+    cmd.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_GENERAL, dst, region);
+    const VkMemoryBarrier host{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
+    };
+    cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, host);
+}
+
+// In-place RGBA8 / RGB9E5 -> NHWC RGB8. Read all four source bytes before
+// compacting each pixel. The NPU still binds exactly three bytes per pixel.
+void PackOotSharpInput(u8* data, size_t pixels, bool hdr) {
+    if (!hdr) {
+        size_t i = 0;
+#if defined(__aarch64__)
+        for (; i + 16 <= pixels; i += 16) {
+            const auto rgba = vld4q_u8(data + 4 * i);
+            const uint8x16x3_t rgb{{rgba.val[0], rgba.val[1], rgba.val[2]}};
+            vst3q_u8(data + 3 * i, rgb);
+        }
+#endif
+        for (; i < pixels; ++i) {
+            const auto r = data[4 * i], g = data[4 * i + 1], b = data[4 * i + 2];
+            data[3 * i] = r;
+            data[3 * i + 1] = g;
+            data[3 * i + 2] = b;
+        }
+        return;
+    }
+
+    // Each RGB9E5 component is mantissa * 2^(exponent - 24). Apply the
+    // vulkan_npu_quicksr_pack.comp HDR curve once per possible component.
+    static const auto rgb9e5 = [] {
+        std::array<u8, 32 * 512> table{};
+        for (u32 i = 0; i < table.size(); ++i) {
+            const f32 x = std::ldexp(static_cast<f32>(i & 511u), static_cast<int>(i >> 9) - 24);
+            table[i] = static_cast<u8>(255.0f * std::sqrt(x / (1.0f + x)) + 0.5f);
+        }
+        return table;
+    }();
+    for (size_t i = 0; i < pixels; ++i) {
+        u32 pixel;
+        std::memcpy(&pixel, data + i * 4, sizeof(pixel));
+        const auto row = rgb9e5.data() + (pixel >> 27) * 512;
+        data[3 * i] = row[pixel & 511u];
+        data[3 * i + 1] = row[(pixel >> 9) & 511u];
+        data[3 * i + 2] = row[(pixel >> 18) & 511u];
+    }
 }
 
 struct PackPushConstants {
@@ -151,6 +235,175 @@ bool QuickSrNpu::IsLinearHdrFormat(VkFormat fmt) noexcept {
     }
 }
 
+// A FastRPC allocation is the only backing of each imported VkBuffer. No
+// staging image, mapped VMA alias or CPU pixel loop is used on this path.
+struct QuickSrNpu::SharedRing {
+    using Runtime = QuickSrDetail::PcHexagonQuickSrRuntime;
+    struct Buffer {
+        VkBuffer handle{};
+        VkDeviceMemory memory{};
+        u8* data{};
+    };
+    const Device& device;
+    std::array<Buffer, kRingSize> inputs{}, outputs{};
+    std::unique_ptr<Runtime> retired_owner;
+    vk::DescriptorPool pool;
+    vk::DescriptorSets sets;
+    struct Draw {
+        PFN_vkCmdBeginRendering begin;
+        PFN_vkCmdEndRendering end;
+        VkPipeline pipe;
+        VkPipelineLayout layout;
+        void Pack(vk::CommandBuffer cmd, VkDescriptorSet set, const PackPushConstants& pc) const {
+            const VkExtent2D size{pc.dst_w / 4, pc.dst_h};
+            const VkRect2D bounds{{}, size};
+            const VkViewport vp{0, 0, float(size.width), float(size.height), 0, 1};
+            const VkRenderingInfo ri{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                     .renderArea = bounds, .layerCount = 1};
+            const VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, before);
+            begin(*cmd, &ri);
+            cmd.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            cmd.SetViewport(0, vp);
+            cmd.SetScissor(0, bounds);
+            cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, set, {});
+            cmd.PushConstants(layout, VK_SHADER_STAGE_FRAGMENT_BIT, pc);
+            cmd.Draw(3, 1, 0, 0);
+            end(*cmd);
+            const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                VK_PIPELINE_STAGE_HOST_BIT, 0, host);
+        }
+    } draw{};
+    size_t stamp_count{};
+    u32 generation{};
+    u32 accepted{};
+    u32 stale{};
+    explicit SharedRing(const Device& dev) : device{dev} {}
+
+    ~SharedRing() {
+        const auto& api = device.GetDispatchLoader();
+        const VkDevice dev = *device.GetLogical();
+        for (auto* buffers : {&inputs, &outputs}) {
+            for (auto& b : *buffers) {
+                if (b.handle) api.vkDestroyBuffer(dev, b.handle, nullptr);
+                if (b.memory) api.vkFreeMemory(dev, b.memory, nullptr);
+            }
+        }
+        // retired_owner (and its ORT allocations) is destroyed after this body.
+    }
+
+    bool Create(Runtime& runtime, VkExtent2D size) {
+        const auto& api = device.GetDispatchLoader();
+        const VkDevice dev = *device.GetLogical();
+        if (!device.GetLoadedExtensions().contains(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) ||
+            !api.vkGetDeviceProcAddr) return false;
+        auto host_props = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+            api.vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT"));
+        if (!host_props) return false;
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT ext{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ext};
+        device.GetPhysical().GetProperties2(props);
+        const VkDeviceSize align = ext.minImportedHostPointerAlignment;
+        if (!align || (align & (align - 1)) || !size.width || (size.width % 4) || !size.height)
+            return false;
+        const auto mp = device.GetPhysical().GetMemoryProperties(nullptr).memoryProperties;
+        constexpr auto flag = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        const VkExternalMemoryBufferCreateInfo external{
+            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, flag};
+        stamp_count = size_t(Common::DivCeil(size.width, 64u)) * Common::DivCeil(size.height, 16u);
+        auto create = [&](Buffer& b, size_t index, VkDeviceSize length) {
+            if (!length || length > props.properties.limits.maxStorageBufferRange) return false;
+            const VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external, 0, length,
+                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            if (api.vkCreateBuffer(dev, &ci, nullptr, &b.handle) != VK_SUCCESS) return false;
+            VkMemoryRequirements req{};
+            api.vkGetBufferMemoryRequirements(dev, b.handle, &req);
+            if (!req.size || req.size > UINT64_MAX - (align - 1)) return false;
+            const VkDeviceSize bytes = (req.size + align - 1) & ~(align - 1);
+            b.data = runtime.AllocateOotTensor(index, bytes);
+            if (!b.data || reinterpret_cast<uintptr_t>(b.data) % align) return false;
+            VkMemoryHostPointerPropertiesEXT host{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+            if (host_props(dev, flag, b.data, &host) != VK_SUCCESS) return false;
+            constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            for (u32 k = 0; k < mp.memoryTypeCount; ++k) {
+                if (!(host.memoryTypeBits & req.memoryTypeBits & (1u << k)) ||
+                    (mp.memoryTypes[k].propertyFlags & flags) != flags) continue;
+                const VkImportMemoryHostPointerInfoEXT import{
+                    VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr, flag, b.data};
+                const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, bytes, k};
+                if (api.vkAllocateMemory(dev, &ai, nullptr, &b.memory) != VK_SUCCESS) continue;
+                return api.vkBindBufferMemory(dev, b.handle, b.memory, 0) == VK_SUCCESS;
+            }
+            return false;
+        };
+        for (size_t i = 0; i < kRingSize; ++i) {
+            if (!create(inputs[i], i*2, runtime.InputBytes() + stamp_count * sizeof(u32)) ||
+                !create(outputs[i], i*2+1, runtime.OutputBytes() + 16)) return false;
+            std::memset(inputs[i].data + runtime.InputBytes(), 0, stamp_count * sizeof(u32));
+            std::memset(outputs[i].data + runtime.OutputBytes(), 0, 16);
+        }
+        return true;
+    }
+
+    u32 Next() {
+        if (!++generation) ++generation;
+        return generation;
+    }
+    bool Current(size_t slot, size_t bytes) {
+        const auto* tags = reinterpret_cast<const u32*>(inputs[slot].data + bytes);
+        if (!std::all_of(tags, tags + stamp_count, [this](u32 value){ return value == generation; })) {
+            if (++stale <= 4 || stale % 100 == 0)
+                LOG_WARNING(Render_Vulkan, "OoT R19 rejected stale GPU pack {} slot {} generation {}",
+                            stale, slot, generation);
+            return false;
+        }
+        if (++accepted == 1 || accepted % 300 == 0)
+            LOG_INFO(Render_Vulkan, "OoT R19 shared GPU pack {} accepted, {} stale, {} stamps",
+                     accepted, stale, stamp_count);
+        return true;
+    }
+};
+
+void QuickSrNpu::PrepareSharedRing(const Device& device) {
+    if (!m_oot_sharp_transfer || m_shared_checked || !m_runtime ||
+        m_runtime->State() != QuickSrDetail::RuntimeState::Ready) return;
+    m_shared_checked = true;
+    const char* enabled = std::getenv("SNAPRYU_OOT_ZERO_COPY");
+    if ((!enabled || enabled[0] != '0') && OotSharpTransfer(device, m_preset)) {
+        try {
+            auto ring = std::make_unique<SharedRing>(device);
+            if (m_cmd_begin_rendering && m_cmd_end_rendering && ring->Create(*m_runtime, m_lr_extent)) {
+                // Reuse the present descriptor layout, with a separate set for the input.
+                const VkDescriptorPoolSize sizes[] = {
+                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kDescRingSize},
+                    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kDescRingSize}};
+                ring->pool = device.GetLogical().CreateDescriptorPool(VkDescriptorPoolCreateInfo{
+                    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                    .maxSets = kDescRingSize, .poolSizeCount = 2, .pPoolSizes = sizes});
+                const std::vector<VkDescriptorSetLayout> layouts(kDescRingSize, *m_present_layout);
+                ring->sets = CreateWrappedDescriptorSets(ring->pool, layouts);
+                ring->draw = {m_cmd_begin_rendering, m_cmd_end_rendering,
+                              GetOrCreateDynamicPipeline(device, VK_FORMAT_UNDEFINED),
+                              *m_present_pipe_layout};
+                m_shared_ring = std::move(ring);
+                LOG_INFO(Render_Vulkan, "OoT R19 Sharp {}x{}: QnnHtpShared Vulkan imports 3+3, {}",
+                         m_lr_extent.width, m_lr_extent.height, m_external_mode ? "NVN2" : "present");
+                return;
+            }
+        } catch (const std::exception& e) {
+            LOG_WARNING(Render_Vulkan, "OoT R19 HTP shared import unavailable: {}", e.what());
+        }
+        m_runtime->DropOotAllocations();
+        LOG_WARNING(Render_Vulkan, "OoT R19 Sharp: using R18 input conversion");
+    }
+    if (!m_in_ring[0]) AllocateLegacyRing();
+}
+
 QuickSrNpu::QuickSrNpu(const Device& device, MemoryAllocator& memory_allocator, size_t image_count,
                        VkExtent2D target_extent, QuickSrDetail::Preset preset, bool external_mode)
     : m_memory_allocator{memory_allocator}, m_image_count{std::max<size_t>(image_count, 1)},
@@ -166,6 +419,7 @@ QuickSrNpu::QuickSrNpu(const Device& device, MemoryAllocator& memory_allocator, 
 }
 
 QuickSrNpu::~QuickSrNpu() {
+    m_shared_ring.reset();
     m_runtime.reset();
 }
 
@@ -323,6 +577,10 @@ VkPipeline QuickSrNpu::GetOrCreateDynamicPipeline(const Device& device, VkFormat
     if (const auto it = m_dyn_pipelines.find(color_format); it != m_dyn_pipelines.end()) {
         return *it->second;
     }
+    // The Sharp pack draw has no attachment. It writes the HTP tensor via an SSBO.
+    const bool pack = color_format == VK_FORMAT_UNDEFINED;
+    vk::ShaderModule writer;
+    if (pack) writer = BuildShader(device, VULKAN_OOT_SHARP_FRAG_SPV);
     const std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -338,7 +596,7 @@ VkPipeline QuickSrNpu::GetOrCreateDynamicPipeline(const Device& device, VkFormat
             .pNext = nullptr,
             .flags = 0,
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .module = *m_present_shader,
+            .module = pack ? *writer : *m_present_shader,
             .pName = "main",
             .pSpecializationInfo = nullptr,
         },
@@ -411,8 +669,8 @@ VkPipeline QuickSrNpu::GetOrCreateDynamicPipeline(const Device& device, VkFormat
         .flags = 0,
         .logicOpEnable = VK_FALSE,
         .logicOp = VK_LOGIC_OP_COPY,
-        .attachmentCount = 1,
-        .pAttachments = &blend_att,
+        .attachmentCount = pack ? 0u : 1u,
+        .pAttachments = pack ? nullptr : &blend_att,
         .blendConstants = {0.0f, 0.0f, 0.0f, 0.0f},
     };
     const std::array<VkDynamicState, 2> dyn_states{VK_DYNAMIC_STATE_VIEWPORT,
@@ -428,8 +686,8 @@ VkPipeline QuickSrNpu::GetOrCreateDynamicPipeline(const Device& device, VkFormat
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
         .pNext = nullptr,
         .viewMask = 0,
-        .colorAttachmentCount = 1,
-        .pColorAttachmentFormats = &color_format,
+        .colorAttachmentCount = pack ? 0u : 1u,
+        .pColorAttachmentFormats = pack ? nullptr : &color_format,
         .depthAttachmentFormat = VK_FORMAT_UNDEFINED,
         .stencilAttachmentFormat = VK_FORMAT_UNDEFINED,
     };
@@ -501,7 +759,31 @@ void QuickSrNpu::EnsureExternalFallbackTarget(const Device& device, VkExtent2D e
     m_ext_fb_initialized = false;
 }
 
+void QuickSrNpu::PackTransferredInput(u8* data, bool hdr) {
+    PackOotSharpInput(data, m_in_bytes / 3u, hdr);
+    if (!m_oot_transfer_logged) {
+        LOG_INFO(Render_Vulkan, "OoT R19 QuickSR Sharp: {} direct input {}x{} ({})",
+                 m_external_mode ? "NVN2" : "present", m_lr_extent.width, m_lr_extent.height,
+                 hdr ? "RGB9E5" : "RGBA8");
+        m_oot_transfer_logged = true;
+    }
+}
+
 void QuickSrNpu::RebuildNpuBuffers(const Device& device, VkExtent2D lr_extent, bool defer_retire) {
+    if (m_shared_ring) {
+        if (defer_retire) {
+            if (m_retired_shared.size() >= 2) {
+                device.GetLogical().WaitIdle();
+                m_retired_shared.clear();
+            }
+            m_shared_ring->retired_owner = std::move(m_runtime);
+            m_retired_shared.push_back(std::move(m_shared_ring));
+        } else {
+            device.GetLogical().WaitIdle();
+            m_shared_ring.reset();
+        }
+    }
+    m_shared_checked = false;
     const bool had_buffers = static_cast<bool>(m_in_ring[0]);
     if (had_buffers) {
         if (defer_retire) {
@@ -528,11 +810,23 @@ void QuickSrNpu::RebuildNpuBuffers(const Device& device, VkExtent2D lr_extent, b
     m_in_bytes = static_cast<size_t>(m_lr_extent.width) * m_lr_extent.height * 3u;
     m_out_bytes = static_cast<size_t>(m_hr_extent.width) * m_hr_extent.height * 3u;
 
+    m_oot_sharp_transfer = OotSharpTransfer(device, m_preset);
+    m_oot_transfer_logged = false;
+    if (!m_external_mode || !m_oot_sharp_transfer) AllocateLegacyRing();
+    m_ring_idx = 0;
+
+    m_runtime = std::make_unique<QuickSrDetail::PcHexagonQuickSrRuntime>(
+        m_preset, m_lr_extent.width, m_lr_extent.height, m_oot_sharp_transfer);
+}
+
+void QuickSrNpu::AllocateLegacyRing() {
+    const size_t input_size = m_oot_sharp_transfer ? (m_in_bytes / 3u) * 4u : m_in_bytes;
+
     // Pad output SSBO by +16 bytes so branchless 2-pixel/3-pixel word loads at the right/bottom
     // edge in vulkan_npu_quicksr_present.frag are always strictly in-bounds.
     for (size_t i = 0; i < kRingSize; ++i) {
         m_in_ring[i] =
-            CreateQuickSrStorageBuffer(m_memory_allocator, m_in_bytes, MemoryUsage::Download);
+            CreateQuickSrStorageBuffer(m_memory_allocator, input_size, MemoryUsage::Download);
         m_out_ring[i] =
             CreateQuickSrStorageBuffer(m_memory_allocator, m_out_bytes + 16u, MemoryUsage::Upload);
         if (!m_out_ring[i].Mapped().empty()) {
@@ -540,16 +834,12 @@ void QuickSrNpu::RebuildNpuBuffers(const Device& device, VkExtent2D lr_extent, b
             m_out_ring[i].Flush();
         }
     }
-    m_ring_idx = 0;
-
-    m_runtime = std::make_unique<QuickSrDetail::PcHexagonQuickSrRuntime>(
-        m_preset, m_lr_extent.width, m_lr_extent.height);
 }
 
 VkImageView QuickSrNpu::Draw(const Device& device, Scheduler& scheduler, size_t image_index,
                              VkImage source_image, VkImageView source_image_view,
                              VkExtent2D input_image_extent,
-                             const Common::Rectangle<f32>& crop_rect) {
+                             const Common::Rectangle<f32>& crop_rect, bool nvn_rgba8) {
     const f32 crop_off_x = (std::min)(crop_rect.left, crop_rect.right);
     const f32 crop_off_y = (std::min)(crop_rect.top, crop_rect.bottom);
     const f32 crop_sc_x = std::max(std::abs(crop_rect.right - crop_rect.left), 1e-4f);
@@ -582,6 +872,8 @@ VkImageView QuickSrNpu::Draw(const Device& device, Scheduler& scheduler, size_t 
         m_pending_bucket_frames = 0;
     }
 
+    PrepareSharedRing(device);
+    const bool direct = static_cast<bool>(m_shared_ring);
     const size_t slot = m_ring_idx;
     m_ring_idx = (m_ring_idx + 1u) % kRingSize;
 
@@ -593,13 +885,15 @@ VkImageView QuickSrNpu::Draw(const Device& device, Scheduler& scheduler, size_t 
     const bool out_was_init = target.initialized;
     target.initialized = true;
 
-    const VkDescriptorSet pack_ds = m_pack_sets[d_idx];
+    const VkDescriptorSet pack_ds = direct ? m_shared_ring->sets[d_idx] : m_pack_sets[d_idx];
     const VkDescriptorSet present_ds = m_present_sets[d_idx];
 
     const VkDescriptorImageInfo src_img_info{*m_linear_sampler, source_image_view,
                                              VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorBufferInfo in_buf_info{*m_in_ring[slot], 0, VK_WHOLE_SIZE};
-    const VkDescriptorBufferInfo out_buf_info{*m_out_ring[slot], 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo in_buf_info{
+        direct ? m_shared_ring->inputs[slot].handle : *m_in_ring[slot], 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo out_buf_info{
+        direct ? m_shared_ring->outputs[slot].handle : *m_out_ring[slot], 0, VK_WHOLE_SIZE};
 
     const std::array<VkWriteDescriptorSet, 4> writes{{
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pack_ds, 0, 0, 1,
@@ -623,8 +917,15 @@ VkImageView QuickSrNpu::Draw(const Device& device, Scheduler& scheduler, size_t 
             .dst_w = m_lr_extent.width,
             .dst_h = m_lr_extent.height,
             .hdr_mode = 0u,
-            .pad1 = 0u,
+            .pad1 = direct ? m_shared_ring->Next() : 0u,
         };
+        const bool transfer = !direct && m_oot_sharp_transfer && nvn_rgba8 &&
+                              input_image_extent.width == m_lr_extent.width &&
+                              input_image_extent.height == m_lr_extent.height &&
+                              crop_off_x == 0.0f && crop_off_y == 0.0f &&
+                              crop_sc_x == 1.0f && crop_sc_y == 1.0f;
+        const VkBuffer input = in_buf_info.buffer;
+        const auto draw = direct ? m_shared_ring->draw : SharedRing::Draw{};
         const VkPipeline pack_pipe = *m_pack_pipeline;
         const VkPipelineLayout pack_pl = *m_pack_pipe_layout;
         const u32 groups_x = Common::DivCeil(m_lr_extent.width >> 2u, 16u);
@@ -634,6 +935,14 @@ VkImageView QuickSrNpu::Draw(const Device& device, Scheduler& scheduler, size_t 
         scheduler.InvalidateState();
         scheduler.Record([=](vk::CommandBuffer cmdbuf) {
             TransitionImageLayout(cmdbuf, source_image, VK_IMAGE_LAYOUT_GENERAL);
+            if (direct) {
+                draw.Pack(cmdbuf, pack_ds, pack_pc);
+                return;
+            }
+            if (transfer) {
+                CopyOotSharpInput(cmdbuf, source_image, input, input_image_extent);
+                return;
+            }
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, pack_pipe);
             cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pack_pl, 0, pack_ds, {});
             cmdbuf.PushConstants(pack_pl, VK_SHADER_STAGE_COMPUTE_BIT, pack_pc);
@@ -649,13 +958,20 @@ VkImageView QuickSrNpu::Draw(const Device& device, Scheduler& scheduler, size_t 
         });
         scheduler.Finish();
 
-        m_in_ring[slot].Invalidate();
-        const auto in_map = m_in_ring[slot].Mapped();
-        const auto out_map = m_out_ring[slot].Mapped();
-        if (in_map.size() >= m_in_bytes && out_map.size() >= m_out_bytes) {
+        if (!direct) m_in_ring[slot].Invalidate();
+        const auto in_map = direct ? std::span<u8>{m_shared_ring->inputs[slot].data, m_in_bytes}
+                                   : m_in_ring[slot].Mapped();
+        const auto out_map = direct ? std::span<u8>{m_shared_ring->outputs[slot].data, m_out_bytes}
+                                    : m_out_ring[slot].Mapped();
+        if (in_map.size() >= m_in_bytes && out_map.size() >= m_out_bytes &&
+            (!direct || m_shared_ring->Current(slot, m_in_bytes))) {
+            if (transfer) {
+                PackTransferredInput(in_map.data(), false);
+                m_in_ring[slot].Flush();
+            }
             use_npu = m_runtime->RunInto(in_map.data(), m_in_bytes, out_map.data(), m_out_bytes);
             if (use_npu) {
-                m_out_ring[slot].Flush();
+                if (!direct) m_out_ring[slot].Flush();
             }
         }
     }
@@ -765,6 +1081,8 @@ bool QuickSrNpu::RecordExternalPack(const Device& device, VkCommandBuffer raw_cm
         return false;
     }
 
+    PrepareSharedRing(device);
+    const bool direct = static_cast<bool>(m_shared_ring);
     const size_t slot = m_ring_idx;
     m_ring_idx = (m_ring_idx + 1u) % kRingSize;
     const size_t d_idx = m_desc_idx;
@@ -776,11 +1094,13 @@ bool QuickSrNpu::RecordExternalPack(const Device& device, VkCommandBuffer raw_cm
     const bool hdr_mode = IsLinearHdrFormat(in_fmt) || IsLinearHdrFormat(out_fmt);
     const bool square_out = (params.reset & 2u) != 0u;
 
-    const VkDescriptorSet pack_ds = m_pack_sets[d_idx];
+    const VkDescriptorSet pack_ds = direct ? m_shared_ring->sets[d_idx] : m_pack_sets[d_idx];
     const VkDescriptorSet present_ds = m_present_sets[d_idx];
     const VkDescriptorImageInfo src_img_info{*m_linear_sampler, src_view, VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorBufferInfo in_buf_info{*m_in_ring[slot], 0, VK_WHOLE_SIZE};
-    const VkDescriptorBufferInfo out_buf_info{*m_out_ring[slot], 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo in_buf_info{
+        direct ? m_shared_ring->inputs[slot].handle : *m_in_ring[slot], 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo out_buf_info{
+        direct ? m_shared_ring->outputs[slot].handle : *m_out_ring[slot], 0, VK_WHOLE_SIZE};
 
     const std::array<VkWriteDescriptorSet, 4> writes{{
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pack_ds, 0, 0, 1,
@@ -807,25 +1127,38 @@ bool QuickSrNpu::RecordExternalPack(const Device& device, VkCommandBuffer raw_cm
         .dst_w = m_lr_extent.width,
         .dst_h = m_lr_extent.height,
         .hdr_mode = hdr_mode ? 1u : 0u,
-        .pad1 = 0u,
+        .pad1 = direct ? m_shared_ring->Next() : 0u,
     };
 
     vk::CommandBuffer cmdbuf{raw_cmdbuf, device.GetDispatchLoader()};
     const u32 groups_x = Common::DivCeil(m_lr_extent.width >> 2u, 16u);
     const u32 groups_y = Common::DivCeil(m_lr_extent.height, 16u);
-    cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_pack_pipeline);
-    cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *m_pack_pipe_layout, 0, pack_ds, {});
-    cmdbuf.PushConstants(*m_pack_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, pack_pc);
-    cmdbuf.Dispatch(groups_x, groups_y, 1u);
+    m_ext_pending_transfer = !direct && m_oot_sharp_transfer && params.color_image &&
+                             in_fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+                             params.color_w == m_lr_extent.width &&
+                             params.color_h == m_lr_extent.height &&
+                             params.rect[0] == 0 && params.rect[1] == 0 &&
+                             src_w == m_lr_extent.width && src_h == m_lr_extent.height;
+    if (direct) {
+        m_shared_ring->draw.Pack(cmdbuf, pack_ds, pack_pc);
+    } else if (m_ext_pending_transfer) {
+        CopyOotSharpInput(cmdbuf, reinterpret_cast<VkImage>(params.color_image),
+                          *m_in_ring[slot], m_lr_extent);
+    } else {
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *m_pack_pipeline);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *m_pack_pipe_layout, 0, pack_ds, {});
+        cmdbuf.PushConstants(*m_pack_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, pack_pc);
+        cmdbuf.Dispatch(groups_x, groups_y, 1u);
 
-    const VkMemoryBarrier host_bar{
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .pNext = nullptr,
-        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-    };
-    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
-                           host_bar);
+        const VkMemoryBarrier host_bar{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               host_bar);
+    }
 
     m_ext_pending_slot = slot;
     m_ext_pending_desc = d_idx;
@@ -848,16 +1181,24 @@ bool QuickSrNpu::RunAndRecordExternalPresent(const Device& device, VkCommandBuff
     const bool hdr_mode = m_ext_pending_hdr;
     const bool square_out = m_ext_pending_square_out;
 
-    m_in_ring[slot].Invalidate();
-    const auto in_map = m_in_ring[slot].Mapped();
-    const auto out_map = m_out_ring[slot].Mapped();
+    const bool direct = static_cast<bool>(m_shared_ring);
+    if (direct && !m_shared_ring->Current(slot, m_in_bytes)) return false;
+    if (!direct) m_in_ring[slot].Invalidate();
+    const auto in_map = direct ? std::span<u8>{m_shared_ring->inputs[slot].data, m_in_bytes}
+                               : m_in_ring[slot].Mapped();
+    const auto out_map = direct ? std::span<u8>{m_shared_ring->outputs[slot].data, m_out_bytes}
+                                : m_out_ring[slot].Mapped();
     if (in_map.size() < m_in_bytes || out_map.size() < m_out_bytes) {
         return false;
+    }
+    if (m_ext_pending_transfer) {
+        PackTransferredInput(in_map.data(), true);
+        m_in_ring[slot].Flush();
     }
     if (!m_runtime->RunInto(in_map.data(), m_in_bytes, out_map.data(), m_out_bytes)) {
         return false;
     }
-    m_out_ring[slot].Flush();
+    if (!direct) m_out_ring[slot].Flush();
 
     const u32 dst_x = params.rect[4];
     const u32 dst_y = params.rect[5];

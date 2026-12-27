@@ -23,11 +23,14 @@
 #endif
 
 #include <atomic>
+#include <bit>
 #include <cstring>
 
 #include "common/logging.h"
+#include "common/oot_longshot.h"
 #include "common/settings.h"
 #include "core/nvn/nvn_layer.h"
+#include "core/nvn/oot_profile.h"
 
 #if defined(SNAPRYU_NVN_HOST)
 #include "common/cpu_features.h"
@@ -45,6 +48,29 @@ namespace Core::NvnLayer {
 
 namespace {
 std::atomic<bool> g_wanted{false};
+std::atomic<u64> g_oot_counter{};
+#if defined(_WIN32) && defined(SNAPRYU_NVN_HOST)
+bool g_oot_set_range{};
+#endif
+
+void ResetOotProfile() {
+#if defined(SNAPRYU_NVN_HOST)
+    if (Common::OotLongshot::gpu_enabled.load(std::memory_order_acquire)) {
+        Core::NvnBackend::SetOotGpu(false);
+    }
+#endif
+    Common::OotLongshot::Reset();
+    g_oot_counter.store(0, std::memory_order_release);
+#if defined(_WIN32) && defined(SNAPRYU_NVN_HOST)
+    if (g_oot_set_range) {
+        const char* value = std::getenv("DM_VK_S48_MB");
+        if (value && std::strcmp(value, "16") == 0) {
+            _putenv_s("DM_VK_S48_MB", "");
+        }
+        g_oot_set_range = false;
+    }
+#endif
+}
 // Write faults on pages of the layer's pools that the layer did not cause (OnWatchedWrite): how many, and the first address
 std::atomic<u64> g_foreign_faults{0};
 std::atomic<u64> g_foreign_first{0};
@@ -398,6 +424,7 @@ bool RanInProcess() {   // u1
 }
 
 void OnShutdown() {
+    ResetOotProfile();
 #if defined(SNAPRYU_NVN_HOST)
     OutputShutdown();
     Core::NvnBackend::SetFpsState(nullptr);
@@ -444,6 +471,7 @@ constexpr bool TitlePrefersNvnGpuPath(u64 title_id) {
 } // namespace
 
 void OnAppLoad(u64 title_id) {
+    ResetOotProfile();
     g_wanted.store(false, std::memory_order_release);
 #if defined(SNAPRYU_NVN_HOST)
     if (title_id == 0) {
@@ -533,6 +561,7 @@ bool Wanted() {
 }
 
 void Refuse(std::string_view why) {
+    ResetOotProfile();
 #if defined(SNAPRYU_NVN_HOST)
     if (!g_wanted.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -685,6 +714,44 @@ void SetGuestMemory(Core::Memory::Memory& memory) {
     (void)memory;
 #endif
 }
+
+#if defined(SNAPRYU_NVN_HOST)
+void StartOotProfile(u64 counter, bool reduced_docked) {
+    // NVN2 latches its import range size at first use. Avoid pinning 32 MiB
+    // per sparse range on this UMA profile. Respect an explicit user override.
+#if defined(_WIN32)
+    if (reduced_docked && std::getenv("DM_VK_S48_MB") == nullptr) {
+        g_oot_set_range = _putenv_s("DM_VK_S48_MB", "16") == 0;
+    }
+#endif
+    g_oot_counter.store(counter, std::memory_order_release);
+    Common::OotLongshot::active.store(true, std::memory_order_release);
+    const char* opt = std::getenv("SNAPRYU_OOT_GPU");
+    const bool request_gpu = (!opt || std::strcmp(opt, "0") != 0) &&
+        Settings::GetCurrentProgramID() == Common::OotLongshot::ProgramId && Wanted();
+    const bool gpu = request_gpu && Core::NvnBackend::SetOotGpu(true);
+    Common::OotLongshot::gpu_enabled.store(gpu, std::memory_order_release);
+    LOG_INFO(Loader, "OoT Longshot R21: GPU extension {}",
+             gpu ? "enabled (page lookup, mesh batching, pass ordering)" :
+             request_gpu ? "unavailable, retained R2" : "disabled, retained R2");
+    LOG_INFO(Loader, "OoT Longshot R21: guest output {}, scale control {}",
+             reduced_docked ? "1280x720" : "game default", counter ? "after warmup" : "dynamic");
+}
+
+void ReportOotProfile(u64 ticket, u32 width, u32 height) {
+    const auto address = g_oot_counter.load(std::memory_order_acquire);
+    auto* const memory = g_guest_memory.load(std::memory_order_acquire);
+    if (!address || !memory || !Wanted()) return;
+    const auto* data = reinterpret_cast<const u32*>(memory->GetPointerSilent(address));
+    if (!data) return;
+    const auto read = [&](size_t i) { return __atomic_load_n(data + i, __ATOMIC_ACQUIRE); };
+    const auto runs = read(0);
+    LOG_INFO(Render_Vulkan, "OoT Longshot R21: present {} image {}x{}, dynamic runs {}, "
+             "fixed path {}, scale written {:.3f}, game scale {:.3f}, reference {:.1f}",
+             ticket, width, height, (std::min)(runs, 30U), runs == 31 && read(1) != 0,
+             std::bit_cast<float>(read(1)), std::bit_cast<float>(read(2)), std::bit_cast<float>(read(3)));
+}
+#endif
 
 void SetRealtimeState(u64 address) {
 #if defined(SNAPRYU_NVN_HOST)

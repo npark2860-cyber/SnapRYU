@@ -43,9 +43,11 @@
 #include "core/arm/nce/nx2_probe.h"
 #include "core/arm/nce/hwa_pool.h"
 #if defined(SNAPRYU_NVN_HOST)
+#include "core/arm/nce/oot_resolution.h"
 #include "core/nvn/nvn_gate.h"
 #include "core/nvn/sv1.h"
 #include "core/nvn/nvn_layer.h"
+#include "core/nvn/oot_profile.h"
 #endif
 #endif
 
@@ -684,6 +686,34 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             LOG_WARNING(Loader, "ootspeed: not installed (build and site {}, stub room {}); Ocarina of Time keeps its own step", site_ok ? "as expected" : "differ", room);
         }
     }
+    // Apply the same word changes during planning and loading. title_patch_nvn alone
+    // also admits emulation and must not enable Longshot.
+    bool oot_longshot = false;
+    bool oot_720 = false;
+    bool oot_fixed = false;
+    if (program_id == Common::OotLongshot::ProgramId && name == "main") {
+        const auto mode = Common::OotLongshot::requested.load();
+        const bool eligible = Common::OotLongshot::Eligible(
+            name, program_id, nso_header.build_id, patches && Settings::IsNceEnabled(),
+            Core::NvnLayer::Wanted() && Settings::CurrentProgramIsSwitch2(), title_patch_plan, mode);
+        const auto& [text, ro, data] = nso_header.segments;
+        if (eligible && (module_start & 0xfff) == 0) {
+            const bool docked = Settings::IsDockedMode();
+            oot_720 = Common::OotLongshot::Uses720p(mode, docked);
+            oot_fixed = mode != Common::OotLongshot::Mode::Auto;
+            oot_longshot = Core::NCE::OotResolution::Install(
+                std::span{codeset.memory}.subspan(module_start),
+                {text.location, text.size, ro.location, data.location, data.size, data.bss_size},
+                mode, docked);
+        }
+        if (load_into_process) {
+            LOG_INFO(Loader, "OoT Longshot: {} (3D mode {}, 0=dynamic, -1=off, eligible={})",
+                     oot_longshot ? "verified" : "inactive", static_cast<int>(mode), eligible);
+            if (eligible && !oot_longshot) {
+                LOG_WARNING(Loader, "OoT Longshot: unexpected layout, instructions or padding, keeping stock behavior");
+            }
+        }
+    }
 #endif
 
 #ifdef HAS_NCE
@@ -837,6 +867,12 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     // Load codeset for current process
     LOG_INFO(Loader, "Module {} loaded at {:#x} (size {:#x})", nso_file.GetName(), load_base, image_size);
     process.LoadModule(system.Kernel(), std::move(codeset), load_base);
+#if defined(HAS_NCE) && defined(SNAPRYU_NVN_HOST)
+    if (oot_longshot && Core::NvnLayer::Wanted()) {
+        Core::NvnLayer::StartOotProfile(
+            oot_fixed ? load_base + module_start + Core::NCE::OotResolution::Counter : 0, oot_720);
+    }
+#endif
     if (name == "main" && process.GetProgramId() == Settings::MarioKartWorldProgramId) {
         process.SetMkwDynamicFpsPatchApplied(mkw_dynamic_fps_patch_applied);
     }

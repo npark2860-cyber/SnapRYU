@@ -13,6 +13,8 @@
 
 #include "common/logging.h"
 #include "core/nvn/nvn_layer.h"
+#include "core/nvn/oot_profile.h"
+#include "common/oot_longshot.h"
 
 #if defined(SNAPRYU_NVN_HOST)
 #include <atomic>
@@ -117,6 +119,9 @@ void PushNx2(const nvnh_frame* f) {
         LOG_WARNING(Core, "NVN2 output: present {} came before the nx2:vi2 session; given back without being shown", f->n);
     }
     if (compose) {
+        if (Common::OotLongshot::Active() && (first || frame.ticket % 120 == 0)) {
+            ReportOotProfile(frame.ticket, frame.width, frame.height);
+        }
         if (first) {
             LOG_INFO(Core, "NVN2 output: first frame composed ({}x{}, VkFormat {}, present {})", frame.width, frame.height,
                      frame.vk_format, frame.ticket);

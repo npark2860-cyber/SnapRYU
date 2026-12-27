@@ -24,6 +24,7 @@
 #include "common/fs/path_util.h"   // NVN2 compute control dump
 #include "common/logging.h"
 #include "common/lsfg_runtime.h"   // bak122: nvn_eden_lsfg_on
+#include "common/oot_longshot.h"
 #include "common/settings.h"   // NVN2
 #include "video_core/nvn/nvn_shader_bridge.h"
 #include "video_core/nvn/nvn_pipeline_key.h"
@@ -535,9 +536,15 @@ void AddStage(const Shader::Info& info, int nvn_stage, std::vector<nvn_eden_bind
         push({.kind = NVN_EB_UBO, .count = d.count, .cbuf = d.index});
     }
     for (const auto& d : info.storage_buffers_descriptors) {
+        // The table itself is always read-only. Only the shader's global IR
+        // says whether it can write through the pointer it reads from it.
+        const bool raw_readonly =
+            d.cbuf_index == Shader::GMEM_MAP_CBUF_INDEX && info.uses_global_memory &&
+            !info.stores_global_memory && !d.is_atomic && !d.is_written &&
+            Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID());
         push({.kind = NVN_EB_SSBO, .is_written = d.is_written, .count = d.count,
               .cbuf = d.cbuf_index, .offset = d.cbuf_offset, .indirect_offset = d.indirect_offset,
-              .is_atomic = d.is_atomic, .ssbo_desc = &d});
+              .is_atomic = d.is_atomic, .raw_readonly = raw_readonly, .ssbo_desc = &d});
     }
     for (const auto& d : info.texture_buffer_descriptors) {
         push({.kind = NVN_EB_TBUF, .count = d.count, .cbuf = d.cbuf_index, .offset = d.cbuf_offset,

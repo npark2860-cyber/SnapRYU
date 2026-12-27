@@ -2377,6 +2377,55 @@ static void ubosnap_mark(NVNcommandBuffer *c, int st, int i, uint64_t a, uint64_
 }
 static struct { uint64_t h, used; int n; usnp_ent *e; } g_usnp_h[USNP_HS]; static int g_usnp_hn;
 static uint64_t g_usnp_clock, g_usnp_unknown, g_usnp_handles;
+#if defined(DM_SNAPRYU)
+// Called with g_usnp_mu held. Links store slot+1 (zero = empty).
+// The tree has the original eviction order: least used timestamp, then
+// lowest slot index. The markers and the snapshot bytes stay in g_usnp_h.
+extern int nvnh_oot_gpu_active(void);
+enum { OOT_US_BUCKETS = USNP_HS * 2 };
+_Static_assert((USNP_HS & (USNP_HS - 1)) == 0 && USNP_HS < UINT16_MAX, "snapshot index bounds");
+static struct {
+    uint16_t head[OOT_US_BUCKETS], next[USNP_HS], winner[2 * USNP_HS];
+    int valid;
+} oot_us;
+
+static unsigned oot_us_bucket(uint64_t h) {
+    return (unsigned)(((h >> 3) * UINT64_C(0x9e3779b97f4a7c15)) >> 51) & (OOT_US_BUCKETS - 1);
+}
+static void oot_us_touch(int j) {
+    unsigned i = USNP_HS + (unsigned)j;
+    oot_us.winner[i] = (uint16_t)(j + 1);
+    while ((i >>= 1) != 0) {
+        const unsigned x = oot_us.winner[i * 2], y = oot_us.winner[i * 2 + 1];
+        oot_us.winner[i] = (uint16_t)(!y || (x && g_usnp_h[x-1].used <= g_usnp_h[y-1].used) ? x : y);
+    }
+}
+static void oot_us_link(int j) {
+    const unsigned b = oot_us_bucket(g_usnp_h[j].h);
+    oot_us.next[j] = oot_us.head[b];
+    oot_us.head[b] = (uint16_t)(j + 1);
+    oot_us_touch(j);
+}
+static void oot_us_unlink(int j) {
+    uint16_t *p = &oot_us.head[oot_us_bucket(g_usnp_h[j].h)];
+    while (*p && *p != j + 1) p = &oot_us.next[*p - 1];
+    if (*p) *p = oot_us.next[j];
+}
+static int oot_us_find(uint64_t h) {
+    for (int i = oot_us.head[oot_us_bucket(h)]; i; i = oot_us.next[i-1])
+        if (g_usnp_h[i-1].h == h) return i-1;
+    return -1;
+}
+static int oot_us_enable(void) {
+    if (!nvnh_oot_gpu_active()) { oot_us.valid = 0; return 0; }
+    if (!oot_us.valid) {
+        memset(&oot_us, 0, sizeof oot_us);
+        for (int i = 0; i < g_usnp_hn; ++i) oot_us_link(i);
+        oot_us.valid = 1;
+    }
+    return 1;
+}
+#endif
 static int usnp_h_slot(void) {   // under g_usnp_mu
     if (g_usnp_hn < USNP_HS) return g_usnp_hn++;
     int best = 0;
@@ -2408,11 +2457,26 @@ static void ubosnap_ended(const void *c, uint64_t h) {
     pthread_mutex_lock(&g_usnp_mu);
     const int k = usnp_cb_find(c, 0);
     if (k >= 0) {
-        int j = usnp_h_find(h);
-        if (j < 0) j = usnp_h_slot();
+        int j;
+#if defined(DM_SNAPRYU)
+        const int indexed = oot_us_enable();
+        if (indexed) {
+            j = oot_us_find(h);
+            if (j >= 0) oot_us_unlink(j);
+            else if (g_usnp_hn < USNP_HS) j = g_usnp_hn++;
+            else { j = oot_us.winner[1] - 1; oot_us_unlink(j); }
+        } else
+#endif
+        {
+            j = usnp_h_find(h);
+            if (j < 0) j = usnp_h_slot();
+        }
         g_usnp_h[j].used = g_usnp_clock;
         free(g_usnp_h[j].e); g_usnp_h[j].h = h; g_usnp_h[j].n = g_usnp_cb[k].n; g_usnp_h[j].e = NULL;
         if (g_usnp_cb[k].n) { g_usnp_h[j].e = malloc(sizeof(usnp_ent) * (size_t)g_usnp_cb[k].n); if (g_usnp_h[j].e) memcpy(g_usnp_h[j].e, g_usnp_cb[k].e, sizeof(usnp_ent) * (size_t)g_usnp_cb[k].n); else g_usnp_h[j].n = 0; }
+#if defined(DM_SNAPRYU)
+        if (indexed) oot_us_link(j);
+#endif
         g_usnp_cb[k].n = 0; g_usnp_cb[k].h = h;
     }
     pthread_mutex_unlock(&g_usnp_mu);
@@ -2424,10 +2488,21 @@ static void ubosnap_take(int nh, const NVNcommandHandle *hs) {
     if (!g_usnp_ring) g_usnp_ring = malloc(USNP_RING);
     static struct { uint64_t a, n, ref, gen; } seen[USNP_SEEN]; static uint64_t gen; gen++;
     uint64_t bytes = 0;
+#if defined(DM_SNAPRYU)
+    const int indexed = oot_us_enable();
+#endif
     for (int j = 0; j < nh && g_usnp_ring; j++) {
-        const int k = usnp_h_find((uint64_t)hs[j]); g_usnp_handles++;
+#if defined(DM_SNAPRYU)
+        const int k = indexed ? oot_us_find((uint64_t)hs[j]) : usnp_h_find((uint64_t)hs[j]);
+#else
+        const int k = usnp_h_find((uint64_t)hs[j]);
+#endif
+        g_usnp_handles++;
         if (k < 0) { g_usnp_unknown++; continue; }
         g_usnp_h[k].used = ++g_usnp_clock;
+#if defined(DM_SNAPRYU)
+        if (indexed) oot_us_touch(k);
+#endif
         for (int q = 0; q < g_usnp_h[k].n; q++) {
             const uint64_t a = g_usnp_h[k].e[q].a, n = g_usnp_h[k].e[q].n; uint64_t ref = 0;
             uint32_t s = (uint32_t)((((a >> 4) ^ (n * 0x9E3779B97F4A7C15ull)) * 0x9E3779B97F4A7C15ull) >> 50) & (USNP_SEEN - 1);
@@ -2779,6 +2854,26 @@ static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond
 uint64_t nvn_fence_now(void) { return atomic_load(&g_api_issued); }   // "everything submitted so far"
 // regver: gfx_vk_tex.c keeps each ID's earlier registrations with the jobs queued when each was made and gives a replayed job the newest made before it was queued. DM_VK_TEX_VERSIONS=0: off
 static _Atomic uint64_t g_replaying_job;
+#if defined(DM_SNAPRYU)
+// Replay keeps sole ownership of the queue. Only let the guest start preparing
+// one frame while the last submit immediately ahead of this present is waiting
+// on its own Sharp copy. Never advance pdone, acquire fences or presentation.
+static uint64_t oot_pack_api;
+void nvn_oot_pack_submitted(void) {
+    if (pthread_mutex_trylock(&g_s46_mu)) return;
+    oot_pack_api = atomic_load(&g_replaying_job);
+    if (oot_pack_api) pthread_cond_broadcast(&g_s46_cv);
+    pthread_mutex_unlock(&g_s46_mu);
+}
+static int oot_can_prepare(uint64_t ticket) {
+    if (!oot_pack_api || g_s46_mode != 1 || g_s46_pdone + 1 != ticket ||
+        g_s46_head - g_s46_tail != 2) return 0;
+    const s46_job *draw = &g_s46_q[g_s46_tail % S46_Q];
+    const s46_job *present = &g_s46_q[(g_s46_tail + 1) % S46_Q];
+    return draw->kind == 0 && draw->api == oot_pack_api &&
+           present->kind == 1 && present->ptk == ticket;
+}
+#endif
 static int regver_on(void) {
     static int v = -1;
     if (v < 0) {
@@ -4370,6 +4465,14 @@ static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
         const uint64_t kfirst = kslice > 500000ull ? 500000ull : kslice;
         int p_n = 0;
         while (g_s46_pdone + present_lead < j.ptk) {
+#if defined(DM_SNAPRYU)
+            if (oot_can_prepare(j.ptk)) {
+                static unsigned overlap;
+                if (++overlap == 1 || overlap % 60 == 0)
+                    LOG("[nvn] OoT R18: guest preparation during Sharp wait %u", overlap);
+                break;
+            }
+#endif
             if (ks) {
                 uint64_t sl = p_n ? kslice : kfirst;
                 pthread_mutex_unlock(&g_s46_mu);

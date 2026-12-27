@@ -123,7 +123,10 @@ Id BroadcastLane(EmitContext& ctx, Id value, u32 lane) {
         return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value,
                                               ctx.Const(lane));
     }
-    if (!UseShuffleFallback(ctx)) {
+    // Longshot uses a uniform read per guest warp for fixed lanes. On Turnip
+    // absolute shuffles may serialize a different relative offset per lane.
+    // Only the immediate, unsegmented case reaches this helper.
+    if (!ctx.oot_fixed_broadcast && !UseShuffleFallback(ctx)) {
         return ShuffleAbsolute(ctx, value, HostThreadId(ctx, ctx.Const(lane)));
     }
     Id result{

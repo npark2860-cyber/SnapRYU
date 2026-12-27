@@ -5,6 +5,7 @@
 // (GenericEnvironment::Analyze, CityHash64 from the SPH to the self branch), so both paths find the
 // same entries in vulkan.bin.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -130,9 +131,20 @@ typedef struct nvn_eden_bind {
     uint8_t handle_is_pointer;
     uint8_t img_format;              // IMG: the declared format (Shader::ImageFormat: 0 typeless, 5 R32_UINT ...), for its storage view (ootu32)
     uint8_t is_atomic;               // SSBO: the program runs an atomic on it (Eden StorageBufferDescriptor::is_atomic; cbuf 0xFF: an atomic stayed global)
+    uint8_t raw_readonly;            // OoT R3: proven loads only through the raw pool table. Uses the ARM64 padding byte.
     const void* ssbo_desc;           // SSBO: its Shader::StorageBufferDescriptor (immutable while the pipeline lives), for nvn_eden_ssbo_reach
     uint32_t wg[3];                  // compute SSBO: the program's workgroup size (0: not a compute pipeline)
 } nvn_eden_bind;
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#ifdef __cplusplus
+static_assert(sizeof(nvn_eden_bind) == 96 && offsetof(nvn_eden_bind, raw_readonly) == 71 &&
+              offsetof(nvn_eden_bind, ssbo_desc) == 72, "NVN2 ARM64 binding ABI");
+#else
+_Static_assert(sizeof(nvn_eden_bind) == 96 && offsetof(nvn_eden_bind, raw_readonly) == 71 &&
+               offsetof(nvn_eden_bind, ssbo_desc) == 72, "NVN2 ARM64 binding ABI");
+#endif
+#endif
 
 int nvn_eden_ssbo_reach(const nvn_eden_bind* bind, const uint32_t* grid, uint64_t* bytes);
 

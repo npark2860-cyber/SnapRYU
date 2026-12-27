@@ -44,6 +44,10 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nvn/oot_foliage.h"
+#include "video_core/nvn/oot_scaled_index.h"
+#include "video_core/nvn/oot_record_product.h"
+#include "common/oot_longshot.h"
+#include "common/oot_compute.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -106,6 +110,21 @@ void S22KeyNote(char path, const Vulkan::GraphicsPipelineCacheKey& key) {
     std::fflush(out);
 }
 using Shader::Backend::SPIRV::EmitSPIRV;
+
+bool OotClusteredMax(const Device& device, VkShaderStageFlagBits stage) {
+    if (!device.IsNvnHostDevice() || device.GetDriverID() != VK_DRIVER_ID_MESA_TURNIP ||
+        !Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID()) ||
+        !(device.GetSubgroupSupportedStages() & stage) ||
+        !device.IsSubgroupFeatureSupported(VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ||
+        !device.IsSubgroupFeatureSupported(VK_SUBGROUP_FEATURE_CLUSTERED_BIT)) {
+        return false;
+    }
+    VkPhysicalDeviceSubgroupSizeControlProperties sizes{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sizes};
+    device.GetPhysical().GetProperties2(props);
+    return sizes.minSubgroupSize >= 32;
+}
 using Shader::Maxwell::ConvertLegacyToGeneric;
 using Shader::Maxwell::GenerateGeometryPassthrough;
 using Shader::Maxwell::MergeDualVertexPrograms;
@@ -1419,7 +1438,63 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                              p, writes.load(std::memory_order_relaxed));
             }
         }
-        std::vector<u32> code{EmitSPIRV(profile, runtime_info, program, binding)};
+        const bool oot_task = key.unique_hashes[index] == 0x79fd427114935ab3ULL &&
+            program.stage == Shader::Stage::Task && OotClusteredMax(device, VK_SHADER_STAGE_TASK_BIT_EXT);
+        // The two v131072 moss pipelines share a task stage, but have distinct
+        // mesh and fragment programs. Check the actual pipeline keys, including
+        // the mesh metadata, rather than hashes of the decoded instruction bytes.
+        const bool oot_mesh = program.stage == Shader::Stage::Mesh && index == 3 &&
+            key.unique_hashes[2] == 0x79fd427114935ab3ULL &&
+            ((key.unique_hashes[3] == 0x0cc031e47b91a78bULL &&
+              key.unique_hashes[5] == 0xc4a9495a97b2ae03ULL) ||
+             (key.unique_hashes[3] == 0x8e34941dd14fee7dULL &&
+              key.unique_hashes[5] == 0x4b0ca12cb55286d7ULL)) &&
+            program.workgroup_size == std::array<u32, 3>{32, 1, 1} &&
+            program.shared_memory_size == 0 && host_info.nvn2_gmem_map &&
+            device.IsSubgroupFeatureSupported(VK_SUBGROUP_FEATURE_VOTE_BIT) &&
+            device.IsSubgroupFeatureSupported(VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
+            OotClusteredMax(device, VK_SHADER_STAGE_MESH_BIT_EXT);
+        const bool oot_clusters = oot_task || oot_mesh;
+        // The leaf mesh, model vertex program and fluid fragment program
+        // share the same unsigned element-address calculation as moss.
+        const u64 stage_hash = key.unique_hashes[index];
+        const bool oot_index = (stage_hash == 0x4c5be4f3cf16ac13ULL &&
+                                key.unique_hashes[5] == 0x1917b5b970b5f601ULL) ||
+                               (stage_hash == 0xbf5b5d00c996b5c4ULL &&
+                                (key.unique_hashes[5] == 0x8c425de2a5b782b6ULL ||
+                                 key.unique_hashes[5] == 0x91f539a6c54c97dbULL)) ||
+                               (stage_hash == 0xc72b6ea746c00433ULL &&
+                                key.unique_hashes[3] == 0xc36f47d9294e676dULL);
+        bool oot_records{};
+        const bool extra_records = Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID()) &&
+            Common::OotLongshot::ExtraRecordStage(key.unique_hashes, index) &&
+            ((index == 1 && program.stage == Shader::Stage::VertexB) ||
+             (index == 3 && program.stage == Shader::Stage::Mesh) ||
+             (index == 5 && program.stage == Shader::Stage::Fragment));
+        if ((oot_mesh || oot_index || extra_records) && device.IsNvnHostDevice() && host_info.nvn2_gmem_map &&
+            device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP &&
+            Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID())) {
+            const auto folded = VideoCommon::Nvn::FoldOotScaledIndices(program);
+            LOG_INFO(Render_Vulkan, "OoT R7: scaled indices {:016x} count {}", stage_hash, folded);
+            // Model 2430 and the fluid fragment program have different
+            // record layouts. Match the complete graphics stage combination.
+            const auto& h = key.unique_hashes;
+            const bool model = index == 1 && program.stage == Shader::Stage::VertexB &&
+                !h[0] && h[1] == 0xbf5b5d00c996b5c4ULL && !h[2] && !h[3] && !h[4] &&
+                (h[5] == 0x8c425de2a5b782b6ULL || h[5] == 0x91f539a6c54c97dbULL);
+            const bool leaf = index == 3 && program.stage == Shader::Stage::Mesh &&
+                !h[0] && !h[1] && !h[2] && h[3] == 0x4c5be4f3cf16ac13ULL &&
+                !h[4] && h[5] == 0x1917b5b970b5f601ULL;
+            const bool fluid = index == 5 && program.stage == Shader::Stage::Fragment &&
+                !h[0] && !h[1] && h[2] == 0x1776c0973ce4bbd1ULL &&
+                h[3] == 0xc36f47d9294e676dULL && !h[4] && h[5] == 0xc72b6ea746c00433ULL;
+            oot_records = (model || fluid || leaf || extra_records) && profile.support_int64;
+            if (oot_records) {
+                const auto products = VideoCommon::Nvn::FoldOotRecordProducts(program);
+                LOG_INFO(Render_Vulkan, "OoT R8: products {:016x} count {}", stage_hash, products);
+            }
+        }
+        std::vector<u32> code{EmitSPIRV(profile, runtime_info, program, binding, oot_clusters, oot_records)};
         S67::g_front.b += S67::Now() - s67_b0;   // s67: runtime info + SPIR-V
 #if SNAPRYU_DIAGNOSTICS
         if (ShaderRecord::Enabled()) [[unlikely]] {
@@ -1936,7 +2011,14 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     const auto storage = device.IsNvnHostDevice()
         ? VideoCommon::Nvn::OotFoliageStorage(Settings::GetCurrentProgramID(), key.unique_hash)
         : Shader::Maxwell::ComputeStorageBufferLayout{};
-    auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info, storage)};
+    auto compute_info = host_info;
+    if (device.IsNvnHostDevice() && host_info.nvn2_gmem_map &&
+        Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID())) {
+        compute_info.nvn2_oot_store_mask = Common::OotLongshot::ComputeRecordMask(
+            key.unique_hash, env.WorkgroupSize(), env.SharedMemorySize(),
+            device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP);
+    }
+    auto program{TranslateProgram(pools.inst, pools.block, env, cfg, compute_info, storage)};
     if (storage.count) {
         LOG_INFO(Render_Vulkan, "OoT foliage compute {:016x}: {} storage buffers at c0+{:#x}",
                  key.unique_hash, storage.count, storage.base);
@@ -2001,7 +2083,25 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
         }
     }
     const auto s67c_t3 = S67Clock::now();
-    std::vector<u32> code{EmitSPIRV(profile, program)};
+    Shader::Backend::Bindings oot_binding;
+    const bool oot_clusters = compute_info.nvn2_oot_store_mask != 0 &&
+        device.IsSubgroupFeatureSupported(VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
+        OotClusteredMax(device, VK_SHADER_STAGE_COMPUTE_BIT);
+    if (oot_clusters) {
+        LOG_INFO(Render_Vulkan, "OoT R6: compute warp ops {:016x}, store mask {:#x}",
+                 key.unique_hash, compute_info.nvn2_oot_store_mask);
+    }
+    const bool oot_reads = device.IsNvnHostDevice() && host_info.nvn2_gmem_map &&
+        Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID()) && profile.support_int64 &&
+        device.GetDriverID() == VK_DRIVER_ID_MESA_TURNIP && program.stage == Shader::Stage::Compute &&
+        Common::OotLongshot::ComputeReadRecords(key.unique_hash, env.WorkgroupSize(), env.SharedMemorySize());
+    if (oot_reads) {
+        const auto scaled = VideoCommon::Nvn::FoldOotScaledIndices(program);
+        const auto products = VideoCommon::Nvn::FoldOotRecordProducts(program);
+        LOG_INFO(Render_Vulkan, "OoT R13: compute reads {:016x}, indices {}, products {}",
+                 key.unique_hash, scaled, products);
+    }
+    std::vector<u32> code{EmitSPIRV(profile, {}, program, oot_binding, oot_clusters, oot_reads)};
 #if SNAPRYU_DIAGNOSTICS
     if (ShaderRecord::Enabled()) [[unlikely]] {
         ShaderRecord::NoteSpirv('c', hash, 0, key.unique_hash, code);

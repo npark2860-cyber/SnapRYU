@@ -9,6 +9,7 @@
 #include <set>
 
 #include "common/logging.h"
+#include "common/oot_longshot.h"
 #include "common/settings.h"
 #include "video_core/host1x/ffmpeg.h"
 #include "video_core/host1x/h264_packet.h"
@@ -268,21 +269,29 @@ struct Nx2VideoDecoder::Impl {
             {static_cast<u32>(f->width), static_cast<u32>(f->height), out_pts, std::move(frame)});
     }
 
-    void ReceiveDav1d(std::vector<Nx2Picture>* pictures) {
+    int ReceiveDav1d(std::vector<Nx2Picture>* pictures, bool single = false) {
         if (dav1d == nullptr) {
-            return;
+            return DAV1D_ERR(EAGAIN);
         }
-        while (true) {
+        do {
             Dav1dPicture pic{};
             const int res = dav1d_get_picture(dav1d, &pic);
             if (res < 0) {
                 if (res != DAV1D_ERR(EAGAIN)) {
                     LOG_WARNING(HW_GPU, "nx2 video: dav1d_get_picture error {}", res);
                 }
-                break;
+                return res;
             }
             PushDav1dPicture(pic, pictures);
+        } while (!single);
+        return 0;
+    }
+
+    void TrackDav1dPts(u64 pts) {
+        if (pending_pts.size() >= 64) {
+            pending_pts.erase(pending_pts.begin());
         }
+        pending_pts.insert(pts);
     }
 
     void SendDav1dPacket(std::span<const u8> data, u64 pts, std::vector<Nx2Picture>* pictures,
@@ -299,10 +308,35 @@ struct Nx2VideoDecoder::Impl {
         std::memcpy(buf, data.data(), data.size());
         if (track_pts) {
             ddata.m.timestamp = static_cast<s64>(pts);
-            if (pending_pts.size() >= 64) {
-                pending_pts.erase(pending_pts.begin());
+        }
+        if (Common::OotLongshot::Active()) {
+            // Longshot: one picture per temporal unit. On EAGAIN we still own the same
+            // input. Only a successful submission may contribute a fallback timestamp.
+            int result = DAV1D_ERR(EAGAIN);
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                result = dav1d_send_data(dav1d, &ddata);
+                if (result == 0) {
+                    if (track_pts) {
+                        TrackDav1dPts(pts);
+                    }
+                    ReceiveDav1d(pictures, true);
+                    return;
+                }
+                if (result != DAV1D_ERR(EAGAIN)) {
+                    break;
+                }
+                // A second poll without another submission lets dav1d drain a delayed frame.
+                if (ReceiveDav1d(pictures, true) == DAV1D_ERR(EAGAIN)) {
+                    ReceiveDav1d(pictures, true);
+                }
             }
-            pending_pts.insert(pts);
+            LOG_WARNING(HW_GPU, "nx2 video: OoT dav1d input not accepted (err {}, {}B, pts {})",
+                        result, data.size(), pts);
+            dav1d_data_unref(&ddata);
+            return;
+        }
+        if (track_pts) {
+            TrackDav1dPts(pts);
         }
         while (ddata.sz > 0) {
             const int send_res = dav1d_send_data(dav1d, &ddata);

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+// The movie conversion has already produced display codes. Filter them as-is
+// and use the UNORM storage view of the game's sRGB image.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D movie;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D screen;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(screen);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec2 uv = (vec2(pixel) + vec2(0.5)) / vec2(size);
+    imageStore(screen, pixel, textureLod(movie, uv, 0.0));
+}

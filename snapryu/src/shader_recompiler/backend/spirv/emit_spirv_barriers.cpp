@@ -11,7 +11,7 @@ void MemoryBarrier(EmitContext& ctx, spv::Scope scope) {
         spv::MemorySemanticsMask::WorkgroupMemory | spv::MemorySemanticsMask::AtomicCounterMemory |
         spv::MemorySemanticsMask::ImageMemory};
     if ((ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) &&
-        !ctx.runtime_info.mesh_as_compute) {
+        !ctx.runtime_info.mesh_as_compute && !ctx.oot_mesh_workgroup_outputs) {
         semantics = semantics | spv::MemorySemanticsMask::OutputMemory;
     }
     ctx.OpMemoryBarrier(ctx.Const(static_cast<u32>(scope)), ctx.Const(static_cast<u32>(semantics)));
@@ -24,7 +24,7 @@ void EmitBarrier(EmitContext& ctx) {
     auto memory_semantics{spv::MemorySemanticsMask::AcquireRelease |
                           spv::MemorySemanticsMask::WorkgroupMemory};
     if ((ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) &&
-        !ctx.runtime_info.mesh_as_compute) {
+        !ctx.runtime_info.mesh_as_compute && !ctx.oot_mesh_workgroup_outputs) {
         memory_semantics = memory_semantics | spv::MemorySemanticsMask::OutputMemory;
     }
     if (ctx.requires_coherent_global_memory) {

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <QAbstractItemView>
+#include <QActionGroup>
 #include <QApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -15,6 +16,7 @@
 #include <QList>
 #include <QListView>
 #include <QMenu>
+#include <QMessageBox>
 #include <QScrollBar>
 #include <QScroller>
 #include <QScrollerProperties>
@@ -35,6 +37,7 @@
 #include "yuzu/game/game_grid.h"
 #include "yuzu/game/game_list.h"
 #include "yuzu/game/game_tree.h"
+#include "yuzu/game/oot_longshot_config.h"
 #include "yuzu/game/search_field.h"
 #include "yuzu/main_window.h"
 #include "yuzu/util/controller_navigation.h"
@@ -453,6 +456,29 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     QAction* start_game = context_menu.addAction(tr("Start Game"));
     QAction* start_game_global =
         context_menu.addAction(tr("Start Game without Custom Configuration"));
+    if (program_id == Common::OotLongshot::ProgramId) {
+        using Common::OotLongshot::Mode;
+        auto* menu = context_menu.addMenu(tr("Longshot · 3D (NCE + NVN2)"));
+        auto* group = new QActionGroup(menu);
+        const auto current = OotLongshotConfig::Read();
+        const auto add_mode = [&](Mode mode, const QString& label) {
+            auto* action = menu->addAction(label);
+            group->addAction(action);
+            action->setCheckable(true);
+            action->setChecked(current == mode);
+            connect(action, &QAction::triggered, this, [this, mode] {
+                if (!OotLongshotConfig::Save(mode)) {
+                    QMessageBox::warning(this, tr("Longshot"), tr("Could not save the game settings."));
+                }
+            });
+        };
+        add_mode(Mode::Reduced, tr("75% (Longshot · 720p docked)"));
+        add_mode(Mode::Performance, tr("50% (Performance · 720p docked)"));
+        add_mode(Mode::Full, QStringLiteral("100%"));
+        add_mode(Mode::Auto, tr("Auto (dynamic resolution)"));
+        menu->addSeparator();
+        add_mode(Mode::Off, tr("Off (SnapRYU default)"));
+    }
     context_menu.addSeparator();
     QAction* open_save_location = context_menu.addAction(tr("Open Save Data Location"));
     QAction* open_mod_location = context_menu.addAction(tr("Open Mod Data Location"));

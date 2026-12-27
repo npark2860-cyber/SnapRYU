@@ -503,6 +503,11 @@ static void x_read(void) { ctl_poll(); int r136_np = g_sub_pass; g_sub_pass = 0;
     (void)rd_on(); }
 // ---------------- conditional rendering (profile render_cond) ----------------
 #define RC_PEND 256
+#if defined(DM_SNAPRYU)
+#include "oot_replay.h"
+static oot_reports g_oot_reports;
+_Static_assert(RC_PEND == 256, "OoT report index capacity");
+#endif
 static struct { uint64_t addr; int kind; } g_rc_pend[RC_PEND]; static int g_rc_npend;   // reports replayed in this submission: kind 1 = timestamp (counter 0), 2 = another counter (unknown)
 // r52: a condition on a samples-passed report (r50's real occlusion queries) is evaluated from its value once the submission that last reported there has completed.
 // timestamp: 0 = occlusion/other report, 1 = timestamp report, 2 = overwritten by a buffer copy/clear/update (read guest memory directly).
@@ -567,6 +572,14 @@ static void rc_note(uint64_t a, int kind, uint64_t rs) {   // kind 1 = timestamp
     const int keyed = kind == 2 && g_occ2 < 2 && vk_occ_keyed_on();
     uint64_t fence = kind == 1 || (kind == 2 && (vk_oq_real() || keyed)) ? mtl_last_fence() + 1 : ~0ull;
     rc_occ_set(a, fence, kind == 1, kind == 2 ? rs : 0);
+#if defined(DM_SNAPRYU)
+    if (g_oot_reports.active) {
+        for (int j = g_oot_reports.head[oot_bucket(a >> 4)]; j; j = g_oot_reports.prev[j-1]) {
+            if (g_rc_pend[j-1].addr == a) { g_rc_pend[j-1].kind = kind; return; }
+        }
+        if (g_rc_npend < RC_PEND) oot_reports_add(&g_oot_reports, g_rc_npend, a);
+    } else
+#endif
     for (int i = 0; i < g_rc_npend; i++) if (g_rc_pend[i].addr == a) { g_rc_pend[i].kind = kind; return; }
     if (g_rc_npend < RC_PEND) { g_rc_pend[g_rc_npend].addr = a; g_rc_pend[g_rc_npend++].kind = kind; }
 }
@@ -579,7 +592,15 @@ static void cnt_note(int rep, uint64_t t, uint64_t ad) {
 }
 static int rc_value(uint64_t a, uint64_t *v) {   // 0 = unknown at replay time
     if (vk_occ_report_words(a, 8)) vk_rpt_flush();   // replay2: flush any replay-time report covering this counter before reading memory
-    for (int i = g_rc_npend - 1; i >= 0; i--) {
+    int start = g_rc_npend - 1;
+#if defined(DM_SNAPRYU)
+    if (g_oot_reports.active) {
+        int j = g_oot_reports.head[oot_bucket(a >> 4)];
+        while (j && g_rc_pend[j-1].addr != a) j = g_oot_reports.prev[j-1];
+        start = j-1;
+    }
+#endif
+    for (int i = start; i >= 0; i--) {
         if (g_rc_pend[i].addr == a) {
             if (g_rc_pend[i].kind == 1) { *v = 0; return 1; }
             if (g_rc_pend[i].kind == 2 && g_occ2 < 2 && vk_occ_keyed_on()) { *v = *(const volatile uint64_t *)(uintptr_t)a; return 1; }
@@ -732,12 +753,37 @@ static void s61_log(void) {   // s61: every 2 s, at a submission's start when DM
     sent0 = g_s61_sent; ns0 = g_s61_sub_ns; g_s61_subs = g_s61_cuts = g_s61_cutdraws = g_s61_refused = g_s61_cap = 0; g_s61_t0 = t;
 }
 static int g_pass_mesh = -1;
+#if defined(DM_SNAPRYU)
+#include "gfx_vk_oot_pass.h"
+// The long compute-only NVN submit has no begin_pass to trigger S61.
+// Count work only within this submission, on the replay thread.
+static uint64_t g_oot_dispatch_base;
+static int g_oot_first_compute;
+static int g_oot_chunk_budget;
+int vk_oot_sharp_playing(void);
+// Frame and fence of the OoT compute prefix. Both are owned by replay.
+static uint64_t g_oot_compute_frame, g_oot_compute_fence;
+#endif
 void vk_exec_reset(void) {   // a new submission: NVN state persists on its queue (vq_state), open pass/epoch reset here
     s61_log();   // s61 (the counters of the submission before)
     g_s64_pend = 0; g_s64_pwrite = 0;   // s64: a new submission has no pass
     static int inited; if (!inited) { inited = 1; state_reset(); prewarm_start(); }
     g_rc_npend = 0; g_pass_mesh = -1; g_rcg_cb = VK_NULL_HANDLE;
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; g_set_epoch++; x_read();
+#if defined(DM_SNAPRYU)
+    oot_pass_reset();
+    oot_reports_reset(&g_oot_reports, nvnh_oot_gpu_active() && vk_eden_mode());
+    // Large geometry bursts starve the GPU before the Sharp input is due.
+    // Only use existing pass boundaries, with the driver's LRZ fixup enabled.
+    g_oot_chunk_budget = vk_oot_sharp_playing() && vk_eden_mode() && g_lrz_touch &&
+        !g_x_cutany && g_x_cbdraws == 128 && g_s61_maxcut >= 8 &&
+        dm_env_bool("DM_VK_SUBMIT_SPLIT", 1) && dm_env_bool("SNAPRYU_OOT_CHUNKS", 1) ?
+        (dm_env_bool("SNAPRYU_OOT_GEOMETRY_WINDOW", 1) ? 4 : 1) : 0;
+    g_oot_dispatch_base = g_vkst.dispatches;
+    g_oot_first_compute = nvnh_oot_gpu_active() && vk_eden_mode() &&
+        g_x_cbdraws > 0 && g_s61_maxcut > 0 && dm_env_bool("DM_VK_SUBMIT_SPLIT", 1) &&
+        dm_env_bool("SNAPRYU_OOT_EARLY_COMPUTE", 1);
+#endif
 }
 
 // ---------------- render passes ----------------
@@ -1445,6 +1491,12 @@ void vk_end_pass(void) {
     if (g_x_listpasses && S.pass_open == 1) { Dl_info di; void *ra = __builtin_return_address(0); uintptr_t base = dladdr((void *)vk_end_pass, &di) ? (uintptr_t)di.dli_fbase : 0; VKLOG("    ended from %#llx (%llu draws)", (unsigned long long)((uintptr_t)ra - base), (unsigned long long)g_pass_draws); }   // (DM_VK_TRACE_PASS=-2: who ends each pass)
     if (S.pass_open == 2 && P_cleared) (void)pass_commit();   // only clears: the pass still runs, for its load ops
     const int o2end = S.pass_open == 1 && g_occ2 >= 2;
+#if defined(DM_SNAPRYU)
+    if (S.pass_open) {
+        oot_pass_finish(S.pass_open == 1 && g_pass_draws && g_pass_mesh == 0 &&
+                        !g_tf_in_pass && !g_s64_pwrite && !g_s64_fb && !s64p);
+    }
+#endif
     if (S.pass_open == 1) { g_vk_pends++; rcg_end(); vk_oq_pass_end(); if (S.rp_pass) vkCmdEndRenderPass(vk_cmd()); else vkCmdEndRendering(vk_cmd()); void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));  pass_dump(); expo_grab(); ind_grab(); xprobe_pass_end(); if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) { setenv("DM_VK_TRACE_PASS", "-1", 1); g_x_tracepass = -1; } }
     if (S.pass_open == 1) {   // s64a: a pass ends: by which op, how many draws, and the pass after a barrier-ended one
         uint64_t d = g_pass_draws; g_s64_passes++; g_s64_end[g_xo_op < 64 ? g_xo_op : 63]++;
@@ -1479,7 +1531,7 @@ static void pass_set_layered(int lay) {
     g_pass_layered = lay; P_ri.layerCount = nl != UINT32_MAX && nl > 1 ? nl : 1;
     if (P_ri.layerCount > 1) { uint64_t c = ++g_layered_n; if (c <= 2 || !(c & (c - 1))) VKLOG("r76: layered pass %ux%u: %u layers for a shader that writes gl_Layer (%llu so far; DM_VK_LAYERED=0 off)", S.pass_w, S.pass_h, P_ri.layerCount, (unsigned long long)c); }
 }
-static int begin_pass(void) {
+static int begin_pass(int direct_draw) {
     if (S.pass_open) return 1;
     int psplit = g_psplit_now; g_psplit_now = 0;   // a pass split (prepare_draw): taken before any early return, so the flag never forces a later pass's cut
     VkCommandBuffer cb = vk_cmd();
@@ -1525,8 +1577,34 @@ static int begin_pass(void) {
     if (!have) { VKRED_ONCE(30, "draw with no usable render target: skipped"); return 0; }
     static uint64_t g_cuts; int cut_touch = 0;
     vkimg_t *dim = NULL; if (da.imageView) vk_tex_view(&S.rt_dep, S.rt_has_dview ? &S.rt_dview : NULL, 0xff, 0, VK_VIEW_ATTACHMENT, &dim);
-    if (!psplit && g_x_cbdraws > 0 && g_cb_draws >= g_x_cbdraws && dim && dim->depth_sub == g_set_epoch && !g_x_cutany) g_s61_refused++;   // s61: a cut was due, the depth rule refused it
-    if (psplit || (g_x_cbdraws > 0 && g_cb_draws >= g_x_cbdraws && (!dim || dim->depth_sub != g_set_epoch || g_x_cutany))) {   // (a pass split: prepare_draw checked the depth rule and the part budget)
+    int allow_depth_boundary = g_x_cutany;
+#if defined(DM_SNAPRYU)
+    // R21: keep feeding the queue while the tail of a large draw submission
+    // is recorded. The last cut keeps the original, wider R19 threshold.
+    // No open pass, reordering, extra frame in flight or shorter Sharp fence.
+    if (g_oot_chunk_budget && !psplit &&
+        g_cb_draws >= (g_oot_chunk_budget > 1 ? 224 : 384) && g_ord_parts >= 1 &&
+        g_ord_parts < g_s61_maxcut - 2 && dim && dim->depth_sub == g_set_epoch &&
+        !g_tf_on && !g_rcg_cb && !S.pass_open && !S.rast_discard && dim->samples <= 1) {
+        extern _Thread_local void (*vk_oot_stage_flush)(VkCommandBuffer);
+        int vk_cmd_parts_left(void);
+        if (!vk_oot_stage_flush && vk_cmd_parts_left() > 3 && vk_oot_sharp_playing()) {
+            static int reported;
+            if (!reported) {
+                reported = 1;
+                VKLOG("OoT R19: early geometry after %d draws at pass boundary", g_cb_draws);
+            }
+            allow_depth_boundary = 1;
+            if (g_oot_chunk_budget == 4) {
+                static int window_reported;
+                if (!window_reported) { window_reported = 1; VKLOG("OoT R21: Sharp pass boundary window active"); }
+            }
+            --g_oot_chunk_budget;
+        }
+    }
+#endif
+    if (!psplit && g_x_cbdraws > 0 && g_cb_draws >= g_x_cbdraws && dim && dim->depth_sub == g_set_epoch && !allow_depth_boundary) g_s61_refused++;   // s61: a cut was due, the depth rule refused it
+    if (psplit || (g_x_cbdraws > 0 && g_cb_draws >= g_x_cbdraws && (!dim || dim->depth_sub != g_set_epoch || allow_depth_boundary))) {   // (a pass split: prepare_draw checked the depth rule and the part budget)
         void vk_cmd_split(void); if (g_x_landcut) vk_ubd_land(vk_cmd());
         if (psplit) vk_cmd_split(); else if (g_ord_parts < g_s61_maxcut) { vk_cmd_split(); g_ord_parts++; g_s61_cuts++; g_s61_cutdraws += g_cb_draws; } else g_s61_cap++;
         g_cb_draws = 0; cb = vk_cmd(); g_cuts++;
@@ -1536,7 +1614,18 @@ static int begin_pass(void) {
       for (int i = 0; i < ncol; i++) if (ca[i].imageView) { vkimg_t *im2; vk_tex_view(&S.rt_col[i], S.rt_has_cview[i] ? &S.rt_cview[i] : NULL, 0xff, 0, VK_VIEW_ATTACHMENT, &im2); cs[i] = im2 ? im2->samples : 0; if (cs[i] > 1) any = 1; if (!s0) s0 = cs[i]; else if (cs[i] != s0) mis = 1; }
       if (da.imageView) { vkimg_t *im2; vk_tex_view(&S.rt_dep, S.rt_has_dview ? &S.rt_dview : NULL, 0xff, 0, VK_VIEW_ATTACHMENT, &im2); cs[8] = im2 ? im2->samples : 0; if (cs[8] > 1) any = 1; if (s0 && cs[8] != s0) mis = 1; }
       if ((any || mis) && n < 10) { n++; VKLOG("pass %ux%u samples: colour %u %u %u %u, depth %u%s", w, h, cs[0], cs[1], cs[2], cs[3], cs[8], mis ? " MISMATCH" : ""); } }
-    if (!g_x_nobar) vk_img_barrier_all(cb);
+    if (!g_x_nobar) {
+#if defined(DM_SNAPRYU)
+        // A depth pass can run an LRZ transfer before its first draw. Whole
+        // attachment clears can likewise turn into transfer commands.
+        const int track_source = ncol && !g_tf_on && !S.rast_discard;
+        oot_pass_start(cb, direct_draw && track_source && !da.imageView &&
+                           !psplit && !cut_touch, track_source);
+#else
+        (void)direct_draw;
+        vk_img_barrier_all(cb);
+#endif
+    }
     if (cut_touch) lrz_touch(dim, 1);   // (after the barrier: the earlier command buffer's depth writes come first)
     if (g_x_depth) { da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
     if (g_x_color) for (int i = 0; i < ncol; i++) ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -1657,7 +1746,7 @@ static int clear_draw(int idx, uint32_t cmask, const uint32_t *bits, int ft, int
 }
 static void clear_color(const p_clear_color *c) {
     const int rd = g_rdiag > 0; if (rd) rd_start();
-    if (!begin_pass()) return;
+    if (!begin_pass(0)) return;
     if (rd) rd_mark(50);
     if (c->index < 0 || c->index >= S.ncol || S.cfmt[c->index] == VK_FORMAT_UNDEFINED) return;
     if (!c->mask) return;
@@ -1680,7 +1769,7 @@ static void clear_color(const p_clear_color *c) {
 }
 static void clear_ds(const p_clear_ds *c) {
     const int rd = g_rdiag > 0; if (rd) rd_start();
-    if (!begin_pass() || !S.daspect) return;
+    if (!begin_pass(0) || !S.daspect) return;
     if (rd) rd_mark(55);
     VkImageAspectFlags as = (c->depth_mask ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (c->stencil_mask && (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     as &= S.daspect; if (!as) return;
@@ -1961,14 +2050,7 @@ static uint64_t c2_handle(int st, int off) {   // the driver's handle table c2, 
 const uint8_t *nvn_ubosnap_get2(uint64_t ref, uint64_t a, uint64_t n, uint32_t **state);
 extern uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail);
 static uint64_t g_ubrb[2];
-static void ubo_read_bound(int st, int reg, uint64_t off, uint64_t n, uint8_t *dst) {
-    const p_bind_buf *u = st >= 0 && st < 6 && reg >= 0 && reg < 16 ? &S.ubo[st][reg] : NULL;
-    if (!u || !u->addr) { memset(dst, 0, n); return; }
-    uint64_t ua = u->addr;
-    if (!vk_pool_of(ua + off, n) && dm_sdk_ounce()) {
-        uint64_t av = 0, pa = nvn_vpool_phys(ua + off, &av);
-        if (pa && av >= n && vk_pool_of(pa, n)) { vk_ubd_read(pa, n, dst); return; }
-    }
+static inline void ubo_read_resident(int st, int reg, uint64_t ua, uint64_t off, uint64_t n, uint8_t *dst) {
     const uint8_t *sn = S.ubo_snap[st][reg] ? nvn_ubosnap_get2(S.ubo_snap[st][reg], ua, off + n, NULL) : NULL;
     if (sn) {
         vk_ubd_read_from(ua + off, n, dst, sn + off);
@@ -1979,9 +2061,48 @@ static void ubo_read_bound(int st, int reg, uint64_t off, uint64_t n, uint8_t *d
         vk_ubd_read(ua + off, n, dst);
     }
 }
+static void ubo_read_bound(int st, int reg, uint64_t off, uint64_t n, uint8_t *dst) {
+    const p_bind_buf *u = st >= 0 && st < 6 && reg >= 0 && reg < 16 ? &S.ubo[st][reg] : NULL;
+    if (!u || !u->addr) { memset(dst, 0, n); return; }
+    uint64_t ua = u->addr;
+    if (!vk_pool_of(ua + off, n) && dm_sdk_ounce()) {
+        uint64_t av = 0, pa = nvn_vpool_phys(ua + off, &av);
+        if (pa && av >= n && vk_pool_of(pa, n)) { vk_ubd_read(pa, n, dst); return; }
+    }
+    ubo_read_resident(st, reg, ua, off, n, dst);
+}
+#if defined(DM_SNAPRYU)
+// Computed texture handles repeatedly read adjacent 32-bit words. Remember
+// only addressability in direct imports already used by this submission.
+// No pointers or guest data are cached. Shadows and virtual mappings retain
+// their per-access synchronization and address translation.
+static int oot_word_resident(uint64_t a) {
+    static struct { uint64_t epoch, lo, hi; uint32_t gen; } pages[256];
+    const unsigned k = (unsigned)(((a >> 12) * UINT64_C(0x9e3779b97f4a7c15)) >> 56);
+    const uint32_t gen = vk_pool_gen();
+    if (pages[k].epoch == g_set_epoch && pages[k].gen == gen &&
+        a >= pages[k].lo && a <= pages[k].hi) return 1;
+    const vkpool_t *pool = vk_pool_of(a, 4);
+    if (pool && pool->zero_copy && !pool->shadow && !pool->bridge && pool->hi >= 4) {
+        pages[k].lo = pool->lo;
+        pages[k].hi = pool->hi - 4;
+        pages[k].gen = gen;
+        pages[k].epoch = g_set_epoch;
+    }
+    return pool != NULL;
+}
+#endif
 static uint32_t ubo_word(int st, int reg, int off) {
     const p_bind_buf *u = reg >= 0 && reg < 16 ? &S.ubo[st][reg] : NULL; uint32_t v = 0;
     if (!u || !u->addr || off < 0 || (uint64_t)off + 4 > (u->size ? u->size : 4)) return 0;
+#if defined(DM_SNAPRYU)
+    if (st < 5 && nvnh_oot_gpu_active()) {
+        if (oot_word_resident(u->addr + (uint64_t)off)) {
+            ubo_read_resident(st, reg, u->addr, (uint64_t)off, 4, (uint8_t *)&v);
+            return v;
+        }
+    } else
+#endif
     if (vk_pool_of(u->addr + (uint64_t)off, 4)) {
         ubo_read_bound(st, reg, (uint64_t)off, 4, (uint8_t *)&v);
         return v;
@@ -2220,6 +2341,21 @@ static const uint8_t *ubosnap_bytes(int st, int reg, uint64_t a, uint64_t n) {
     const uint64_t ref = S.ubo_snap[st][reg]; if (!ref) return NULL;
     uint32_t *state = NULL; const uint8_t *sn = nvn_ubosnap_get2(ref, a, n, &state);
     if (!sn) { __atomic_fetch_add(&g_usnp_n[3], 1, __ATOMIC_RELAXED); return NULL; }
+#if defined(DM_SNAPRYU)
+    // In OoT these two c3 ranges are rewritten between enqueue and GPU
+    // consumption. Equality at the CPU bind is not a lifetime guarantee.
+    // Use the validated submit copy through cbuf_desc's per-fence scratch
+    // path, including the same deferred-update overlay as the CPU reader.
+    if (reg == 0 && ((st == 5 && n == 0x3500) || (st == 0 && n == 0x10000)) &&
+        nvnh_oot_gpu_active() && vk_eden_mode()) {
+        static unsigned seen;
+        if (!(seen & (1u << st))) {
+            seen |= 1u << st;
+            VKLOG("OoT R12: bound submit snapshot for stage %d c3 (%llu bytes)", st, (unsigned long long)n);
+        }
+        return sn;
+    }
+#endif
     uint32_t s = __atomic_load_n(state, __ATOMIC_ACQUIRE);
     if (!s) {
         s = memcmp(sn, (const void *)(uintptr_t)a, (size_t)n) ? 2 : 1; __atomic_store_n(state, s, __ATOMIC_RELEASE);
@@ -2234,10 +2370,29 @@ static const uint8_t *ubosnap_bytes(int st, int reg, uint64_t a, uint64_t n) {
 }
 extern uint64_t g_ubd_gen;
 static struct { uint64_t epoch, addr, size, snap, ubd; uint32_t pgen; VkDescriptorBufferInfo bi; } g_ubo_memo[6][16];
+#if defined(DM_SNAPRYU)
+// OoT's fullscreen lighting and final composite use c3 for per-draw
+// constants. Nested lists can have no submit marker for this small block.
+static inline int oot_light_c3(const vkshader_t *s) {
+    if (!s) return 0;
+    switch (s->key) {
+    case UINT64_C(0x5e44f9078a8a29dc): // tree shadow
+    case UINT64_C(0x741cf40fbb5702f5): // local shadow
+    case UINT64_C(0x888c1068ac8f7043): // fog composite
+    case UINT64_C(0x99d1ecbf2947464b): // final colour, exposure at +0x38
+        return nvnh_oot_gpu_active() && vk_eden_mode();
+    default: return 0;
+    }
+}
+#endif
 static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescriptorBufferInfo *bi) {
     const int reg = b->reg;
     const p_bind_buf *u = reg >= 0 && reg < 16 ? &S.ubo[st][reg] : NULL;
-    const int umemo = !g_var_now && !g_ubolog_key && !g_ubd_watch && st >= 0 && st < 6 && u && u->addr;
+    int latch = 0;
+#if defined(DM_SNAPRYU)
+    latch = st == 1 && reg == 0 && u && u->size && u->size <= 4096 && oot_light_c3(s);
+#endif
+    const int umemo = !latch && !g_var_now && !g_ubolog_key && !g_ubd_watch && st >= 0 && st < 6 && u && u->addr;
     const uint32_t pgen = umemo ? vk_pool_gen() : 0;
     if (umemo) {
         typeof(g_ubo_memo[0][0]) *const m = &g_ubo_memo[st][reg];
@@ -2265,6 +2420,23 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
     if (!p) { *bi = (VkDescriptorBufferInfo){vk_zero_buffer(), 0, 65536}; return; }
     buf = p->buf; off = ua - p->lo; if (off + n > p->hi - p->lo) n = p->hi - p->lo - off;
     ubo_log(s, st, reg, ua, n);
+#if defined(DM_SNAPRYU)
+    // Match CPU descriptor resolution, including pending UpdateUniformBuffer
+    // writes. Never freeze an arbitrary storage buffer or virtual mapping.
+    if (latch && ua == u->addr && n == u->size && p->zero_copy && !p->shadow &&
+        !p->bridge && !(p->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) &&
+        !(off % V.props.limits.minUniformBufferOffsetAlignment)) {
+        const uint8_t *base = nvn_ubosnap_get2(S.ubo_snap[st][reg], ua, n, NULL);
+        uint8_t *dst = vk_scratch(n, V.props.limits.minUniformBufferOffsetAlignment, &buf, &off);
+        vk_ubd_read_from(ua, n, dst, base);
+        *bi = (VkDescriptorBufferInfo){buf, off, n};
+        cbuf_watch(st, s, reg, ua, n, bi, 1);
+        static unsigned logged;
+        if (!logged++) VKLOG("OoT R12: lighting c3 latched for GPU replay (first shader %016llx, %llu bytes)",
+                             (unsigned long long)s->key, (unsigned long long)n);
+        return;
+    }
+#endif
     { const uint8_t *sn = ubosnap_bytes(st, reg, ua, n);
       if (sn) { enum { NC = 64 }; static _Thread_local struct { uint64_t ref, a, n, gen, sub; VkBuffer b; VkDeviceSize o; } c[NC];
         const uint64_t ref = S.ubo_snap[st][reg], sub = mtl_last_fence(); const unsigned k = (unsigned)((ref ^ n * 0x9E3779B97F4A7C15ull) >> 7) % NC;
@@ -2622,7 +2794,17 @@ static int prepare_draw(int prim, int indexed, const p_draw *arrays, const p_dra
         if (fb) { g_s64_fbend++; vk_end_pass(); }
         else { if (g_s64_pend == 1 || sw2_perf_on()) g_s64_pend = 0; g_s64_kept++; }
     }
-    if (!begin_pass()) { g_vkst.skip_rt++; return 0; }
+    // Like Longshot, rely on the game's explicit barriers for geometry reads
+    // of prior attachments. Never narrow an indirect or mesh pass start.
+    const int direct_draw = !mesh && (arrays ? !arrays->ind && !arrays->mdi_cnt :
+                                     elements && !elements->ind && !elements->mdi_cnt);
+    if (!begin_pass(direct_draw)) {
+        g_vkst.skip_rt++;
+        return 0;
+    }
+#if defined(DM_SNAPRYU)
+    if (!direct_draw && oot_pass.enabled) oot_pass_invalidate();
+#endif
     { int lay = draw_layered_for(mesh); if (S.pass_open == 2 && g_pass_layered != lay) pass_set_layered(lay); }
     if (!pass_commit()) { g_vkst.skip_rt++; return 0; }
     g_pass_mesh = mesh;
@@ -3015,6 +3197,10 @@ extern int g_ss_on; uint64_t g_ss_dr[8], g_ss_drn[8]; static uint64_t g_dr_t; st
 static inline void dr_mark(int k) { uint64_t t = now_ns(); if (g_dr_k >= 0) g_ss_dr[g_dr_k] += t - g_dr_t; g_dr_t = t; g_dr_k = k; if (k >= 0) g_ss_drn[k]++; }
 #define DR(k) do { if (g_ss_on > 0) dr_mark(k); } while (0)
 static _Thread_local VkDescriptorBufferInfo mesh_draw_args;
+static const uint8_t *g_rec_prev;
+#if defined(DM_SNAPRYU)
+#include "oot_mesh_batch.h"
+#endif
 static void draw_mesh_tasks(const p_draw *d) {
     static PFN_vkCmdDrawMeshTasksEXT draw_direct;
     static PFN_vkCmdDrawMeshTasksIndirectEXT draw_indirect;
@@ -3042,6 +3228,10 @@ static void draw_mesh_tasks(const p_draw *d) {
             return;
         }
     }
+#if defined(DM_SNAPRYU)
+    if (src && oot_mesh_take(g_rec_prev, d->ind, st, ndraw, src, src_offset, &mesh_draw_args))
+        goto mesh_args_ready;
+#endif
     VkDeviceSize alignment = V.props.limits.minStorageBufferOffsetAlignment;
     const VkDeviceSize scratch_bytes = 16ull * (VkDeviceSize)ndraw;
     uint32_t *args = vk_scratch((size_t)scratch_bytes, alignment < 4 ? 4 : alignment, &mesh_draw_args.buffer, &mesh_draw_args.offset);
@@ -3077,6 +3267,9 @@ static void draw_mesh_tasks(const p_draw *d) {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
             VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, 0, 1, &barrier, 0, NULL, 0, NULL);
     }
+#if defined(DM_SNAPRYU)
+mesh_args_ready:
+#endif
     if (!prepare_draw(DM_PRIM_MESH_TASKS, 0, d, NULL) || !draw_allowed() || (dbg_draw() & 1)) return;
     VkCommandBuffer cb = vk_cmd();
     vk_oq_draw(cb); if (g_occ2) vk_occ2_begin(cb, vk_occ2_serial() - 1); if (g_rcg_on) rcg_begin(cb, 0);
@@ -3389,9 +3582,49 @@ static void gsr_direct_draw(VkCommandBuffer cb, VkImageView src, VkImageView dst
     S.bound_pipe = VK_NULL_HANDLE;
 }
 
-static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   // 0: not possible here, the caller blits
+#if defined(DM_SNAPRYU)
+#include "oot_movie_comp.spv.h"
+
+// Only the final full-frame AV1 upscaler. The earlier 1:1 conversion and
+// the HDR scene passes use different shaders, formats and extents.
+static int oot_movie_pass(uint64_t key, const tex_t *in, const tex_t *out, const uint32_t *r) {
+    return key == UINT64_C(0x4f41ccf24f163e0d) && nvnh_oot_gpu_active() && vk_eden_mode() &&
+           in->d.format == 0x3d && in->d.width == 1920 && in->d.height == 1080 && in->d.levels == 1 &&
+           out->d.format == 0x38 && out->d.width == 2560 && out->d.height == 1440 && out->d.levels == 1 &&
+           !r[0] && !r[1] && r[2] == 1919 && r[3] == 1079 &&
+           !r[4] && !r[5] && r[6] == 2559 && r[7] == 1439;
+}
+
+// Reuse GSR's descriptor layout and clamp-to-edge linear sampler. The
+// shader writes the display codes directly, without a float -> sRGB blit.
+static VkPipeline oot_movie_pipeline(void) {
+    static VkPipeline pipe;
+    static int attempted;
+    if (attempted) return pipe;
+    attempted = 1;
+    VkShaderModule m;
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0,
+                                   sizeof oot_movie_spv, oot_movie_spv};
+    if (vkCreateShaderModule(V.dev, &mi, NULL, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", NULL},
+        g_gsr.pl, VK_NULL_HANDLE, -1};
+    VkResult result = vkCreateComputePipelines(V.dev, V.pcache, 1, &ci, NULL, &pipe);
+    vkDestroyShaderModule(V.dev, m, NULL);
+    if (result != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    return pipe;
+}
+#endif
+
+static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw, int movie) {   // 0: not possible here, the caller blits
     if (!gsr_ready()) return 0;
     vk_end_pass();   // (as copy_t2t: before the lookups, which may record uploads)
+    tex_t storage;
+    if (movie) {
+        storage = *out;
+        storage.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+        out = &storage;
+    }
     vkimg_t *si = NULL, *di = vk_tex(out); if (di) vk_tex_gpu_mark(out);   // r72
     VkImageView sv = vk_tex_view(in, NULL, 1, 0, 0, &si), dv;
     VkFormatProperties dp = {0}; if (di) vkGetPhysicalDeviceFormatProperties(V.pd, di->fmt, &dp);
@@ -3400,6 +3633,31 @@ static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   //
         (sf && sf->is_int) || (df && df->is_int) || !(di->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
         !(dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) || di->samples > 1) {
         VKRED_ONCE(97, "GSR1: the output cannot take a copy (format %d, usage %#x): blit instead", di ? di->fmt : 0, di ? di->usage : 0); return 0; }
+    VkPipeline movie_pipe = VK_NULL_HANDLE;
+#if defined(DM_SNAPRYU)
+    if (movie && si != di && si->fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+        (di->fmt == VK_FORMAT_R8G8B8A8_UNORM ||
+         (di->fmt == VK_FORMAT_R8G8B8A8_SRGB && (di->cflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))) &&
+        (di->usage & VK_IMAGE_USAGE_STORAGE_BIT) && si->samples == 1 &&
+        si->w == 1920 && si->h == 1080 && di->w == 2560 && di->h == 1440) {
+        vkimg_t *target = NULL;
+        const view_t unorm = {.set_format = 1, .format = 0x25};
+        dv = vk_tex_view(out, &unorm, 1, 0, VK_VIEW_STORAGE, &target);
+        if (dv && target == di && vk_view_fmt == VK_FORMAT_R8G8B8A8_UNORM)
+            movie_pipe = oot_movie_pipeline();
+    }
+    if (movie) {
+        vk_oot_opening();
+        static int last;
+        const int path = movie_pipe ? 1 : 2;
+        if (last != path) {
+            VKLOG("OoT R14 movie: 1920x1080 -> 2560x1440, %s (VkFormat %d -> %d)",
+                  movie_pipe ? "linear filter to RGBA8 UNORM" : "GSR1 with display code preservation",
+                  (int)si->fmt, (int)di->fmt);
+            last = path;
+        }
+    }
+#endif
     const int direct = gsr_direct_target(di);
     if (direct) {
         if (si == di || !gsr_direct_ready()) return 0;
@@ -3409,13 +3667,13 @@ static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   //
             VKRED_ONCE(293, "Bananza Turnip GSR1: HDR attachment unavailable, using bilinear blit");
             return 0;
         }
-    } else {
+    } else if (!movie_pipe) {
         if (!gsr_tmp(di->w, di->h)) return 0;
         dv = g_gsr.tview;
     }
     vk_tex_own(di);
     VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, si); vk_tex_prepare(cb, di); vk_tex_content_changed(di); di->gpu_w = 1;
-    if (g_gsr.tnew) { g_gsr.tnew = 0;
+    if (!movie_pipe && g_gsr.tnew) { g_gsr.tnew = 0;
         VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, g_gsr.timg, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &ib); }
@@ -3431,6 +3689,9 @@ static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   //
         thr = t; shp = h; bri = br; sat = sa; con = co; srgb = sr; }
     pc.tune[0] = thr / 255.0f; pc.tune[1] = shp; pc.tune[2] = 1.0f / bri; pc.tune[3] = sat; pc.tune2[0] = con; pc.tune2[1] = srgb;
 #if defined(DM_SNAPRYU)
+    // Devices without a writable UNORM twin still encode on the sRGB
+    // transfer. Undo that transfer function once in the GSR fallback.
+    if (movie) pc.tune2[1] = di->fmt == VK_FORMAT_R8G8B8A8_SRGB ? 1.0f : 0.0f;
     pc.tune2[2] = (nvnh_opt(NVNH_OPT_OOT_UPSCALE_STANDIN) && sf && sf->vk == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
                    df && df->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32) ? 1.0f : 0.0f;
 #endif
@@ -3447,11 +3708,15 @@ static int gsr_run(const tex_t *in, const tex_t *out, const uint32_t *pw) {   //
     uint32_t gx = ((uint32_t)pc.dst[2] + 7) / 8, gy = ((uint32_t)pc.dst[3] + 7) / 8;
     void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws);
     vk_pass_ts(0, 0, 0, 0, 0);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gsr.pipe);   // (dispatch binds its own pipeline and set every time)
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, movie_pipe ? movie_pipe : g_gsr.pipe);   // (dispatch binds its own pipeline and set every time)
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gsr.pl, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(cb, g_gsr.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, gx, gy, 1);
     vk_img_barrier_all(cb);
+    if (movie_pipe) {
+        vk_pass_ts(1, gx, gy, 0xC0FFEEu, 0x65520002u);
+        return 1;
+    }
     VkImageBlit r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{pc.dst[0], pc.dst[1], 0}, {pc.dst[0] + pc.dst[2], pc.dst[1] + pc.dst[3], 1}},
                      {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{pc.dst[0], pc.dst[1], 0}, {pc.dst[0] + pc.dst[2], pc.dst[1] + pc.dst[3], 1}}};
     vkCmdBlitImage(cb, g_gsr.timg, VK_IMAGE_LAYOUT_GENERAL, di->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, VK_FILTER_NEAREST);   // same size: a format conversion
@@ -3470,7 +3735,7 @@ static int ndsr_key_slot(uint64_t key) {
 static int quicksr_ndsr_run(const tex_t *in, const tex_t *out, const uint32_t rect[8], int square_out) {
     if (!nvn_eden_quicksr_ndsr(NULL, 0)) return 0;
     int vk_cmd_parts_left(void);
-    int vk_cmd_split_wait(void);
+    int vk_cmd_split_wait(int sharp);
     if (vk_cmd_parts_left() <= 1) return 0;
 
     vk_end_pass();
@@ -3515,10 +3780,11 @@ static int quicksr_ndsr_run(const tex_t *in, const tex_t *out, const uint32_t re
     memcpy(p.rect, rect, sizeof p.rect);
     p.reset = square_out ? 2u : 0u;
 
-    if (!nvn_eden_quicksr_ndsr(&p, 1)) {
+    const int packed = nvn_eden_quicksr_ndsr(&p, 1);
+    if (!packed) {
         return 0;
     }
-    if (!vk_cmd_split_wait()) {
+    if (!vk_cmd_split_wait(packed == 2)) {
         return 0;
     }
     cb = vk_cmd();
@@ -3526,6 +3792,12 @@ static int quicksr_ndsr_run(const tex_t *in, const tex_t *out, const uint32_t re
     if (!nvn_eden_quicksr_ndsr(&p, 2)) {
         return 0;
     }
+#if defined(DM_SNAPRYU)
+    if (packed == 2) {
+        void vk_oot_stream_begin(void);
+        vk_oot_stream_begin();
+    }
+#endif
     vk_tex_gpu_mark(out);
     vk_tex_content_changed(di);
     di->gpu_w = 1;
@@ -3555,6 +3827,10 @@ static int ndsr_blit(const vkshader_t *cs) {
         hmma = nvn_eden_shader_hmma_count(cs->eden);
     }
     if (!named && hmma < 16) return 0;
+#if defined(DM_SNAPRYU)
+    extern _Thread_local void (*vk_oot_stage_flush)(VkCommandBuffer);
+    if (vk_oot_stage_flush) vk_oot_stage_flush(vk_cmd_peek());
+#endif
     // NVN2 diagnostic: DM_VK_PASSDUMP_AT_NDSR=N starts the pass dump (DM_VK_PASSDUMP=N: after N - 1 presents) at the first NDSR dispatch
     { static int at = -1; if (at < 0) { const char *e = getenv("DM_VK_PASSDUMP_AT_NDSR"); at = e ? atoi(e) : 0; }
       if (at > 0) { char n[16]; snprintf(n, sizeof n, "%d", at); setenv("DM_VK_PASSDUMP", n, 1); VKLOG("NDSR %016llx: first dispatch, the pass dump starts (DM_VK_PASSDUMP=%d)", (unsigned long long)cs->key, at); at = 0; } }
@@ -3652,10 +3928,14 @@ static int ndsr_blit(const vkshader_t *cs) {
     const uint32_t src_w = ok ? rect[2] - rect[0] + 1 : 0, src_h = ok ? rect[3] - rect[1] + 1 : 0;
     const uint32_t dst_w = ok ? rect[6] - rect[4] + 1 : 0, dst_h = ok ? rect[7] - rect[5] + 1 : 0;
     const int upscaling = ok && (dst_w > src_w || dst_h > src_h);
+    int movie = 0;
+#if defined(DM_SNAPRYU)
+    movie = mode == 0 && upscaling && oot_movie_pass(cs->key, in, out, rect);
+#endif
     static unsigned char logged[NDSR_LOG_SLOTS]; const int ki = ndsr_key_slot(cs->key);
     if (logged[ki] < 2 || (!ok && logged[ki] < 4)) { logged[ki]++;
         VKLOG("NDSR %016llx (hmma=%u): %s; input %#llx %ux%u format %#x rect %u,%u-%u,%u, output %#llx %ux%u format %#x rect %u,%u-%u,%u; dispatch %ux%ux%u", (unsigned long long)cs->key, hmma,
-              ok ? (mode == 3 ? "bilinear blit instead of the network" : (upscaling || mode == 4 ? "GSR1 instead of the network" : "1:1 copy instead of the network"))
+              ok ? (mode == 3 ? "bilinear blit instead of the network" : movie ? "OoT movie upscale" : (upscaling || mode == 4 ? "GSR1 instead of the network" : "1:1 copy instead of the network"))
                  : (!nvn_eden_has_coopmat() ? "no usable upscale pair on non-coopmat GPU, HMMA network skipped" : "rectangles not usable, the network runs"),
               (unsigned long long)hin, in ? in->d.width : 0, in ? in->d.height : 0, in ? (unsigned)in->d.format : 0, rect[0], rect[1], rect[2], rect[3],
               (unsigned long long)hout, out ? out->d.width : 0, out ? out->d.height : 0, out ? (unsigned)out->d.format : 0, rect[4], rect[5], rect[6], rect[7], g_dispatch[0], g_dispatch[1], g_dispatch[2]); }
@@ -3677,8 +3957,8 @@ static int ndsr_blit(const vkshader_t *cs) {
                       df && df->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32) ? 1 : 0;
         }
 #endif
-        if (quicksr_ndsr_run(in, out, rect, oot_sq)) { if (pd_take) pd_capture_img(vk_tex(out), 2); return 1; }
-        if (gsr_run(in, out, rect)) { if (pd_take) pd_capture_img(vk_tex(out), 2); return 1; }
+        if (!movie && quicksr_ndsr_run(in, out, rect, oot_sq)) { if (pd_take) pd_capture_img(vk_tex(out), 2); return 1; }
+        if (gsr_run(in, out, rect, movie)) { if (pd_take) pd_capture_img(vk_tex(out), 2); return 1; }
     }
     p_copy_t2t c; memset(&c, 0, sizeof c); c.src = in; c.dst = out; c.flags = 1;
     c.sr = (NVNcopyRegion){(int)rect[0], (int)rect[1], 0, (int)src_w, (int)src_h, 1};
@@ -3792,7 +4072,7 @@ static void replay_dlss(const p_dlss *record) {
     } else if ((mode == 1 || mode == 2) && upscaling && in->mem != out->mem &&
         fsr4_dlss_run(record, in, out, rect, mode == 2 ? 1 : 0)) {
         used_fsr4 = 1;
-    } else if (mode != 3 && (upscaling || mode == 4) && in->mem != out->mem && gsr_run(in, out, rect)) {
+    } else if (mode != 3 && (upscaling || mode == 4) && in->mem != out->mem && gsr_run(in, out, rect, 0)) {
         used_gsr = 1;
     } else {
         p_copy_t2t c; memset(&c, 0, sizeof c);
@@ -3946,6 +4226,29 @@ static void dispatch_(const p_dispatch *d) {
     vkshader_t *cs = S.sh[5];
     if (!cs) { VKRED_ONCE(60, "dispatch with no compute shader in the bundle: skipped"); return; }
 #if defined(DM_SNAPRYU)
+    // Longshot's first-part threshold, before a known next dispatch. Never
+    // break a render pass, conditional region or staged atomic sequence.
+    // vk_cmd_split preserves the upload order and increments g_cmd_gen.
+    if (g_oot_first_compute && g_vkst.dispatches - g_oot_dispatch_base >= 32 &&
+        !g_ord_parts && !g_sub_pass && !g_cb_draws && !S.pass_open && !g_tf_on &&
+        !g_rcg_cb && !vk_oot_stage_flush && nvnh_oot_gpu_active()) {
+        int vk_cmd_parts_left(void);
+        void vk_cmd_split(void);
+        g_oot_first_compute = 0;
+        if (vk_cmd_parts_left() > 1) {
+            static int logged;
+            if (g_x_landcut) vk_ubd_land(vk_cmd());
+            vk_cmd_split();
+            ++g_ord_parts;
+            g_oot_compute_frame = g_tex_frame;
+            g_oot_compute_fence = mtl_last_fence() + 1;
+            if (!logged) {
+                logged = 1;
+                VKLOG("OoT R9: leading compute part sent after %llu dispatches",
+                      (unsigned long long)(g_vkst.dispatches - g_oot_dispatch_base));
+            }
+        }
+    }
     const unsigned meter_mode = nvn_meter_shader(cs->key) ? (unsigned)vk_exposure_mode() : 0;
 #else
     const unsigned meter_mode = 0;
@@ -3955,6 +4258,10 @@ static void dispatch_(const p_dispatch *d) {
     g_dispatch_ind = d->ind != 0; g_dispatch_indaddr = d->ind;
     r140_cs(cs, d);   // r140
     ootcs_slots(cs, d);   // ootcs
+#if defined(DM_SNAPRYU)
+    if (vk_oot_stage_flush && (!vk_eden_mode() || nvn_meter_shader(cs->key)))
+        vk_oot_stage_flush(vk_cmd_peek());
+#endif
     if (ndsr_blit(cs)) {
 #if defined(DM_SNAPRYU)
         if (meter_mode & NVN_METER_FLASH_TRACE)
@@ -3978,10 +4285,17 @@ static void dispatch_(const p_dispatch *d) {
             if (meter_mode & NVN_METER_FLASH_TRACE)
                 vk_exposure_trace_skipped(cs->key, meter_mode, 0, NVN_METER_PREP_FAILED);
 #endif
+#if defined(DM_SNAPRYU)
+            oot_at.collecting = 0;
+            oot_atomic_close(cb);
+#endif
             ootcs_dropped(cs, "Eden pipeline or descriptors unavailable");
             return;
         }
         ck_mark(cb, 2, cs->key, 0, g_dispatch[0], g_dispatch[1]);   // gpuck
+#if defined(DM_SNAPRYU)
+        oot_atomic_prepare(cb, cs->key);
+#endif
         eden_first_stores(cb, &ec.ep->pi, cs->key);   // bak86: before the barrier below, which orders them before the dispatch
     } else {
 #if defined(DM_SNAPRYU)
@@ -4012,6 +4326,10 @@ static void dispatch_(const p_dispatch *d) {
     if (rd) rd_mark(22);
     vk_pass_ts(0, 0, 0, 0, 0);   // DM_VK_PASS_TIMES: dispatches are timed as passes (fmt 0xC0FFEE, gfx_vk_core.c vk_pass_report)
     if (eden) {
+#if defined(DM_SNAPRYU)
+        if (cs->key == OOT_SKY_ANALYZE && nvnh_oot_gpu_active() && (!g_rcg_on || !dcond_on()))
+            oot_sky_prepare(cb, &ec.cube, d);
+#endif
         if (!eden_dispatch_bind(cb, &ec)) {
 #if defined(DM_SNAPRYU)
             if (meter_mode & NVN_METER_FLASH_TRACE)
@@ -4019,6 +4337,9 @@ static void dispatch_(const p_dispatch *d) {
 #endif
             ootcs_dropped(cs, "descriptor bind failed");
             vk_pass_ts(1, (uint32_t)d->x, (uint32_t)d->y, 0xC0FFEEu, (uint32_t)cs->key);
+#if defined(DM_SNAPRYU)
+            oot_atomic_post(cb);
+#endif
             return;
         }
     } else {
@@ -4054,6 +4375,8 @@ static void dispatch_(const p_dispatch *d) {
     } else {
 #if defined(DM_SNAPRYU)
         const eden_meter_binding *meter = eden && ec.meter.mode ? &ec.meter : NULL;
+        if (eden && cs->key == OOT_CUBE_ANALYZE && nvnh_oot_gpu_active())
+            oot_cube_reset(cb, &ec.cube, d);
         VkBuffer meter_buffer = VK_NULL_HANDLE;
         VkDeviceSize meter_offset = 0;
         const uint32_t *limit = V.props.limits.maxComputeWorkGroupCount;
@@ -4062,7 +4385,13 @@ static void dispatch_(const p_dispatch *d) {
             meter_buffer = meter->buffer;
             meter_offset = meter->offset;
             if ((meter->mode & NVN_METER_FIX) && vk_meter_zero_on()) eden_meter_clear(cb, meter_buffer, meter_offset);
-            else if (meter->mode & NVN_METER_FIX) vk_meter_pre(cb, meter_buffer, meter_offset, meter->address, meter->copied);
+            else if (meter->mode & NVN_METER_FIX) {
+                const unsigned sum = nvn_meter_shader(cs->key);
+                if (sum && !meter->copied && d->x == 1 && d->y == 1 && d->z == 1 &&
+                    nvnh_oot_gpu_active() && expage_n() > 0)
+                    oot_sum_reset(cb, sum, meter_buffer, meter_offset, 0);
+                vk_meter_pre(cb, meter_buffer, meter_offset, meter->address, meter->copied);
+            }
         } else if (meter) {
             if (meter_mode & NVN_METER_FLASH_TRACE)
                 vk_exposure_trace_skipped(cs->key, meter_mode, meter->bindings,
@@ -4081,6 +4410,10 @@ static void dispatch_(const p_dispatch *d) {
         vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
         dcond_end(cb, gate);
 #if defined(DM_SNAPRYU)
+        if (eden && cs->key == OOT_SKY_ANALYZE && !gate && nvnh_oot_gpu_active()) {
+            oot_sky_written(&ec.cube, d);
+            oot_sky_publish(cb);
+        }
         if (meter_buffer)
             meter_publish = eden_meter_finish(cb, meter, cs->key, meter_buffer, meter_offset);
 #endif
@@ -4096,6 +4429,7 @@ static void dispatch_(const p_dispatch *d) {
         g_disp_seq = g_bar_seq; g_disp_cb = cb;
     } else vk_img_barrier_all(cb);
 #if defined(DM_SNAPRYU)
+    if (eden) oot_atomic_post(cb);
     // expage4 + meterfix: a meter block the game reads that no named meter shader fills
     if (!meter_publish && !nvn_meter_shader(cs->key) && vk_expage_has_wanted()) {
         for (int i = 0; i < 16; i++) {
@@ -4520,15 +4854,20 @@ static void ind_args_window(void) {
     if (g_ia_on) { g_ia_lists++; return; }
     if (now - g_ia_t >= 10000000000ull) { g_ia_t = now; g_ia_on = 1; g_ia_frame = g_tex_frame; g_ia_lists = 1; }
 }
-static void ind_prescan(const uint8_t *p, int depth) {
+static inline void o3p_visit(const uint8_t *a, op_hdr h);
+static void ind_prescan(const uint8_t *p, int depth, int plan) {
     for (int guard = 0; guard < 1 << 22; guard++) {
         op_hdr h; memcpy(&h, p, sizeof h);
         if (h.op >= OP_COUNT_ || h.size < 8 || (h.size & 7) || h.size > (1u << 20)) return;
+#if defined(DM_SNAPRYU)
+        if (oot_mesh.enabled) oot_mesh_plan(p, h);
+        if (plan) o3p_visit(p + 8, h);
+#endif
         const uint8_t *a = p + 8;
         switch (h.op) {
         case OP_END: return;
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!dm_nvn_jump_ok(t)) return; p = t; continue; }
-        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) ind_prescan((const uint8_t *)(uintptr_t)t, depth + 1); break; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) ind_prescan((const uint8_t *)(uintptr_t)t, depth + 1, plan); break; }
         case OP_DRAW: { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); if (d->ind) { (void)vk_pool_of(d->ind, d->prim == DM_PRIM_MESH_TASKS ? 8 : 16); g_prescan_n++; } break; }
         case OP_DRAW_IDX: { p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t); if (d->ind) { (void)vk_pool_of(d->ind, 20); g_prescan_n++; } break; }
         case OP_MULTI_DRAW: {
@@ -4615,50 +4954,59 @@ static void o3p_reader(uint64_t a, uint64_t n) {
     if (!hit && g_o3p.rs0 && vk_occ2_unres_in(a, n)) { best = g_o3p.rs0 - 1; hit = 1; }
     if (hit) o3p_need_at(best);
 }
+// Control flow belongs to the walker. A failed plan must never cut short
+// indirect argument imports, even for nested command lists.
+static inline void o3p_visit(const uint8_t *a, op_hdr h) {
+    if (!g_o3p.on) return;
+    if (h.op < 64 && (O3P_OPP >> h.op & 1)) {
+        int opp = 1;
+        if (h.op == OP_SET_RT) { opp = !(g_o3p.prt && g_o3p.prt_n == h.size - 8 && !memcmp(g_o3p.prt, a, h.size - 8)); g_o3p.prt = a; g_o3p.prt_n = h.size - 8; }
+        if (opp && (!g_o3p.no || g_o3p.o[g_o3p.no - 1] != g_o3p.ser)) { if (!o3p_grow((void **)&g_o3p.o, &g_o3p.capo, g_o3p.no, sizeof *g_o3p.o)) { g_o3p.on = 0; return; } g_o3p.o[g_o3p.no++] = g_o3p.ser; g_o3p.opps++; } }
+    switch (h.op) {
+    case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: case OP_DRAW_TEX: g_o3p.ser++; break;
+    case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) o3p_report(ad); break; }
+    case OP_RENDER_COND: { const p_render_cond *rc = (const p_render_cond *)a; uint64_t rx = 0, ry = 0;
+        if (g_occ2 < 3 || rc->mode >= 2) break;
+        const int hx = o3p_word(rc->addr, &rx), hy = o3p_word(rc->addr + 16, &ry);
+        if (hx || hy) o3p_need_at(hx && hy ? (rx > ry ? rx : ry) : hx ? rx : ry);
+        break; }
+    case OP_COPY_B2B: { uint64_t s_, n; memcpy(&s_, a, 8); memcpy(&n, a + 16, 8); o3p_reader(s_, n); break; }
+    case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: { p_bind_buf tb; const p_bind_buf *b = h.op == OP_BIND_SSBO ? (const p_bind_buf *)a : bind_buf_rec(h.op, a, &tb);
+        if ((h.op == OP_BIND_UBO || h.op == OP_BIND_SSBO) && (b->stage & BIND_BUF_DEFER)) {
+            uint64_t src_a = b->addr; const int cnt = (b->index >> 8) & 0xff;
+            if (src_a && cnt > 0 && cnt <= 16 && !vk_pool_of(src_a, 16u * (uint64_t)cnt) && dm_sdk_ounce()) {
+                uint64_t av = 0, pa = nvn_vpool_phys(src_a, &av);
+                if (pa && av >= 16u * (uint64_t)cnt) src_a = pa;
+            }
+            const NVNbufferRange *rg = (const NVNbufferRange *)(uintptr_t)src_a;
+            if (rg) for (int k = 0; k < cnt && k < 16; k++) o3p_reader(rg[k].address, rg[k].size);
+        } else o3p_reader(b->addr, b->size);
+        break; }
+    default: break;
+    }
+}
 static void o3p_walk(const uint8_t *p, int depth, uint64_t skip) {
     for (int guard = 0; guard < 1 << 22 && g_o3p.on; guard++) {
         op_hdr h; memcpy(&h, p, sizeof h);
         if (h.op >= OP_COUNT_ || h.size < 8 || (h.size & 7) || h.size > (1u << 20)) return;
         if (h.op < 64 && h.op > 3 && (skip >> h.op & 1)) { p += h.size; continue; }
         const uint8_t *a = p + 8;
-        if (h.op < 64 && (O3P_OPP >> h.op & 1)) {
-            int opp = 1;
-            if (h.op == OP_SET_RT) { opp = !(g_o3p.prt && g_o3p.prt_n == h.size - 8 && !memcmp(g_o3p.prt, a, h.size - 8)); g_o3p.prt = a; g_o3p.prt_n = h.size - 8; }
-            if (opp && (!g_o3p.no || g_o3p.o[g_o3p.no - 1] != g_o3p.ser)) { if (!o3p_grow((void **)&g_o3p.o, &g_o3p.capo, g_o3p.no, sizeof *g_o3p.o)) { g_o3p.on = 0; return; } g_o3p.o[g_o3p.no++] = g_o3p.ser; g_o3p.opps++; } }
         switch (h.op) {
         case OP_END: return;
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!dm_nvn_jump_ok(t)) return; p = t; continue; }
         case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) o3p_walk((const uint8_t *)(uintptr_t)t, depth + 1, skip); break; }
-        case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: case OP_DRAW_TEX: g_o3p.ser++; break;
-        case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) o3p_report(ad); break; }
-        case OP_RENDER_COND: { const p_render_cond *rc = (const p_render_cond *)a; uint64_t rx = 0, ry = 0;
-            if (g_occ2 < 3 || rc->mode >= 2) break;
-            const int hx = o3p_word(rc->addr, &rx), hy = o3p_word(rc->addr + 16, &ry);
-            if (hx || hy) o3p_need_at(hx && hy ? (rx > ry ? rx : ry) : hx ? rx : ry);
-            break; }
-        case OP_COPY_B2B: { uint64_t s_, n; memcpy(&s_, a, 8); memcpy(&n, a + 16, 8); o3p_reader(s_, n); break; }
-        case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: { p_bind_buf tb; const p_bind_buf *b = h.op == OP_BIND_SSBO ? (const p_bind_buf *)a : bind_buf_rec(h.op, a, &tb);
-            if ((h.op == OP_BIND_UBO || h.op == OP_BIND_SSBO) && (b->stage & BIND_BUF_DEFER)) {
-                uint64_t src_a = b->addr; const int cnt = (b->index >> 8) & 0xff;
-                if (src_a && cnt > 0 && cnt <= 16 && !vk_pool_of(src_a, 16u * (uint64_t)cnt) && dm_sdk_ounce()) {
-                    uint64_t av = 0, pa = nvn_vpool_phys(src_a, &av);
-                    if (pa && av >= 16u * (uint64_t)cnt) src_a = pa;
-                }
-                const NVNbufferRange *rg = (const NVNbufferRange *)(uintptr_t)src_a;
-                if (rg) for (int k = 0; k < cnt && k < 16; k++) o3p_reader(rg[k].address, rg[k].size);
-            } else o3p_reader(b->addr, b->size);
-            break; }
-        default: break;
+        default: o3p_visit(a, h); break;
         }
         p += h.size;
     }
 }
-static void o3p_list(const uint8_t *p) {
+static void o3p_list(const uint8_t *p, int fused) {
     g_o3p.lists++;
     if (!++g_o3p.gen) { memset(g_o3p.h, 0, sizeof g_o3p.h); memset(g_o3p.pgh, 0, sizeof g_o3p.pgh); g_o3p.gen = 1; }
     g_o3p.nh = g_o3p.npg = 0; g_o3p.nn = g_o3p.no = g_o3p.ni = g_o3p.oi = 0; g_o3p.prt = NULL; g_o3p.prt_n = 0;
     g_o3p.ser = g_oser; g_o3p.rs0 = g_o3p.rs = vk_occ2_rseq(); g_o3p.on = 1;
-    o3p_walk(p, 0, skip_ops());
+    if (fused) ind_prescan(p, 0, 1);
+    else o3p_walk(p, 0, skip_ops());
     if (!g_o3p.on) { g_o3p.off++; return; }
     g_o3p.on = 2;
     if (!S.pass_open) vk_occ2_opp();
@@ -4683,11 +5031,30 @@ void vk_o3p_log(double f) {
 }
 static int prescan_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_IND_PRESCAN"); on = !(e && *e == '0'); VKLOG("r127: indirect draw arguments' pool chunks made before each list is replayed: %s", on ? "on (DM_VK_IND_PRESCAN=0 off)" : "off"); } return on; }
 void mtl_exec(const uint8_t *p) {   // timed at the top level only (OP_CALL nests)
-    static int depth; uint64_t t0 = depth ? 0 : now_ns(); depth++; if (depth == 1) { g_s45_kgen++; g_s45_list++; prof_tick(); if (g_ss_on > 0) ss_mark(63); if (prescan_on()) ind_prescan(p, 0); ind_args_window(); if (g_occ2 >= 2) o3p_list(p); }   // r127
+    static int depth; uint64_t t0 = depth ? 0 : now_ns(); depth++;
+#if defined(DM_SNAPRYU)
+    if (depth == 1) oot_mesh_begin();
+#endif
+    if (depth == 1) { g_s45_kgen++; g_s45_list++; prof_tick(); if (g_ss_on > 0) ss_mark(63);
+        const int scan = prescan_on();
+        int fused = 0;
+#if defined(DM_SNAPRYU)
+        // OoT traverses over 2,500 nested lists twice per final submission.
+        // Fuse only when both passes would visit the same records.
+        fused = scan && g_occ2 >= 2 && nvnh_oot_gpu_active() && vk_eden_mode() && !skip_ops();
+#endif
+        if (scan && !fused) ind_prescan(p, 0, 0);
+        ind_args_window();
+        if (g_occ2 >= 2) o3p_list(p, fused);
+    }
     exec_ops(p);
+#if defined(DM_SNAPRYU)
+    if (depth == 1 && vk_oot_stage_flush) vk_oot_stage_flush(vk_cmd_peek());
+    if (depth == 1 && oot_mesh.enabled) oot_mesh_drop();
+#endif
     if (!--depth) { if (g_occ2 >= 2) o3p_end(); g_xo_op = 63; /* s64a: what ends a pass from here on is the submission's end */ g_vkst.ns_exec += now_ns() - t0; if (g_ss_on > 0) ss_mark(-1); }   // s15
 }
-static const uint8_t *g_rec_prev; static op_hdr g_rec_prev_h; static const uint8_t *g_rec_jump_from, *g_rec_jump_to;
+static op_hdr g_rec_prev_h; static const uint8_t *g_rec_jump_from, *g_rec_jump_to;
 static void bad_record(const uint8_t *p, op_hdr h) {
     static int n; if (n++ >= 8 && n % 1000) return;
     char hx[3 * 64 + 1]; const uint8_t *q = p - 32 >= g_rec_prev && g_rec_prev ? p - 32 : p; int o = 0;
@@ -4706,6 +5073,20 @@ static void exec_ops(const uint8_t *p) {
         op_hdr h; memcpy(&h, p, sizeof h);
         if (h.op >= OP_COUNT_ || h.size < 8 || (h.size & 7) || h.size > (1u << 20)) { bad_record(p, h); return; }
         g_rec_prev = p; g_rec_prev_h = h;
+#if defined(DM_SNAPRYU)
+        // Keep an atomic window only through binding/state changes and
+        // dispatch barriers. No draw or unrelated GPU command inherits it.
+        if (vk_oot_stage_flush) {
+            switch (h.op) {
+            case OP_DISPATCH: case OP_BARRIER: case OP_BIND_PROGRAM: case OP_BIND_SSBO:
+            case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_TEX: case OP_BIND_TEX1:
+            case OP_BIND_IMG: case OP_BIND_SAMP: case OP_BEGIN: case OP_JUMP:
+            case OP_PUSH_CONST: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: break;
+            default: vk_oot_stage_flush(vk_cmd_peek()); break;
+            }
+        }
+        if (oot_mesh.enabled && oot_mesh.planned) oot_mesh_replay(p, h);
+#endif
         if (g_ss_on > 0) ss_mark(h.op);   // s15
         if (g_oplog_seg) { g_oplog_cnt[h.op]++; if (g_rc_skip && (h.op == OP_DRAW || h.op == OP_DRAW_IDX || h.op == OP_MULTI_DRAW)) g_oplog_rcskip++; }   // r81 DM_VK_OPLOG
         if (h.op < 64) g_sub_ops[h.op]++;
@@ -4731,10 +5112,14 @@ static void exec_ops(const uint8_t *p) {
             }
             break; }
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); g_rec_jump_from = p; g_rec_jump_to = t; if (!dm_nvn_jump_ok(t)) return; p = t; continue; }
-        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (dm_nvn_call_check((const void *)(uintptr_t)t)) exec_ops((const uint8_t *)(uintptr_t)t); break; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (dm_nvn_call_check((const void *)(uintptr_t)t)) exec_ops((const uint8_t *)(uintptr_t)t);
+            break; }
         case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, a + 8, 4); memcpy(&v, a + 12, 4); mtl_sub_event(val, m, v); break; }
         case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8);
             if (dm_sdk_ounce() && ad && !vk_pool_of(ad, 16)) { uint64_t av = 0, pa = nvn_vpool_phys(ad, &av); if (pa && av >= 16) ad = pa; }
+#if defined(DM_SNAPRYU)
+            if (oot_mesh.next < oot_mesh.count) oot_mesh_report(ad);
+#endif
             cnt_note(1, t, ad);
             if (DM_GAME_RENDER_COND) rc_note(ad, t == 0 || t == 0x10 ? 1 : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 2 : 3, g_occ2 >= 3 && t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1 + vk_occ2_rseq() : 0);
             if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED && g_occ2 < 2) occ_key_make(ad);
@@ -4937,6 +5322,10 @@ static void exec_ops(const uint8_t *p) {
             break; }
         case OP_DISPATCH: if (!dcond_drop()) dispatch((const p_dispatch *)a); break;
         case OP_BARRIER: {
+#if defined(DM_SNAPRYU)
+            oot_mesh_drop();
+            oot_pass_invalidate();
+#endif
             int32_t fl; memcpy(&fl, a, 4);
             if (g_x_listpasses) VKLOG("    barrier %#x", fl);
             g_s64_bar++; g_s64_bar_open += S.pass_open == 1;

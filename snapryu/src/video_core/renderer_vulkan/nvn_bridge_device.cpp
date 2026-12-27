@@ -13,6 +13,7 @@
 #include "core/nvn/nvn_layer.h"
 #include "video_core/nvn/nvn_shader_bridge.h"
 #include "video_core/renderer_vulkan/nvn_bridge_device.h"
+#include "common/oot_longshot.h"
 #include "video_core/renderer_vulkan/present/fsr4_npu.h"
 #include "video_core/renderer_vulkan/present/quicksr_npu.h"
 #include "video_core/renderer_vulkan/vk_hang_watch.h"
@@ -376,10 +377,18 @@ int RunQuickSrNdsr(const nvn_eden_dlss_params* params, int stage) {
         g_ndsr_quicksr = std::make_unique<QuickSrNpu>(
             *dev, *alloc, 4, VkExtent2D{params->out_w, params->out_h}, preset, true);
     }
-    return g_ndsr_quicksr->RecordExternalPack(
-               *dev, reinterpret_cast<VkCommandBuffer>(params->cmdbuf), *params)
-               ? 1
-               : 0;
+    if (!g_ndsr_quicksr->RecordExternalPack(
+            *dev, reinterpret_cast<VkCommandBuffer>(params->cmdbuf), *params)) {
+        return 0;
+    }
+    // Positive still means successful pack to older DLLs. Only the matching
+    // NVN2 build uses 2 to recognize the two in-game Sharp input profiles.
+    const bool oot = preset == QuickSrDetail::Preset::Sharp &&
+                     Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID()) &&
+                     dev->GetDriverID() == VK_DRIVER_ID_MESA_TURNIP &&
+                     ((params->color_w == 960 && params->color_h == 540) ||
+                      (params->color_w == 640 && params->color_h == 360));
+    return oot ? 2 : 1;
 }
 
 } // namespace Vulkan::NvnBridge

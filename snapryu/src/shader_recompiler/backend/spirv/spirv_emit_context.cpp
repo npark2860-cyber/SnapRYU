@@ -14,6 +14,7 @@
 #include <fmt/ranges.h>
 
 #include "common/common_types.h"
+#include "common/oot_longshot.h"
 #include "common/div_ceil.h"
 #include "common/settings.h"
 #include "shader_recompiler/re4_ui_shader.h"
@@ -1063,7 +1064,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     }
     using WordPointer = std::function<Id(u32)>;
     using GmemAccess = std::function<void(const WordPointer&)>;   // ends in a return
-    const auto gmem_lookup{[&](Id addr, const GmemAccess& access_words) {
+    const bool oot_pages = gmem && Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID());
+    // Longshot looks up global loads in its guest page table before testing
+    // descriptors. Keep SnapRYU's SSBO path for misses and all writes. A
+    // vector may start in the last word of a page, so check its full extent.
+    const auto gmem_lookup{[&](Id addr, const GmemAccess& access_words, u32 read_bytes = 0) {
         const Id table{ssbos[*gmem].U32};
         const auto word{[&](Id index) {
             return OpLoad(U32[1], OpAccessChain(storage_types.U32.element, table, zero, index));
@@ -1072,24 +1077,129 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             return OpBitcast(U64, OpCompositeConstruct(U32[2], word(OpIAdd(U32[1], entry, Const(w))),
                                                        word(OpIAdd(U32[1], entry, Const(w + 1)))));
         }};
+        // A long unrolled range search gets duplicated at every global access
+        // on Turnip. Keep this cold path small in OoT graphics programs; retain
+        // all twelve comparisons, including for a missing/old page directory.
+        const bool compact = oot_pages && read_bytes;
+        Id cursor{}, stride{};
+        if (compact) {
+            const Id local{TypePointer(spv::StorageClass::Function, U32[1])};
+            cursor = AddLocalVariable(local, spv::StorageClass::Function);
+            stride = AddLocalVariable(local, spv::StorageClass::Function);
+        }
+        // Both lookup paths verify the entire vector before reaching this load.
+        // Match Longshot's one-member physical block with word alignment.
+        const bool vector_read = oot_pages && (read_bytes == 8 || read_bytes == 16);
+        Id block_ptr{}, member_ptr{};
+        if (vector_read) {
+            const Id type{U32[read_bytes / 4]};
+            const Id block{TypeStruct(type)};
+            Decorate(block, spv::Decoration::Block);
+            MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+            block_ptr = TypePointer(spv::StorageClass::PhysicalStorageBuffer, block);
+            member_ptr = TypePointer(spv::StorageClass::PhysicalStorageBuffer, type);
+        }
+        const auto access_host = [&](Id host) {
+            if (vector_read) {
+                const Id ptr{OpAccessChain(member_ptr, OpConvertUToPtr(block_ptr, host), zero)};
+                OpReturnValue(OpLoad(U32[read_bytes / 4], ptr, spv::MemoryAccessMask::Aligned, 4U));
+                return;
+            }
+            access_words([&](u32 i) {
+                return OpConvertUToPtr(psb_u32, i ? OpIAdd(U64, host, Constant(U64, u64{i} * 4)) : host);
+            });
+        };
+        // Guest bits 38..26 select a tagged leaf offset in the sorted table's
+        // padding. Each 4 KiB page wholly covered by one range has a 64-bit BDA.
+        Id table_end{};
+        if (oot_pages) {
+            const Id len{OpCompositeExtract(U32[1], table, 0U)};
+            opcode_rewrites.emplace_back(len.value, spv::Op::OpArrayLength);
+            const Id valid{OpLabel()};
+            table_end = OpLabel();
+            const Id table_ok{OpUGreaterThanEqual(U1, len, Const(32768U))};
+            OpSelectionMerge(table_end, spv::SelectionControlMask::MaskNone);
+            OpBranchConditional(table_ok, valid, table_end);
+            AddLabel(valid);
+
+            const Id bits{OpBitcast(U32[2], addr)};
+            const Id lo{OpCompositeExtract(U32[1], bits, 0U)};
+            const Id hi{OpCompositeExtract(U32[1], bits, 1U)};
+            const Id block{OpBitwiseOr(U32[1],
+                OpShiftLeftLogical(U32[1], OpBitwiseAnd(U32[1], hi, Const(127U)), Const(6U)),
+                OpShiftRightLogical(U32[1], lo, Const(26U)))};
+            const Id directory{OpIAdd(U32[1],
+                OpShiftLeftLogical(U32[1], OpBitwiseAnd(U32[1], block, Const(8190U)), Const(2U)),
+                OpIAdd(U32[1], Const(6U), OpBitwiseAnd(U32[1], block, Const(1U))))};
+            const Id tagged{word(directory)};
+            const Id base{OpBitwiseAnd(U32[1], tagged, Const(0x7fffffffU))};
+            const Id within{OpBitwiseAnd(U32[1],
+                OpShiftRightLogical(U32[1], lo, Const(11U)), Const(32766U))};
+            const Id leaf_ok{OpLogicalAnd(U1, OpUGreaterThanEqual(U1, tagged, Const(0x80008000U)),
+                OpULessThanEqual(U1, base, OpISub(U32[1], len, Const(32768U))))};
+            const Id present{OpLogicalAnd(U1, leaf_ok, OpULessThan(U1, hi, Const(128U)))};
+            const Id page{u64_at(OpSelect(U32[1], present, OpIAdd(U32[1], base, within), zero), 0)};
+            const Id byte{OpBitwiseAnd(U32[1], lo, Const(4095U))};
+            Id hit{OpLogicalAnd(U1, present, OpINotEqual(U1, page, Constant(U64, u64{0})))};
+            if (read_bytes > 4) {
+                hit = OpLogicalAnd(U1, hit, OpULessThanEqual(U1, byte, Const(4096U-read_bytes)));
+            }
+            const Id mapped{OpLabel()};
+            const Id fallback{OpLabel()};
+            OpSelectionMerge(fallback, spv::SelectionControlMask::MaskNone);
+            OpBranchConditional(hit, mapped, fallback);
+            AddLabel(mapped);
+            access_host(OpIAdd(U64, page, OpUConvert(U64, byte)));
+            AddLabel(fallback);
+        }
         Id index{Const(0U)};   // the last entry whose start is at or below the address (entry 0 starts at 0)
-        for (u32 step = 1U << 11; step != 0; step >>= 1) {
-            const Id candidate{OpIAdd(U32[1], index, Const(step))};
+        const auto advance = [&](Id current, Id step) {
+            const Id candidate{OpIAdd(U32[1], current, step)};
             const Id start{u64_at(OpIMul(U32[1], candidate, Const(8U)), 0)};
-            index = OpSelect(U32[1], OpULessThanEqual(U1, start, addr), candidate, index);
+            return OpSelect(U32[1], OpULessThanEqual(U1, start, addr), candidate, current);
+        };
+        if (compact) {
+            const Id header{OpLabel()}, body{OpLabel()}, next{OpLabel()}, done{OpLabel()};
+            OpStore(cursor, zero);
+            OpStore(stride, Const(1U << 11));
+            OpBranch(header);
+            AddLabel(header);
+            const Id step{OpLoad(U32[1], stride)};
+            const Id more{OpINotEqual(U1, step, zero)};
+            OpLoopMerge(done, next, spv::LoopControlMask::DontUnroll);
+            OpBranchConditional(more, body, done);
+            AddLabel(body);
+            OpStore(cursor, advance(OpLoad(U32[1], cursor), step));
+            OpBranch(next);
+            AddLabel(next);
+            OpStore(stride, OpShiftRightLogical(U32[1], step, Const(1U)));
+            OpBranch(header);
+            AddLabel(done);
+            index = OpLoad(U32[1], cursor);
+        } else {
+            for (u32 step = 1U << 11; step != 0; step >>= 1) {
+                index = advance(index, Const(step));
+            }
         }
         const Id entry{OpIMul(U32[1], index, Const(8U))};
-        const Id in_pool{OpULessThan(U1, addr, u64_at(entry, 2))};
+        const Id limit{u64_at(entry, 2)};
+        Id in_pool{OpULessThan(U1, addr, limit)};
+        if (read_bytes > 4) {
+            in_pool = OpLogicalAnd(U1, in_pool, OpUGreaterThanEqual(
+                U1, OpISub(U64, limit, addr), Constant(U64, u64{read_bytes})));
+        }
         const Id host{OpIAdd(U64, addr, u64_at(entry, 4))};
         const Id then_label{OpLabel()};
         const Id merge_label{OpLabel()};
         OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
         OpBranchConditional(in_pool, then_label, merge_label);
         AddLabel(then_label);
-        access_words([&](u32 i) {
-            return OpConvertUToPtr(psb_u32, i ? OpIAdd(U64, host, Constant(U64, u64{i} * 4)) : host);
-        });
+        access_host(host);
         AddLabel(merge_label);
+        if (oot_pages) {
+            OpBranch(table_end);
+            AddLabel(table_end);
+        }
     }};
     const auto psb_load{[&](Id pointer) {
         return OpLoad(U32[1], pointer, spv::MemoryAccessMask::Aligned, 4U);
@@ -1098,10 +1208,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         OpStore(pointer, value, spv::MemoryAccessMask::Aligned, 4U);
     }};
     const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,
-                               auto&& callback, const GmemAccess& gmem_access) {
+                               auto&& callback, const GmemAccess& gmem_access, u32 read_bytes = 0) {
         AddLabel();
-        if (gmem && gmem_access && info.native_global_bounds) {
-            gmem_lookup(addr, gmem_access);
+        const bool table_first = oot_pages && read_bytes;
+        if (gmem && gmem_access && (info.native_global_bounds || table_first)) {
+            gmem_lookup(addr, gmem_access, table_first ? read_bytes : 0);
         }
         const auto& descriptors = info.storage_buffers_descriptors;
         const size_t num_buffers = descriptors.size() - (!descriptors.empty() && descriptors.back().cbuf_index == MESH_DRAW_CBUF_INDEX);
@@ -1217,7 +1328,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                            OpULessThan(U1, addr, ssbo_end))};
                 access(index, ssbo_addr, cond);
             }
-            if (gmem_access) {
+            if (gmem_access && !table_first) {
                 gmem_lookup(addr, gmem_access);
             }
             return;
@@ -1304,13 +1415,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                             }
                             OpReturnValue(
                                 OpCompositeConstruct(type, std::span{words}.first(count)));
-                        }, gmem_load);
+                        }, gmem_load, load_words * 4);
             OpReturnValue(ConstantNull(type));
             OpFunctionEnd();
             return func_id;
         }
         define_body(ssbo_member, addr, element_pointer, shift,
-                    [&](Id ssbo_pointer, Id, Id) { OpReturnValue(OpLoad(type, ssbo_pointer)); }, gmem_load);
+                    [&](Id ssbo_pointer, Id, Id) { OpReturnValue(OpLoad(type, ssbo_pointer)); },
+                    gmem_load, load_words * 4);
         OpReturnValue(ConstantNull(type));
         OpFunctionEnd();
         return func_id;

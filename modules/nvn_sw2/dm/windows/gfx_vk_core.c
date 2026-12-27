@@ -96,15 +96,34 @@ static int bpend_hold(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineSt
     else { g_bpend[fr] = (bpend_t){cb, src, dst, sa, da, 1}; atomic_fetch_add(&g_nbpend, 1); }
     g_bmerge_held++; pthread_mutex_unlock(&g_bpend_mu); return 1;
 }
-#define S63_WORK() do { main_mark_dirty(cb); S63_WORK_0(); bpend_flush(cb); } while (0)
-static PFN_vkCmdCopyBuffer s63o_vkCmdCopyBuffer; static void VKAPI_PTR s63w_vkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer a, VkBuffer b, uint32_t n, const VkBufferCopy *r) { tl_nondraw++; S63_WORK(); s63o_vkCmdCopyBuffer(cb, a, b, n, r); }
+#if defined(DM_SNAPRYU)
+_Thread_local void (*vk_oot_stage_flush)(VkCommandBuffer);
+#define OOT_STAGE_END(cb) do { if (vk_oot_stage_flush) vk_oot_stage_flush(cb); } while (0)
+#else
+#define OOT_STAGE_END(cb) ((void)0)
+#endif
+#define S63_WORK() do { OOT_STAGE_END(cb); main_mark_dirty(cb); S63_WORK_0(); bpend_flush(cb); } while (0)
+// The pass hazard counter still covers every non-draw command. A queued
+// conversion only depends on writes to its source buffers. Image-only
+// operations and transfers to unrelated scratch do not alter those bytes.
+#if defined(DM_SNAPRYU)
+_Thread_local void (*vk_oot_mesh_write)(VkBuffer, VkDeviceSize, VkDeviceSize);
+#define OOT_BUFFER_WRITE(b,o,n) do { if (vk_oot_mesh_write) vk_oot_mesh_write(b,o,n); } while (0)
+#define OOT_COPY_WRITES(b,n,r) do { if (vk_oot_mesh_write) { \
+    for (uint32_t j = 0; j < (n) && vk_oot_mesh_write; ++j) \
+        vk_oot_mesh_write(b, (r)[j].dstOffset, (r)[j].size); } } while (0)
+#else
+#define OOT_BUFFER_WRITE(b,o,n) ((void)0)
+#define OOT_COPY_WRITES(b,n,r) ((void)0)
+#endif
+static PFN_vkCmdCopyBuffer s63o_vkCmdCopyBuffer; static void VKAPI_PTR s63w_vkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer a, VkBuffer b, uint32_t n, const VkBufferCopy *r) { OOT_COPY_WRITES(b,n,r); tl_nondraw++; S63_WORK(); s63o_vkCmdCopyBuffer(cb, a, b, n, r); }
 static PFN_vkCmdCopyBufferToImage s63o_vkCmdCopyBufferToImage; static void VKAPI_PTR s63w_vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer a, VkImage b, VkImageLayout l, uint32_t n, const VkBufferImageCopy *r) { tl_nondraw++; S63_WORK(); s63o_vkCmdCopyBufferToImage(cb, a, b, l, n, r); }
-static PFN_vkCmdCopyImageToBuffer s63o_vkCmdCopyImageToBuffer; static void VKAPI_PTR s63w_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage a, VkImageLayout l, VkBuffer b, uint32_t n, const VkBufferImageCopy *r) { tl_nondraw++; S63_WORK(); s63o_vkCmdCopyImageToBuffer(cb, a, l, b, n, r); }
+static PFN_vkCmdCopyImageToBuffer s63o_vkCmdCopyImageToBuffer; static void VKAPI_PTR s63w_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage a, VkImageLayout l, VkBuffer b, uint32_t n, const VkBufferImageCopy *r) { OOT_BUFFER_WRITE(b,0,VK_WHOLE_SIZE); tl_nondraw++; S63_WORK(); s63o_vkCmdCopyImageToBuffer(cb, a, l, b, n, r); }
 static PFN_vkCmdCopyImage s63o_vkCmdCopyImage; static void VKAPI_PTR s63w_vkCmdCopyImage(VkCommandBuffer cb, VkImage a, VkImageLayout la, VkImage b, VkImageLayout lb, uint32_t n, const VkImageCopy *r) { tl_nondraw++; S63_WORK(); s63o_vkCmdCopyImage(cb, a, la, b, lb, n, r); }
 static PFN_vkCmdBlitImage s63o_vkCmdBlitImage; static void VKAPI_PTR s63w_vkCmdBlitImage(VkCommandBuffer cb, VkImage a, VkImageLayout la, VkImage b, VkImageLayout lb, uint32_t n, const VkImageBlit *r, VkFilter f) { tl_nondraw++; S63_WORK(); s63o_vkCmdBlitImage(cb, a, la, b, lb, n, r, f); }
 static PFN_vkCmdResolveImage s63o_vkCmdResolveImage; static void VKAPI_PTR s63w_vkCmdResolveImage(VkCommandBuffer cb, VkImage a, VkImageLayout la, VkImage b, VkImageLayout lb, uint32_t n, const VkImageResolve *r) { tl_nondraw++; S63_WORK(); s63o_vkCmdResolveImage(cb, a, la, b, lb, n, r); }
-static PFN_vkCmdFillBuffer s63o_vkCmdFillBuffer; static void VKAPI_PTR s63w_vkCmdFillBuffer(VkCommandBuffer cb, VkBuffer a, VkDeviceSize o, VkDeviceSize s, uint32_t v) { tl_nondraw++; S63_WORK(); s63o_vkCmdFillBuffer(cb, a, o, s, v); }
-static PFN_vkCmdUpdateBuffer s63o_vkCmdUpdateBuffer; static void VKAPI_PTR s63w_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer a, VkDeviceSize o, VkDeviceSize s, const void *p) { tl_nondraw++; S63_WORK(); s63o_vkCmdUpdateBuffer(cb, a, o, s, p); }
+static PFN_vkCmdFillBuffer s63o_vkCmdFillBuffer; static void VKAPI_PTR s63w_vkCmdFillBuffer(VkCommandBuffer cb, VkBuffer a, VkDeviceSize o, VkDeviceSize s, uint32_t v) { OOT_BUFFER_WRITE(a,o,s); tl_nondraw++; S63_WORK(); s63o_vkCmdFillBuffer(cb, a, o, s, v); }
+static PFN_vkCmdUpdateBuffer s63o_vkCmdUpdateBuffer; static void VKAPI_PTR s63w_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer a, VkDeviceSize o, VkDeviceSize s, const void *p) { OOT_BUFFER_WRITE(a,o,s); tl_nondraw++; S63_WORK(); s63o_vkCmdUpdateBuffer(cb, a, o, s, p); }
 static PFN_vkCmdClearColorImage s63o_vkCmdClearColorImage; static void VKAPI_PTR s63w_vkCmdClearColorImage(VkCommandBuffer cb, VkImage a, VkImageLayout l, const VkClearColorValue *c, uint32_t n, const VkImageSubresourceRange *r) { tl_nondraw++; S63_WORK(); s63o_vkCmdClearColorImage(cb, a, l, c, n, r); }
 static PFN_vkCmdClearDepthStencilImage s63o_vkCmdClearDepthStencilImage; static void VKAPI_PTR s63w_vkCmdClearDepthStencilImage(VkCommandBuffer cb, VkImage a, VkImageLayout l, const VkClearDepthStencilValue *c, uint32_t n, const VkImageSubresourceRange *r) { tl_nondraw++; S63_WORK(); s63o_vkCmdClearDepthStencilImage(cb, a, l, c, n, r); }
 static PFN_vkCmdClearAttachments s63o_vkCmdClearAttachments; static void VKAPI_PTR s63w_vkCmdClearAttachments(VkCommandBuffer cb, uint32_t na, const VkClearAttachment *a, uint32_t nr, const VkClearRect *r) { S63_WORK(); s63o_vkCmdClearAttachments(cb, na, a, nr, r); }
@@ -118,15 +137,16 @@ static PFN_vkCmdDrawIndirect s63o_vkCmdDrawIndirect; static void VKAPI_PTR s63w_
 static PFN_vkCmdDrawIndexedIndirect s63o_vkCmdDrawIndexedIndirect; static void VKAPI_PTR s63w_vkCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t s) { S63_WORK(); s63o_vkCmdDrawIndexedIndirect(cb, b, o, n, s); }
 static PFN_vkCmdDrawIndirectCount s63o_vkCmdDrawIndirectCount; static void VKAPI_PTR s63w_vkCmdDrawIndirectCount(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer cb2, VkDeviceSize co, uint32_t n, uint32_t s) { S63_WORK(); s63o_vkCmdDrawIndirectCount(cb, b, o, cb2, co, n, s); }
 static PFN_vkCmdDrawIndexedIndirectCount s63o_vkCmdDrawIndexedIndirectCount; static void VKAPI_PTR s63w_vkCmdDrawIndexedIndirectCount(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkBuffer cb2, VkDeviceSize co, uint32_t n, uint32_t s) { S63_WORK(); s63o_vkCmdDrawIndexedIndirectCount(cb, b, o, cb2, co, n, s); }
-static PFN_vkCmdDispatch s63o_vkCmdDispatch; static void VKAPI_PTR s63w_vkCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) { tl_nondraw++; S63_WORK(); s63o_vkCmdDispatch(cb, x, y, z); }
-static PFN_vkCmdDispatchIndirect s63o_vkCmdDispatchIndirect; static void VKAPI_PTR s63w_vkCmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o) { tl_nondraw++; S63_WORK(); s63o_vkCmdDispatchIndirect(cb, b, o); }
-static PFN_vkCmdResetQueryPool s63o_vkCmdResetQueryPool; static void VKAPI_PTR s63w_vkCmdResetQueryPool(VkCommandBuffer cb, VkQueryPool q, uint32_t f, uint32_t n) { S63_WORK(); s63o_vkCmdResetQueryPool(cb, q, f, n); }
-static PFN_vkCmdWriteTimestamp s63o_vkCmdWriteTimestamp; static void VKAPI_PTR s63w_vkCmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits s, VkQueryPool q, uint32_t i) { S63_WORK(); s63o_vkCmdWriteTimestamp(cb, s, q, i); }
+static PFN_vkCmdDispatch s63o_vkCmdDispatch; static void VKAPI_PTR s63w_vkCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) { OOT_BUFFER_WRITE(VK_NULL_HANDLE,0,0); tl_nondraw++; S63_WORK(); s63o_vkCmdDispatch(cb, x, y, z); }
+static PFN_vkCmdDispatchIndirect s63o_vkCmdDispatchIndirect; static void VKAPI_PTR s63w_vkCmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o) { OOT_BUFFER_WRITE(VK_NULL_HANDLE,0,0); tl_nondraw++; S63_WORK(); s63o_vkCmdDispatchIndirect(cb, b, o); }
+static PFN_vkCmdResetQueryPool s63o_vkCmdResetQueryPool; static void VKAPI_PTR s63w_vkCmdResetQueryPool(VkCommandBuffer cb, VkQueryPool q, uint32_t f, uint32_t n) { main_mark_dirty(cb); S63_WORK_0(); bpend_flush(cb); s63o_vkCmdResetQueryPool(cb, q, f, n); }
+static PFN_vkCmdWriteTimestamp s63o_vkCmdWriteTimestamp; static void VKAPI_PTR s63w_vkCmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits s, VkQueryPool q, uint32_t i) { main_mark_dirty(cb); S63_WORK_0(); bpend_flush(cb); s63o_vkCmdWriteTimestamp(cb, s, q, i); }
 static PFN_vkCmdBeginQuery s63o_vkCmdBeginQuery; static void VKAPI_PTR s63w_vkCmdBeginQuery(VkCommandBuffer cb, VkQueryPool q, uint32_t i, VkQueryControlFlags f) { S63_WORK(); s63o_vkCmdBeginQuery(cb, q, i, f); }
 static PFN_vkCmdEndQuery s63o_vkCmdEndQuery; static void VKAPI_PTR s63w_vkCmdEndQuery(VkCommandBuffer cb, VkQueryPool q, uint32_t i) { S63_WORK(); s63o_vkCmdEndQuery(cb, q, i); }
-static PFN_vkCmdBeginTransformFeedbackEXT s63o_vkCmdBeginTransformFeedbackEXT; static void VKAPI_PTR s63w_vkCmdBeginTransformFeedbackEXT(VkCommandBuffer cb, uint32_t f, uint32_t n, const VkBuffer *b, const VkDeviceSize *o) { tl_nondraw++; S63_WORK(); s63o_vkCmdBeginTransformFeedbackEXT(cb, f, n, b, o); }
-static PFN_vkCmdEndTransformFeedbackEXT s63o_vkCmdEndTransformFeedbackEXT; static void VKAPI_PTR s63w_vkCmdEndTransformFeedbackEXT(VkCommandBuffer cb, uint32_t f, uint32_t n, const VkBuffer *b, const VkDeviceSize *o) { tl_nondraw++; S63_WORK(); s63o_vkCmdEndTransformFeedbackEXT(cb, f, n, b, o); }
+static PFN_vkCmdBeginTransformFeedbackEXT s63o_vkCmdBeginTransformFeedbackEXT; static void VKAPI_PTR s63w_vkCmdBeginTransformFeedbackEXT(VkCommandBuffer cb, uint32_t f, uint32_t n, const VkBuffer *b, const VkDeviceSize *o) { OOT_BUFFER_WRITE(VK_NULL_HANDLE,0,0); tl_nondraw++; S63_WORK(); s63o_vkCmdBeginTransformFeedbackEXT(cb, f, n, b, o); }
+static PFN_vkCmdEndTransformFeedbackEXT s63o_vkCmdEndTransformFeedbackEXT; static void VKAPI_PTR s63w_vkCmdEndTransformFeedbackEXT(VkCommandBuffer cb, uint32_t f, uint32_t n, const VkBuffer *b, const VkDeviceSize *o) { OOT_BUFFER_WRITE(VK_NULL_HANDLE,0,0); tl_nondraw++; S63_WORK(); s63o_vkCmdEndTransformFeedbackEXT(cb, f, n, b, o); }
 static void VKAPI_PTR s63w_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f, uint32_t nm, const VkMemoryBarrier *m, uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
+    if (nb || ni) OOT_STAGE_END(cb);
     main_mark_dirty(cb); S63_WORK_0();
     if (!f && !nb && !ni && nm <= 1) {   // cbar2: memory only: held, merged with the next ones until GPU work in cb
         VkAccessFlags sa = 0, da = 0; if (nm) { sa = m[0].srcAccessMask; da = m[0].dstAccessMask; }
@@ -139,10 +159,12 @@ static void bpend_drop(VkCommandBuffer cb) {
 }
 static PFN_vkBeginCommandBuffer s63o_vkBeginCommandBuffer; static VkResult VKAPI_PTR s63w_vkBeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *i) { S63_WORK_0(); bpend_drop(cb); const VkResult r = s63o_vkBeginCommandBuffer(cb, i); cbg_set(cb, r == VK_SUCCESS); return r; }
 static PFN_vkEndCommandBuffer s63o_vkEndCommandBuffer; static VkResult VKAPI_PTR s63w_vkEndCommandBuffer(VkCommandBuffer cb) { S63_WORK(); const VkResult r = s63o_vkEndCommandBuffer(cb); cbg_set(cb, 0); return r; }
-void vk_bar_flush(VkCommandBuffer cb) { bpend_flush(cb); }   // cbar2: before GPU work recorded through no wrapper (gfx_vk_exec.c mesh draws)
+void vk_bar_flush(VkCommandBuffer cb) { OOT_STAGE_END(cb); bpend_flush(cb); }   // cbar2: before GPU work recorded through no wrapper (gfx_vk_exec.c mesh draws)
 uint64_t vk_bmerge(int k) { return k == 0 ? g_bmerge_held : k == 1 ? g_bmerge_rec : g_bmerge_abs; }
 uint64_t vk_nondraw_seq(void) { return tl_nondraw; }
-void vk_nondraw_note(void) { tl_nondraw++; }
+void vk_nondraw_note(void) { OOT_BUFFER_WRITE(VK_NULL_HANDLE,0,0); tl_nondraw++; }
+#undef OOT_COPY_WRITES
+#undef OOT_BUFFER_WRITE
 void vk_s63_counts(uint64_t *kept, uint64_t *left) { *kept = __atomic_load_n(&g_s63_kept, __ATOMIC_RELAXED); *left = __atomic_load_n(&g_s63_skip, __ATOMIC_RELAXED); }
 #define S63_I(f) if (f && f != s63w_##f) { s63o_##f = f; f = s63w_##f; }
 static void s63_wrap(void) { static int wrapped; if (wrapped) return; wrapped = 1; S63_I(vkCmdCopyBuffer) S63_I(vkCmdCopyBufferToImage) S63_I(vkCmdCopyImageToBuffer) S63_I(vkCmdCopyImage) S63_I(vkCmdBlitImage) S63_I(vkCmdResolveImage) S63_I(vkCmdFillBuffer) S63_I(vkCmdUpdateBuffer) S63_I(vkCmdClearColorImage) S63_I(vkCmdClearDepthStencilImage) S63_I(vkCmdClearAttachments) S63_I(vkCmdBeginRenderPass) S63_I(vkCmdEndRenderPass) S63_I(vkCmdBeginRendering) S63_I(vkCmdEndRendering) S63_I(vkCmdDraw) S63_I(vkCmdDrawIndexed) S63_I(vkCmdDrawIndirect) S63_I(vkCmdDrawIndexedIndirect) S63_I(vkCmdDrawIndirectCount) S63_I(vkCmdDrawIndexedIndirectCount) S63_I(vkCmdDispatch) S63_I(vkCmdDispatchIndirect) S63_I(vkCmdResetQueryPool) S63_I(vkCmdWriteTimestamp) S63_I(vkCmdBeginQuery) S63_I(vkCmdEndQuery) S63_I(vkCmdBeginTransformFeedbackEXT) S63_I(vkCmdEndTransformFeedbackEXT) S63_I(vkCmdPipelineBarrier) S63_I(vkBeginCommandBuffer) S63_I(vkEndCommandBuffer) }   // after the device's entry points are loaded
@@ -542,6 +564,54 @@ static void pool_ord_make_0(void) { for (int i = 0; i < g_npool; i++) g_pool_ord
     __atomic_store_n(&g_pool_max_hi, pm, __ATOMIC_RELEASE);
     memset(g_pool_ovl, 0, sizeof g_pool_ovl);
     for (int a = 0; a < g_npool; a++) for (int b = a + 1; b < g_npool && g_pool[g_pool_ord[b]].lo < g_pool[g_pool_ord[a]].hi; b++) g_pool_ovl[g_pool_ord[a]] = g_pool_ovl[g_pool_ord[b]] = 1; }
+// The pool writer calls this immediately after a single append or swap-delete.
+// Keep the same order as pool_ord_make, including its tie policy (fall back
+// to qsort on equal keys). Rebuild prefix maxima and overlap flags before
+// the caller publishes the new generation. No cached pool pointers survive.
+static void pool_ord_change(int removed) {
+#if defined(DM_SNAPRYU)
+    extern int vk_oot_sharp_playing(void);
+    if (vk_oot_sharp_playing() && g_npool && !s47_on()) {
+        int out = 0, inserted = 0;
+        const int appending = removed < 0;
+        const int nold = g_npool + (appending ? -1 : 1);
+        const int last = g_npool - 1;
+        int at = nold;
+        for (int j = 0; j < nold; ++j) {
+            int k = g_pool_ord[j];
+            if (k == removed) continue;
+            if (k == g_npool) k = removed; // old tail moved into the hole
+            if (appending && !inserted && g_pool[k].lo >= g_pool[last].lo) {
+                at = j;
+                inserted = 1;
+            }
+            g_pool_ord[out++] = (uint16_t)k;
+        }
+        if (appending) {
+            memmove(g_pool_ord+at+1, g_pool_ord+at, (size_t)(nold-at)*sizeof *g_pool_ord);
+            g_pool_ord[at] = (uint16_t)last;
+        }
+        uint64_t pm = 0;
+        for (int i = 0; i < g_npool; ++i) {
+            const int k = g_pool_ord[i];
+            const vkpool_t *p = &g_pool[k];
+            if (i && p->lo <= g_pool[g_pool_ord[i-1]].lo) { pool_ord_make(); return; }
+            // An earlier interval covers this start iff the previous prefix
+            // maximum exceeds it. The next start is the earliest later one.
+            g_pool_ovl[k] = pm > p->lo ||
+                (i+1 < g_npool && g_pool[g_pool_ord[i+1]].lo < p->hi);
+            if (p->hi > pm) pm = p->hi;
+            g_pool_pmax_hi[i] = pm;
+        }
+        __atomic_store_n(&g_pool_min_lo, g_pool[g_pool_ord[0]].lo, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pool_max_hi, pm, __ATOMIC_RELEASE);
+        return;
+    }
+#else
+    (void)removed;
+#endif
+    pool_ord_make();
+}
 // s11: g_sub: per-view chunks pool_make added for a chunk refused because it spans mapped views (s12: SnapRYU's pools are made per view anyway; this is the fallback)
 // (s12: s11's put-back of a copy into the game's memory is gone: in run 12b it put 3.7 MB of stale copy over the game's pages, and the game then read through
 // pointers into unmapped memory 478k times and stopped drawing its characters)
@@ -593,7 +663,9 @@ static void s48_dump(void) {
     uint64_t live[S48_MAXR] = {0}; uint32_t nchunk[S48_MAXR] = {0}, nbr[S48_MAXR] = {0};
     for (int i = 0; i < g_npool; i++) { const vkpool_t *p = &g_pool[i]; if (!p->buf) continue;
         if (p->s48 > 0 && p->s48 <= S48_MAXR) { if (p->bridge || p->s48b) nbr[p->s48 - 1]++; else { nchunk[p->s48 - 1]++; live[p->s48 - 1] += p->hi - p->lo; } }
-        if (p->s48b > 0 && p->s48b <= S48_MAXR) nbr[p->s48b - 1]++; }
+        if (p->s48b > 0 && p->s48b <= S48_MAXR) nbr[p->s48b - 1]++;
+        if (p->s48c > 0 && p->s48c <= S48_MAXR) nbr[p->s48c - 1]++;
+        if (p->s48d > 0 && p->s48d <= S48_MAXR) nbr[p->s48d - 1]++; }
     int nl = 0;
     for (int k = 0; k < g_s48_n && nl < 48; k++) { if (!g_s48[k].mem) continue; nl++;
         VKLOG("NVN2 s48 range %#llx +%llu MB: count %d, pool chunks %u (%.1f MB), sparse bridges %u%s", (unsigned long long)g_s48[k].lo, (unsigned long long)((g_s48[k].hi - g_s48[k].lo) >> 20),
@@ -620,10 +692,162 @@ static uint64_t s48_blk(void) {
     return b;
 }
 static int s48_sparse_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_S48_SPARSE"); on = !e || !*e || atoi(e) != 0; } return on; }
+static const char *s48_allocate(uint64_t lo, uint64_t hi, uint32_t bits, uint32_t *type,
+                                VkDeviceMemory *mem, VkResult *result) {
+    VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    *result = NVNH_HOST_PROPERTIES((PFN_vkGetMemoryHostPointerPropertiesEXT)V.get_host_ptr_props,
+        V.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo, &hp);
+    if (*result || !hp.memoryTypeBits) return "no host pointer properties";
+    *type = vk_mem_type(hp.memoryTypeBits & bits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    if (*type == UINT32_MAX) return "no memory type";
+    VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        V.has_bda ? &g_pool_af : NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        (void *)(uintptr_t)lo};
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, hi - lo, *type};
+    *result = vkAllocateMemory(V.dev, &ai, NULL, mem);
+    if (!*result) return NULL;
+    *mem = VK_NULL_HANDLE;
+    return "the driver refused it";
+}
+
+#if defined(DM_SNAPRYU)
+// Only import backing memory here. Guest addresses, buffer creation, binding and
+// address-table publication remain on the replay thread. A job owns no guest
+// pointer and never takes the pool lock, so the consumer can join it under that lock.
+// The first address table belongs to the menu. A second wave of buffer
+// addresses arrives while the selected save loads, before the first 3D draw.
+enum { OOT_INTRO, OOT_LOAD, OOT_IN_GAME, OOT_TABLE_MIN = 128 };
+static _Atomic int g_oot_phase;
+enum { OOT_PLAN_MAX = 128, OOT_EXACT_MAX = 16 };
+typedef struct { uint64_t lo, hi; } oot_span_t;
+static struct {
+    pthread_t thread;
+    int running, stopped, n, next, made, exact, n_exact, hits;
+    uint32_t generation, exact_generation, bits, type;
+    uint64_t lo, hi, bytes, ns;
+    VkDeviceMemory mem;
+    _Atomic int ready;
+    struct { uint64_t lo, size; uint32_t type; VkDeviceMemory mem; } single[OOT_EXACT_MAX];
+    oot_span_t plan[OOT_PLAN_MAX];
+} g_opening;
+static _Atomic int g_opening_used;
+
+static void *oot_import(void *unused) {
+    (void)unused;
+    const uint64_t t = now_ns();
+    VkResult result = VK_SUCCESS;
+    g_opening.mem = VK_NULL_HANDLE;
+    s48_allocate(g_opening.lo, g_opening.hi, g_opening.bits, &g_opening.type,
+                 &g_opening.mem, &result);
+    g_opening.ns += now_ns() - t;
+    atomic_store_explicit(&g_opening.ready, 1, memory_order_release);
+    return NULL;
+}
+
+// The pool writer serializes both adoption and a competing demand import.
+// A rejected speculative allocation must not poison the normal retry path.
+static void oot_join_import(int discard) {
+    if (!g_opening.running) return;
+    pthread_join(g_opening.thread, NULL);
+    g_opening.running = 0;
+    if (!g_opening.mem) return;
+    if (!discard && g_opening.exact && g_opening.n_exact < OOT_EXACT_MAX) {
+        const int i = g_opening.n_exact++;
+        g_opening.single[i].lo = g_opening.lo;
+        g_opening.single[i].size = g_opening.hi - g_opening.lo;
+        g_opening.single[i].type = g_opening.type;
+        g_opening.single[i].mem = g_opening.mem;
+        g_opening.mem = VK_NULL_HANDLE;
+        g_opening.bytes += g_opening.single[i].size;
+        return;
+    }
+    int k = 0;
+    while (k < g_s48_n && (g_s48[k].lo || g_s48[k].hi)) ++k;
+    if (discard || g_opening.exact || k == S48_MAXR) {
+        vkFreeMemory(V.dev, g_opening.mem, NULL);
+    } else {
+        if (k == g_s48_n) ++g_s48_n;
+        g_s48[k].lo = g_opening.lo;
+        g_s48[k].hi = g_opening.hi;
+        g_s48[k].type = g_opening.type;
+        g_s48[k].mem = g_opening.mem;
+        g_s48[k].bad = g_s48[k].nb = 0;
+        g_s48_trace_result[k] = VK_SUCCESS;
+        const uint64_t size = g_opening.hi - g_opening.lo;
+        g_s48_bytes += size;
+        g_opening.bytes += size;
+        ++g_opening.made;
+        nvnt_s48(g_opening.lo, size, VK_SUCCESS, g_s48_reimp, 0);
+    }
+    g_opening.mem = VK_NULL_HANDLE;
+}
+
+static int oot_span_busy(uint64_t lo, uint64_t hi) {
+    for (int k = 0; k < g_s48_n; ++k)
+        if (lo < g_s48[k].hi && g_s48[k].lo < hi) return 1;
+    return 0;
+}
+
+// Direct imports have one owner. Hand them over only after the actual buffer
+// requirements and backing alias have been revalidated by pool_zero_copy_at0.
+static VkDeviceMemory oot_take_single(uint64_t lo, uint64_t size, uint32_t type) {
+    for (int i = 0; i < g_opening.n_exact; ++i) {
+        if (g_opening.single[i].lo == lo && g_opening.single[i].size == size &&
+            g_opening.single[i].type == type && g_opening.single[i].mem) {
+            VkDeviceMemory m = g_opening.single[i].mem;
+            g_opening.single[i].mem = VK_NULL_HANDLE;
+            ++g_opening.hits;
+            return m;
+        }
+    }
+    return VK_NULL_HANDLE;
+}
+
+static void oot_free_singles(void) {
+    for (int i = 0; i < g_opening.n_exact; ++i)
+        if (g_opening.single[i].mem) vkFreeMemory(V.dev, g_opening.single[i].mem, NULL);
+    g_opening.n_exact = 0;
+}
+#endif
 // [al, al + size) of the backing in an imported range: its memory and offset there. 0 = got; the range is imported here when none holds it yet
+#if defined(DM_SNAPRYU)
+extern int nvnh_oot_gpu_active(void);
+static _Atomic int oot_stream_on;
+void vk_oot_stream_begin(void) {
+    if (!atomic_load(&oot_stream_on) && nvnh_oot_gpu_active() &&
+        atomic_load(&g_oot_phase) == OOT_IN_GAME && atomic_load(&g_opening_used) &&
+        dm_env_bool("SNAPRYU_OOT_STREAM", 1)) {
+        atomic_store(&oot_stream_on, 1);
+        VKLOG("OoT R18: Sharp stream active");
+    }
+}
+int vk_oot_sharp_playing(void) {
+    return atomic_load_explicit(&oot_stream_on, memory_order_relaxed) &&
+           nvnh_oot_gpu_active() && atomic_load(&g_oot_phase) == OOT_IN_GAME;
+}
+static void oot_lookahead(int current, uint64_t block, uint32_t bits);
+#endif
 static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align, VkDeviceMemory *mem, VkDeviceSize *off) {
     const uint64_t B = s48_blk(); if (!B || !size || !V.has_host_import || !V.get_host_ptr_props) return -1;
     const uint64_t a = (uint64_t)(uintptr_t)al, e = a + size;
+#if defined(DM_SNAPRYU)
+    if (g_opening.running && (a & ~(B - 1)) < g_opening.hi &&
+        g_opening.lo < ((e + B - 1) & ~(B - 1))) {
+        const int streaming = atomic_load(&oot_stream_on);
+        // A larger demand takes precedence over the prediction. Do not
+        // turn a spanning chunk into a separate, overlapping host import.
+        const int miss = streaming && (a < g_opening.lo || e > g_opening.hi);
+        const uint64_t started = now_ns();
+        const int made = g_opening.made;
+        oot_join_import(miss);
+        if (streaming && g_opening.made > made) {
+            static unsigned hits;
+            if (++hits <= 64)
+                VKLOG("OoT R18: stream hit %u, wait %.2f ms", hits, (now_ns() - started) / 1e6);
+        }
+    }
+#endif
     int k = 0; while (k < g_s48_n && !(a >= g_s48[k].lo && e <= g_s48[k].hi)) k++;
     if (k == g_s48_n) {
         uint64_t lo = a & ~(B - 1), hi = (e + B - 1) & ~(B - 1), cut[1];
@@ -640,19 +864,13 @@ static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align
         g_s48[k].lo = lo; g_s48[k].hi = hi; g_s48[k].mem = VK_NULL_HANDLE; g_s48[k].type = 0; g_s48[k].bad = 1; g_s48[k].nb = 0; if (k == g_s48_n) g_s48_n++;   // (bad until imported: a refusal is remembered)
         const char *why = NULL; uint64_t t0 = now_ns(); uint32_t type = UINT32_MAX;
         VkResult trace_result=VK_SUCCESS;
-        VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-        if ((trace_result=NVNH_HOST_PROPERTIES((PFN_vkGetMemoryHostPointerPropertiesEXT)V.get_host_ptr_props, V.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo, &hp)) || !hp.memoryTypeBits) why = "no host pointer properties";
-        else if ((type = vk_mem_type(hp.memoryTypeBits & bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)) == UINT32_MAX) why = "no memory type";
-        else {
-            VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, V.has_bda ? &g_pool_af : NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo};
-            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, hi - lo, type};
-            if ((trace_result=vkAllocateMemory(V.dev, &ai, NULL, &g_s48[k].mem))) { g_s48[k].mem = VK_NULL_HANDLE; why = "the driver refused it"; }
-            else { g_s48[k].bad = 0; g_s48[k].type = type; g_s48_bytes += hi - lo;
+        why = s48_allocate(lo, hi, bits, &type, &g_s48[k].mem, &trace_result);
+        if (!why) { g_s48[k].bad = 0; g_s48[k].type = type; g_s48_bytes += hi - lo;
                 for (unsigned q = 0; q < 64 && q < g_s48_gone_i; q++) if (g_s48_gone[q] == lo) {   // NVN2: a range the pressure check freed, imported again
                     g_s48_gone[q] = 0; g_s48_reimp++;
                     static int nr; static uint64_t lt; uint64_t tn = now_ns(); if (nr < 8 || tn - lt > 10000000000ull) { nr++; lt = tn;
                         VKLOG("NVN2 memory pressure: s48 range %#llx +%#llx imported again after it was freed (%llu so far)", (unsigned long long)lo, (unsigned long long)(hi - lo), (unsigned long long)g_s48_reimp); }
-                    break; } } }
+                    break; } }
 #if defined(DM_SNAPRYU)
         g_s48_trace_result[k]=why && trace_result==VK_SUCCESS ? INT32_MAX : trace_result;
         nvnt_s48(lo,hi-lo,g_s48_trace_result[k],g_s48_reimp,0);
@@ -668,6 +886,10 @@ static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align
     if (g_s48[k].bad) nvnt_s48(g_s48[k].lo,g_s48[k].hi-g_s48[k].lo,g_s48_trace_result[k],g_s48_reimp,1);
 #endif
     if (g_s48[k].bad || !(bits >> g_s48[k].type & 1) || (align && (a - g_s48[k].lo) % align)) { g_s48_alone++; return -1; }
+#if defined(DM_SNAPRYU)
+    if (!g_s48[k].nb && atomic_load_explicit(&oot_stream_on, memory_order_relaxed))
+        oot_lookahead(k, B, bits);
+#endif
     *mem = g_s48[k].mem; *off = a - g_s48[k].lo; g_s48_binds++; g_s48[k].nb++; g_s48_last = k;
     { uint64_t q = g_s48_binds; if (q >= 256 && !(q & (q - 1))) VKLOG("s48: %llu chunks bound into %d ranges (%.0f MB imported), %llu imported alone", (unsigned long long)q, g_s48_n,
         g_s48_bytes / 1048576.0, (unsigned long long)g_s48_alone); }
@@ -723,7 +945,14 @@ static int pool_zero_copy_at0(vkpool_t *p, uint8_t *mem, uint64_t size) {
 #if defined(DM_SNAPRYU)
     if (type == UINT32_MAX) nvnh_memory_local_reject(__func__, "no-compatible-import-memory-type", size);
 #endif
-    VkResult allocated = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : vkAllocateMemory(V.dev, &ai, NULL, &p->mem);
+    VkResult allocated;
+#if defined(DM_SNAPRYU)
+    if (g_opening.n_exact && req.size <= size &&
+        (p->mem = oot_take_single((uintptr_t)mem, size, type)) != VK_NULL_HANDLE)
+        allocated = VK_SUCCESS;
+    else
+#endif
+        allocated = type == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : vkAllocateMemory(V.dev, &ai, NULL, &p->mem);
     if (allocated != VK_SUCCESS || vkBindBufferMemory(V.dev, p->buf, p->mem, 0) != VK_SUCCESS) {
         // Only a successful allocation transfers ownership. A failed bind must
         // release that memory before an exact import retry or copied fallback.
@@ -842,6 +1071,8 @@ static void sparse_fit(const vkpool_t *p, uint64_t addr, uint64_t len, uint64_t 
     if (l > addr || h < addr + len || l >= b || h <= b) return;
     *lo = l; *hi = h;
 }
+#include "oot_sparse_bridge.h"
+extern int nvnh_oot_gpu_active(void);
 // s29: the bridge [lo, hi) as one sparse buffer over its two pieces. 0: made (p->buf, p->mem, p->mem2); negative: not, nothing kept (the bridge is made as before)
 static int sparse_bridge(vkpool_t *p, uint64_t lo, uint64_t hi) {
     if (!sparse_ok()) return -8;
@@ -849,7 +1080,10 @@ static int sparse_bridge(vkpool_t *p, uint64_t lo, uint64_t hi) {
     VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory m[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE}; uint64_t n[2] = {0, 0}; uint8_t *at[2] = {NULL, NULL};
     VkDeviceMemory m48[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE}; VkDeviceSize o48[2] = {0, 0};   // s48: a piece in an imported range (never freed here)
     int r48[2] = {-1, -1};   // NVN2 (11-16): the range each s48 piece binds into, given back (s48_unref) with the bridge, so a range no buffer holds can be freed
-    if (nvnh_range_views((const void *)(uintptr_t)lo, hi - lo, c, 2) != 1) { rc = -9; step = "it is not two views meeting once"; }
+    const int cuts = nvnh_range_views((const void *)(uintptr_t)lo, hi - lo, c, 2);
+    if (cuts == 2 && p->bridge && p->serial && nvnh_oot_gpu_active() && s48_sparse_on() && s48_blk() &&
+        oot_sparse_views(p, lo, hi)) return 0;
+    if (cuts != 1) { rc = -9; step = "it is not two views meeting once"; }
     else { n[0] = c[0]; n[1] = hi - lo - c[0]; if (n[0] % g_sparse_align || n[1] % g_sparse_align) { rc = -10; step = "its pieces are not whole sparse blocks"; } }
     for (int k = 0; k < 2 && !rc; k++) if (!(at[k] = (uint8_t *)nvnh_import_alias((const void *)(uintptr_t)(lo + (k ? n[0] : 0)), n[k]))) { rc = -11; step = "a piece is not one range of SnapRYU's backing memory"; }
     VkMemoryRequirements req = {0};
@@ -1175,6 +1409,8 @@ static uint64_t pool_release(uint64_t want, uint64_t idle, int now) {   // now: 
         if (o->zero_copy) g_zc_bytes -= n; else g_cp_bytes -= n;
         if (o->s48) { s48_unref(o->s48 - 1); o->s48 = 0; }   // NVN2: its range freed when no chunk holds it
         if (o->s48b) { s48_unref(o->s48b - 1); o->s48b = 0; }   // (a sparse bridge's second piece, 11-16)
+        if (o->s48c) { s48_unref(o->s48c - 1); o->s48c = 0; }
+        if (o->s48d) { s48_unref(o->s48d - 1); o->s48d = 0; }
         if (o->mem) g_rel_owned += n;   // (memory of its own: freed with it)
         o->buf = VK_NULL_HANDLE; o->mem = VK_NULL_HANDLE; o->mem2 = VK_NULL_HANDLE; o->shadow = NULL; o->zero_copy = 0; o->synced = 0; o->gpu = 0; o->noncoh = 0; o->retry = 0;
 #if defined(DM_SNAPRYU)
@@ -1247,6 +1483,71 @@ static const nvn2_pressure_limits *nvn2_limits(void) {
     pthread_once(&g_nvn2_limits_once, nvn2_limits_init);
     return &g_nvn2_limits;
 }
+#if defined(DM_SNAPRYU)
+// Two adjacent, live imports predict just one more block. The pool writer
+// owns the opening worker after the load phase. No guest buffer, address or
+// binding is created speculatively. A single job can retain at most 32 MiB.
+static void oot_lookahead(int current, uint64_t block, uint32_t bits) {
+    if (block != (16ull << 20) || !bits || !nvnh_oot_gpu_active() ||
+        !g_opening.stopped || !g_opening.bits || g_opening.n_exact ||
+        atomic_load(&g_oot_phase) != OOT_IN_GAME) return;
+    const uint64_t begin = g_s48[current].lo, lo = g_s48[current].hi;
+    if (!begin || begin % block ||
+        (lo - begin != block && (lo - begin != 2 * block || !dm_env_bool("SNAPRYU_OOT_PAIRED_STREAM", 1))) ||
+        lo > UINT64_MAX - block ||
+        oot_span_busy(lo, lo + block)) return;
+    int sequential = 0;
+    for (int j = 0; j < g_s48_n; ++j) {
+        if (g_s48[j].hi == begin && g_s48[j].nb > 0 && g_s48[j].mem &&
+            begin - g_s48[j].lo >= block) { sequential = 1; break; }
+    }
+    if (!sequential) return;
+    if (g_opening.running) {
+        if (!atomic_load_explicit(&g_opening.ready, memory_order_acquire)) return;
+        oot_join_import(1);
+    }
+    uint64_t use, budget, cut[1];
+    const nvn2_pressure_limits *limits = nvn2_limits();
+    if (!limits->on || !vk_heap_worst(&use, &budget) || !budget) return;
+    const uint64_t ceiling = budget / 100 * (uint64_t)(limits->hi + 4 < 90 ? limits->hi + 4 : 90);
+    // R20: the camera streams consecutive host ranges even when the normal
+    // trim threshold is already active. Allow the following block if
+    // the *post-import* reserve still covers Sharp and pressure recovery.
+    const int regular = use < ceiling && ceiling - use >= block + (8ull << 20);
+    if (!regular && (limits->hi != 85 || limits->lo != 80 ||
+        !vk_oot_sharp_playing() || use >= budget || budget - use < block + (512ull << 20) ||
+        use + block >= budget / 100 * 93 ||
+        !dm_env_bool("SNAPRYU_OOT_STREAM_RESERVE", 1))) return;
+    if (nvnh_range_views((const void *)(uintptr_t)begin, lo - begin + block, cut, 1) ||
+        !nvnh_range_readable((const void *)(uintptr_t)lo, block)) return;
+    if (!regular) {
+        static unsigned under_pressure;
+        if (++under_pressure == 1)
+            VKLOG("OoT R20: one-block Sharp stream, %.1f MiB remaining after import",
+                  (budget - use - block) / 1048576.0);
+    }
+    g_opening.exact = 0;
+    g_opening.lo = lo;
+    g_opening.hi = lo + block;
+    // One driver allocation for two consecutive 16 MiB ranges. A 32 MiB
+    // allocation must fit in the same view and keep all pressure reserves.
+    // Launch a single worker. Do not predict across a live or unreadable span.
+    if (limits->hi == 85 && limits->lo == 80 && vk_oot_sharp_playing() &&
+        dm_env_bool("SNAPRYU_OOT_PAIRED_STREAM", 1) && lo <= UINT64_MAX - 2 * block &&
+        use < budget && budget - use >= 2 * block + (512ull << 20) &&
+        use + 2 * block < budget / 100 * 92 && !oot_span_busy(lo + block, lo + 2 * block) &&
+        !nvnh_range_views((const void *)(uintptr_t)begin, lo - begin + 2 * block, cut, 1) &&
+        nvnh_range_readable((const void *)(uintptr_t)(lo + block), block)) {
+        g_opening.hi += block;
+        static int noted;
+        if (!noted) { noted = 1; VKLOG("OoT R21: contiguous 32 MiB Sharp stream"); }
+    }
+    g_opening.bits = bits;
+    atomic_store_explicit(&g_opening.ready, 0, memory_order_relaxed);
+    if (!pthread_create(&g_opening.thread, NULL, oot_import, NULL))
+        g_opening.running = 1;
+}
+#endif
 uint64_t vk_nvn2_memory_need(uint64_t extra) {
     uint64_t use, budget;
     if (!dm_sdk_ounce()) return 0;
@@ -1258,6 +1559,21 @@ uint64_t vk_nvn2_memory_need(uint64_t extra) {
     uint64_t projected = use > UINT64_MAX - reserve ? UINT64_MAX : use + reserve;
     return projected >= budget / 100 * (uint64_t)limits->hi ? projected - budget / 100 * (uint64_t)limits->lo : 0;
 }
+#if defined(DM_SNAPRYU)
+// Normal pressure can hand expensive snapshots to the existing F4C worker.
+// Never defer failure recovery, custom budgets or an exhausted host/heap.
+int vk_oot_can_defer_archive(void) {
+    if (!vk_oot_sharp_playing()) return 0;
+    const nvn2_pressure_limits *limits = nvn2_limits();
+    if (!limits->on || limits->hi != 85 || limits->lo != 80 ||
+        !dm_env_bool("SNAPRYU_OOT_ASYNC_ARCHIVE", 1)) return 0;
+    uint64_t use, budget, host[4];
+    extern int nvnh_memory_pressure_sample(uint64_t out[4]);
+    return vk_heap_worst(&use, &budget) && budget && use < budget / 100 * 93 &&
+        budget - use >= (512ull << 20) && nvnh_memory_pressure_sample(host) &&
+        host[1] >= (192ull << 20) && host[2] >= (192ull << 20);
+}
+#endif
 // the driver's heap usage and budget (VK_EXT_memory_budget) as text, "" when the device does not report them
 // Returns 1 when a heap's usage is at 90% of its budget or more, 0 when none is, -1 when the device reports no budget (VK_EXT_memory_budget absent)
 static int vk_heap_text(char *heaps, int cap) {
@@ -1593,7 +1909,7 @@ static void pool_make(vkpool_t *p, int late) {   // s47: timed
 #endif
     if (t) { uint64_t d = now_ns() - t; s47_add(S47_MAKE, d); s47_big(!p->buf ? "pool_make (no buffer)" : p->zero_copy ? "pool_make (zero-copy)" : "pool_make (copied)", a, l, d); } }
 static void pool_make_0(vkpool_t *p, int late) {   // the chunk's buffer: imported, else a GPU copy; under the write lock
-    const void *mem = (const void *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo; p->serial = ++g_pool_ser; p->retry = 0; p->s48 = 0; p->s48b = 0;   // (s48_bind sets it)
+    const void *mem = (const void *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo; p->serial = ++g_pool_ser; p->retry = 0; p->s48 = 0; p->s48b = 0; p->s48c = 0; p->s48d = 0;   // (s48_bind sets it)
     uint64_t t47i = s47_on() ? now_ns() : 0;   // s47
     static int no_zc = -1; if (no_zc < 0) no_zc = dm_env_bool("DM_VK_NO_ZEROCOPY", 0);
     int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : g_bridging || p->bridge ? bridge_zero_copy(p, (uint8_t *)mem, size) : no_zc ? -4 : zc_over(p->end - p->base) ? -5 : pool_zero_copy(p, (uint8_t *)mem, size);
@@ -1661,7 +1977,7 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     p->lo = (uint64_t)(uintptr_t)mem; p->hi = p->lo + size; p->base = base; p->end = end; p->serial = ++g_pool_ser;
     g_reg_bytes += size;
     if (!lazy) pool_make(p, 0);
-    g_npool++; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+    g_npool++; pool_ord_change(-1); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
     pool_unlock();
     if (lazy) { static int nlog; if (nlog++ < 24) VKLOG("memory pool %p +%#llx: registered, its GPU buffer made at its first GPU use (r77; %.1f MB in pools)", mem, (unsigned long long)size, g_reg_bytes / 1048576.0); }
 }
@@ -1680,9 +1996,11 @@ void mtl_pool_del(const void *mem) {
         pool_wrlock();
         int i = 0; while (i < g_npool && g_pool[i].base != (uint64_t)(uintptr_t)mem) i++;
         if (i == g_npool) { pool_unlock(); return; }
-        vkpool_t p = g_pool[i]; g_pool[i] = g_pool[--g_npool]; if (p.bridge && g_nbridge > 0) g_nbridge--;   /* s32 */ if (p.buf) { if (p.zero_copy) g_zc_bytes -= p.hi - p.lo; else g_cp_bytes -= p.hi - p.lo; } pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+        vkpool_t p = g_pool[i]; g_pool[i] = g_pool[--g_npool]; if (p.bridge && g_nbridge > 0) g_nbridge--;   /* s32 */ if (p.buf) { if (p.zero_copy) g_zc_bytes -= p.hi - p.lo; else g_cp_bytes -= p.hi - p.lo; } pool_ord_change(i); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
         if (p.s48) s48_unref(p.s48 - 1);   // NVN2 (11-16): a finalized pool's chunks gave nothing back, so their ranges stayed held (MKW: 1536 MB of ranges, 267 MB
         if (p.s48b) s48_unref(p.s48b - 1); //  of chunks). Only nvn2_pressure frees a range (s48_free_idle), so Switch 1 keeps every range as before
+        if (p.s48c) s48_unref(p.s48c - 1);
+        if (p.s48d) s48_unref(p.s48d - 1);
         pool_unlock();
         if (p.buf) vk_defer_free_buffer(p.buf, p.mem);   // (none: never used by the GPU, r77) an imported pool's pages stay the game's
         if (p.mem2) vk_defer_free_buffer(VK_NULL_HANDLE, p.mem2);   // s29: a sparse bridge's second piece, after its buffer
@@ -1790,7 +2108,7 @@ static vkpool_t *bridge_make_0(uint64_t addr, uint64_t len, int *neg) {
         vkpool_t *b = &g_pool[g_npool]; memset(b, 0, sizeof *b);
         b->lo = lo; b->hi = hi; b->base = p->base; b->end = p->end; b->flags = p->flags; b->bridge = 1;   // (s29: made again as a bridge after a release)
         g_bridging = 1; pool_make(b, 1); g_bridging = 0;
-        g_npool++; g_nbridge++; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+        g_npool++; g_nbridge++; pool_ord_change(-1); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
         static int nl; if (nl++ < 16) VKLOG("s13: range %#llx +%#llx crosses two mapped views of memory pool %p: a bridge %#llx +%#llx made for it, %s (%d bridges)",   // s30c: says which
             (unsigned long long)addr, (unsigned long long)len, (void *)(uintptr_t)b->base, (unsigned long long)lo, (unsigned long long)(hi - lo),
             b->mem2 ? "a sparse buffer (not copied)" : !b->buf ? "not made yet" : b->zero_copy ? "zero-copy" : "copied", g_nbridge);
@@ -2027,6 +2345,262 @@ int vk_pool_has_large_addr(uint64_t *lo_out, uint64_t *hi_out) {
     return 1;
 }
 
+
+// Coalesce only adjoining ranges that normal S48 would already import. Never
+// stretch across a hole, an existing allocation, or a Windows view boundary.
+static void oot_plan_add(uint64_t lo, uint64_t hi) {
+    const uint64_t cap = 128ull << 20;
+    if (!lo || hi <= lo || hi - lo > cap || oot_span_busy(lo, hi)) return;
+    for (int i = 0; i < g_opening.n; ++i) {
+        oot_span_t *r = &g_opening.plan[i];
+        if (lo > r->hi || hi < r->lo) continue;
+        if (lo >= r->lo && hi <= r->hi) return;
+        const uint64_t l = lo < r->lo ? lo : r->lo, h = hi > r->hi ? hi : r->hi;
+        if (h - l > cap) continue;
+        lo = l;
+        hi = h;
+        *r = g_opening.plan[--g_opening.n];
+        --i;
+    }
+    if (g_opening.n < OOT_PLAN_MAX)
+        g_opening.plan[g_opening.n++] = (oot_span_t){lo, hi};
+}
+
+static void oot_plan_opening(uint64_t block) {
+    const uint64_t mask = block - 1;
+    g_opening.n = g_opening.next = 0;
+    for (int i = 0; i < g_npool; ++i) {
+        const vkpool_t *p = &g_pool[i];
+        if (p->buf || p->bridge || __atomic_load_n(&p->addr_given, __ATOMIC_ACQUIRE) != 1) continue;
+        const uint64_t size = p->hi - p->lo;
+        if (!size || size > (128ull << 20) || ((p->lo | size) & 4095)) continue;
+        const uint64_t a = (uintptr_t)nvnh_import_alias((void *)(uintptr_t)p->lo, size);
+        if (a && a <= UINT64_MAX - size - mask)
+            oot_plan_add(a & ~mask, (a + size + mask) & ~mask);
+    }
+}
+
+// Some buffers straddle two occupied ranges. They would require one direct
+// import each on the skip frame. Only stage the exact contiguous alias.
+static void oot_plan_singles(void) {
+    g_opening.n = g_opening.next = 0;
+    // The 305 MiB opening buffer and several cross-range buffers are
+    // already mandatory for the first raw draw. Bound speculative ownership.
+    uint64_t budget = 640ull << 20;
+    for (int j = 0; j < g_opening.n_exact; ++j) budget -= g_opening.single[j].size;
+    for (int i = 0; i < g_npool && g_opening.n + g_opening.n_exact < OOT_EXACT_MAX; ++i) {
+        const vkpool_t *p = &g_pool[i];
+        if (p->buf || p->bridge || __atomic_load_n(&p->addr_given, __ATOMIC_ACQUIRE) != 1) continue;
+        const uint64_t size = p->hi - p->lo;
+        if (!size || size > budget || ((p->lo | size) & 4095)) continue;
+        const uint64_t a = (uintptr_t)nvnh_import_alias((void *)(uintptr_t)p->lo, size);
+        if (!a || a > UINT64_MAX - size || (V.host_align && ((a | size) & (V.host_align - 1)))) continue;
+        int covered = 0;
+        for (int j = 0; j < g_s48_n; ++j)
+            if (a >= g_s48[j].lo && a + size <= g_s48[j].hi) { covered = 1; break; }
+        for (int j = 0; j < g_opening.n_exact; ++j)
+            if (g_opening.single[j].lo == a && g_opening.single[j].size == size) covered = 1;
+        for (int j = 0; j < g_opening.n; ++j)
+            if (g_opening.plan[j].lo == a && g_opening.plan[j].hi == a + size) covered = 1;
+        const uint64_t mask = s48_blk() - 1;
+        if (covered || a > UINT64_MAX - size - mask ||
+            !oot_span_busy(a & ~mask, (a + size + mask) & ~mask)) continue;
+        g_opening.plan[g_opening.n++] = (oot_span_t){a, a + size};
+        budget -= size;
+    }
+}
+
+// The first 3D frame on X1-85 allocates several large ordinary device-local
+// images. These are allocation sizes observed on both render scales, in 4 KiB
+// pages. They are hints only. No image handle, data, binding or layout is shared.
+static const uint32_t oot_image_pages[] = {
+    76610, 16448, 16512, 16706, 6732, 6426, 6732, 6426, 8514,
+};
+enum { OOT_IMAGE_COUNT = sizeof(oot_image_pages) / sizeof(oot_image_pages[0]) };
+static struct {
+    pthread_t thread;
+    uint32_t type;
+    int started;
+    uint64_t begin, elapsed;
+    _Atomic int cancel, available;
+    _Atomic(VkDeviceMemory) memory[OOT_IMAGE_COUNT];
+} g_load_images;
+
+static void *oot_allocate_images(void *unused) {
+    (void)unused;
+    extern int nvnh_memory_pressure_sample(uint64_t out[4]);
+    uint64_t use = 0, budget = 0, host[4] = {0};
+    // Respect the Windows commit limit as well as Vulkan's device budget.
+    if (!nvnh_memory_pressure_sample(host) || host[2] < (1280ull << 20)) return NULL;
+    if (!vk_heap_worst(&use, &budget) || use >= budget ||
+        budget - use < (2048ull << 20) || vk_nvn2_memory_need(640ull << 20)) return NULL;
+    for (int i = 0; i < OOT_IMAGE_COUNT && !atomic_load(&g_load_images.cancel); ++i) {
+        const VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL,
+            (VkDeviceSize)oot_image_pages[i] << 12, g_load_images.type};
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(V.dev, &ai, NULL, &mem) != VK_SUCCESS) break;
+        atomic_store(&g_load_images.memory[i], mem);
+    }
+    g_load_images.elapsed = now_ns() - g_load_images.begin;
+    return NULL;
+}
+
+// Called with the pool writer held. The worker never takes this lock. Waiting
+// until the new addresses arrive keeps unused menu sessions free of reserves.
+static void oot_start_images(void) {
+    extern int g_vk_turnip;
+    if (g_load_images.started || !g_vk_turnip || V.props.vendorID != 0x5143 ||
+        V.props.deviceID != 0x43050c01 || g_opening.bytes < (192ull << 20)) return;
+    g_load_images.type = vk_mem_type(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (g_load_images.type == UINT32_MAX) return;
+    g_load_images.begin = now_ns();
+    g_load_images.started = pthread_create(&g_load_images.thread, NULL, oot_allocate_images, NULL) ? -1 : 1;
+}
+
+static void oot_publish_images(int discard) {
+    if (g_load_images.started != 1) return;
+    atomic_store(&g_load_images.cancel, 1);
+    const uint64_t before = now_ns();
+    pthread_join(g_load_images.thread, NULL);
+    g_load_images.started = -1;
+    if (!discard) {
+        uint64_t bytes = 0;
+        for (int i = 0; i < OOT_IMAGE_COUNT; ++i)
+            if (atomic_load(&g_load_images.memory[i])) bytes += (uint64_t)oot_image_pages[i] << 12;
+        VKLOG("OoT R16 image reserve: %.1f MiB, %.1f ms worker, %.1f ms final wait",
+              bytes / 1048576., g_load_images.elapsed / 1e6, (now_ns() - before) / 1e6);
+    }
+    atomic_store_explicit(&g_load_images.available, 1, memory_order_release);
+}
+
+// Called only for standalone allocations with a plain VkMemoryAllocateInfo.
+// A miss (including a failed speculative allocation) uses the normal allocator.
+static VkDeviceMemory oot_match_image(VkDeviceSize size, uint32_t type, int take) {
+    if (!atomic_load_explicit(&g_load_images.available, memory_order_acquire) ||
+        type != g_load_images.type) return VK_NULL_HANDLE;
+    for (int i = 0; i < OOT_IMAGE_COUNT; ++i) {
+        if (size != ((VkDeviceSize)oot_image_pages[i] << 12)) continue;
+        VkDeviceMemory mem = take ? atomic_exchange(&g_load_images.memory[i], VK_NULL_HANDLE)
+                                  : atomic_load(&g_load_images.memory[i]);
+        if (mem) return mem;
+    }
+    return VK_NULL_HANDLE;
+}
+
+static void oot_release_images(void) {
+    if (!atomic_exchange(&g_load_images.available, 0)) return;
+    uint64_t released = 0;
+    for (int i = 0; i < OOT_IMAGE_COUNT; ++i) {
+        VkDeviceMemory mem = atomic_exchange(&g_load_images.memory[i], VK_NULL_HANDLE);
+        if (mem) {
+            released += (uint64_t)oot_image_pages[i] << 12;
+            vkFreeMemory(V.dev, mem, NULL);
+        }
+    }
+    VKLOG("OoT R16 image reserve: %.1f MiB unused", released / 1048576.);
+}
+
+// Poll once per movie frame or menu present. Only a single allocation may
+// be in flight. Idle menu frames do not rebuild the plan.
+static void oot_poll_imports(void) {
+    if (!nvnh_oot_gpu_active() || !nvnh_opt(NVNH_OPT_OOT_EAGER_POOLS) ||
+        !V.has_host_import || !V.get_host_ptr_props || !V.has_bda || g_pl_depth) return;
+    const uint64_t block = s48_blk();
+    if (block != (16ull << 20) && block != (32ull << 20)) return;
+    pool_wrlock();
+    if (g_opening.stopped) goto done;
+    if (g_opening.running) {
+        if (!atomic_load_explicit(&g_opening.ready, memory_order_acquire)) goto done;
+        oot_join_import(0);
+    }
+    if (!g_opening.bits) {
+        if (!dm_env_bool("DM_VK_S23_ALIAS", 1) || dm_env_bool("DM_VK_NO_ZEROCOPY", 0)) goto stop;
+        VkExternalMemoryBufferCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+        VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ext, 0, 4096, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
+        VkBuffer buffer;
+        if (vkCreateBuffer(V.dev, &info, NULL, &buffer)) goto stop;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(V.dev, buffer, &req);
+        vkDestroyBuffer(V.dev, buffer, NULL);
+        if (!req.memoryTypeBits) goto stop;
+        g_opening.bits = req.memoryTypeBits;
+        atomic_store_explicit(&g_opening_used, 1, memory_order_release);
+    }
+    if (atomic_load_explicit(&g_oot_phase, memory_order_relaxed) == OOT_LOAD) {
+        oot_start_images();
+        if (g_load_images.started == 1 && now_ns() - g_load_images.begin > 6000000000ull) {
+            oot_publish_images(1);
+            oot_release_images();
+        }
+    }
+    if (g_opening.next == g_opening.n) {
+        const uint32_t gen = __atomic_load_n(&g_pool_addr_gen, __ATOMIC_ACQUIRE);
+        if (gen != g_opening.generation) {
+            g_opening.generation = gen;
+            g_opening.exact = 0;
+            oot_plan_opening(block);
+        } else if (gen != g_opening.exact_generation) {
+            g_opening.exact_generation = gen;
+            g_opening.exact = 1;
+            oot_plan_singles();
+        } else goto done;
+    }
+    while (g_opening.next < g_opening.n) {
+        const oot_span_t r = g_opening.plan[g_opening.next++];
+        uint64_t cut[1];
+        if ((!g_opening.exact && oot_span_busy(r.lo, r.hi)) ||
+            nvnh_range_views((void *)(uintptr_t)r.lo, r.hi - r.lo, cut, 1)) continue;
+        // Total speculative ownership for the second address table only.
+        if (atomic_load_explicit(&g_oot_phase, memory_order_relaxed) == OOT_LOAD &&
+            r.hi - r.lo + g_opening.bytes > (768ull << 20)) continue;
+        g_opening.lo = r.lo;
+        g_opening.hi = r.hi;
+        atomic_store_explicit(&g_opening.ready, 0, memory_order_relaxed);
+        if (pthread_create(&g_opening.thread, NULL, oot_import, NULL)) goto stop;
+        g_opening.running = 1;
+        break;
+    }
+    goto done;
+stop:
+    g_opening.stopped = 1;
+done:
+    pool_unlock();
+}
+
+void vk_oot_opening(void) {
+    if (atomic_load_explicit(&g_oot_phase, memory_order_relaxed) == OOT_INTRO)
+        oot_poll_imports();
+}
+
+static void oot_end_opening(void) {
+    pool_wrlock();
+    if (g_opening.stopped) {
+        pool_unlock();
+        return;
+    }
+    g_opening.stopped = 1;
+    const uint64_t t = now_ns();
+    oot_join_import(0);
+    VKLOG("OoT R16 movie imports: %d ranges + %d direct, %.1f MB, %.1f ms in worker, %.1f ms final wait",
+          g_opening.made, g_opening.n_exact, g_opening.bytes / 1048576., g_opening.ns / 1e6, (now_ns() - t) / 1e6);
+    pool_unlock();
+}
+
+void vk_oot_opening_shutdown(void) {
+    if (!atomic_load_explicit(&g_opening_used, memory_order_acquire)) return;
+    pool_wrlock();
+    atomic_store_explicit(&g_oot_phase, OOT_IN_GAME, memory_order_release);
+    g_opening.stopped = 1;
+    atomic_store(&oot_stream_on, 0);
+    oot_join_import(1);
+    oot_publish_images(1);
+    oot_release_images();
+    oot_free_singles();
+    pool_unlock();
+}
+
 static void oot_scan_large_addr_pools(void) {
     if (!vk_pool_has_large_addr(NULL, NULL)) return;
     int bumped = 0;
@@ -2071,6 +2645,105 @@ int vk_pool_has_large_addr(uint64_t *lo_out, uint64_t *hi_out) { (void)lo_out; (
 #endif
 
 static VkBuffer g_gmem_buf; static VkDeviceMemory g_gmem_mem; static uint64_t g_gmem_gen;
+#if defined(DM_SNAPRYU)
+#include "oot_gmem_index.h"
+extern int nvnh_oot_gpu_active(void);
+static VkDeviceSize g_gmem_bytes;
+static int g_gmem_oot;
+static uint8_t g_oot_gmem_base[OOT_GMEM_BASE];
+static uint32_t g_oot_gmem_count;
+
+// R21: all map construction and retirement is serialized by the replay
+// thread. Keep at most three old coherent index buffers. The retiring
+// submission may still bind the old table even after a newer one is built.
+typedef struct {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkDeviceSize bytes;
+    uint64_t retire;
+} oot_map_slot;
+static oot_map_slot oot_maps[3];
+static uint64_t oot_map_hits, oot_map_same;
+static int oot_map_enabled(void) {
+    return vk_sub_open() && vk_oot_sharp_playing() &&
+           dm_env_bool("SNAPRYU_OOT_MAP_REUSE", 1);
+}
+static int oot_map_allowed(void) {
+    const nvn2_pressure_limits *limits = nvn2_limits();
+    return limits->on && limits->hi == 85 && limits->lo == 80 &&
+           g_nvn2_heap_pct > 0 && g_nvn2_heap_pct < 93;
+}
+static void oot_map_free(oot_map_slot *s) {
+    vkDestroyBuffer(V.dev, s->buffer, NULL);
+    vkFreeMemory(V.dev, s->memory, NULL);
+    *s = (oot_map_slot){0};
+}
+static void oot_map_idle(void) {
+    for (int j=0; j<3; ++j) if (oot_maps[j].buffer) oot_map_free(&oot_maps[j]);
+}
+static int oot_map_take(VkDeviceSize bytes, VkBuffer *b, VkDeviceMemory *m, void **map) {
+    const uint64_t done = vk_fence_done();
+    const int keep = oot_map_allowed();
+    int hit = 0;
+    for (int j=0; j<3; ++j) {
+        oot_map_slot *s = &oot_maps[j];
+        if (!s->buffer || s->retire > done) continue;
+        if (!keep || bytes != s->bytes) { oot_map_free(s); continue; }
+        if (hit) continue;
+        if (vkMapMemory(V.dev, s->memory, 0, VK_WHOLE_SIZE, 0, map) != VK_SUCCESS) {
+            oot_map_free(s);
+            continue;
+        }
+        *b = s->buffer;
+        *m = s->memory;
+        *s = (oot_map_slot){0};
+        hit = 1;
+        ++oot_map_hits;
+    }
+    return hit;
+}
+static int oot_map_keep(VkBuffer b, VkDeviceMemory m, VkDeviceSize bytes) {
+    const uint64_t last = mtl_last_fence();
+    if (!b || !m || last == UINT64_MAX || !oot_map_allowed() || bytes <= OOT_GMEM_BASE ||
+        bytes > OOT_GMEM_BASE + OOT_GMEM_MAX_LEAVES * OOT_GMEM_LEAF) return 0;
+    for (int j=0; j<3; ++j) {
+        if (oot_maps[j].buffer) continue;
+        oot_maps[j] = (oot_map_slot){b, m, bytes, last+1};
+        return 1;
+    }
+    return 0;
+}
+const uint8_t *vk_oot_gmem_base(VkBuffer buf, uint32_t *count) {
+    if (!g_gmem_oot || !buf || buf != g_gmem_buf || !g_oot_gmem_count) return NULL;
+    *count = g_oot_gmem_count;
+    return g_oot_gmem_base;
+}
+#endif
+
+// Try the indexed buffer before falling back to the ordinary 128 KiB table.
+// None of these objects have been submitted, so a failed attempt can be
+// released immediately. Old successful versions still retire with the GPU.
+static VkResult gmem_allocate(VkDeviceSize bytes, VkBuffer *b, VkDeviceMemory *m, void **map) {
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_SHARING_MODE_EXCLUSIVE};
+    VkResult result = vkCreateBuffer(V.dev, &bi, NULL, b);
+    if (result != VK_SUCCESS) return result;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(V.dev, *b, &req);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &g_pool_af, req.size, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+    result = ai.memoryTypeIndex == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT : vkAllocateMemory(V.dev, &ai, NULL, m);
+    if (result != VK_SUCCESS) {
+        vkDestroyBuffer(V.dev, *b, NULL);
+        return result;
+    }
+    result = vkBindBufferMemory(V.dev, *b, *m, 0);
+    if (result == VK_SUCCESS) result = vkMapMemory(V.dev, *m, 0, VK_WHOLE_SIZE, 0, map);
+    if (result != VK_SUCCESS) {
+        vkDestroyBuffer(V.dev, *b, NULL);
+        vkFreeMemory(V.dev, *m, NULL);
+    }
+    return result;
+}
+
 int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
 #if defined(DM_SNAPRYU)
     nvnc_unknown(NVNC_UNKNOWN_RAW); // arbitrary addressing has no proven destination inventory
@@ -2080,6 +2753,8 @@ int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
     if (!V.has_bda) return 0;
 #if defined(DM_SNAPRYU)
     if (nvnh_opt(NVNH_OPT_OOT_EAGER_POOLS)) {
+        if (atomic_load_explicit(&g_oot_phase, memory_order_relaxed) == OOT_INTRO)
+            oot_end_opening();
         static uint64_t g_large_scan_sub = ~0ull;
         if (g_large_scan_sub == ~0ull || g_nsubs >= g_large_scan_sub + 16) {
             g_large_scan_sub = g_nsubs;
@@ -2090,6 +2765,7 @@ int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
         const uint32_t agen = __atomic_load_n(&g_pool_addr_gen, __ATOMIC_ACQUIRE);
         if (agen != g_gmem_addr_seen) {
             g_gmem_addr_seen = agen;
+            const uint64_t prep_start = now_ns();
             uint64_t todo[256];
             uint64_t made_now = 0;
             for (;;) {
@@ -2108,13 +2784,41 @@ int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
                     if (vk_pool_of(todo[i], 1)) made_now++;
                 }
             }
+            const int phase = atomic_load_explicit(&g_oot_phase, memory_order_acquire);
+            if (phase != OOT_IN_GAME && (phase == OOT_INTRO || made_now >= OOT_TABLE_MIN)) {
+                pool_wrlock();
+                if (phase == OOT_LOAD) {
+                    g_opening.stopped = 1;
+                    oot_join_import(0);
+                    oot_publish_images(0);
+                    VKLOG("OoT R16 save imports: %d ranges + %d direct, %.1f MB, %.1f ms in worker",
+                          g_opening.made, g_opening.n_exact, g_opening.bytes / 1048576., g_opening.ns / 1e6);
+                }
+                if (g_opening.n_exact) {
+                    VKLOG("OoT R16: used %d of %d direct imports", g_opening.hits, g_opening.n_exact);
+                    oot_free_singles();
+                }
+                if (phase == OOT_INTRO && made_now >= OOT_TABLE_MIN && g_opening.bits &&
+                    nvnh_oot_gpu_active() && atomic_load(&g_oot_phase) == OOT_INTRO) {
+                    // Discard the old work list, never the adopted S48 entries.
+                    g_opening.n = g_opening.next = g_opening.exact = 0;
+                    g_opening.made = g_opening.hits = 0;
+                    g_opening.ns = g_opening.bytes = 0;
+                    g_opening.generation = g_opening.exact_generation = agen;
+                    g_opening.stopped = 0;
+                    atomic_store_explicit(&g_oot_phase, OOT_LOAD, memory_order_release);
+                } else {
+                    atomic_store_explicit(&g_oot_phase, OOT_IN_GAME, memory_order_release);
+                }
+                pool_unlock();
+            }
             if (made_now) {
                 g_gmem_addr_made += made_now;
                 static int nlog;
                 if (nlog++ < 16) {
-                    VKLOG("OoT gmem_map: materialized %llu buffer-addressed pool chunks (%llu total; zero-copy %.1f MB, copied %.1f MB, of %.1f MB registered)",
+                    VKLOG("OoT gmem_map: materialized %llu buffer-addressed pool chunks (%llu total; zero-copy %.1f MB, copied %.1f MB, of %.1f MB registered) in %.2f ms",
                           (unsigned long long)made_now, (unsigned long long)g_gmem_addr_made,
-                          g_zc_bytes / 1048576.0, g_cp_bytes / 1048576.0, g_reg_bytes / 1048576.0);
+                          g_zc_bytes / 1048576.0, g_cp_bytes / 1048576.0, g_reg_bytes / 1048576.0, (now_ns() - prep_start) / 1e6);
                 }
             }
         }
@@ -2127,7 +2831,16 @@ int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
     g_gmem_sub = g_nsubs;   // (r78 pool_release)
     const uint64_t sgen = dm_sdk_ounce() ? nvn_sparse_gen() : 0;
     uint64_t gen = (((uint64_t)__atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE) << 32) | (sgen & 0xffffffffull)) + 1ull;   // + 1: 0 is never built
+#if defined(DM_SNAPRYU)
+    const int oot = nvnh_oot_gpu_active();
+    if (g_gmem_buf && g_gmem_gen == gen && g_gmem_oot == oot) {
+        *buf = g_gmem_buf;
+        *size = g_gmem_bytes;
+        return 1;
+    }
+#else
     if (g_gmem_buf && g_gmem_gen == gen) { *buf = g_gmem_buf; return 1; }
+#endif
     uint64_t (*vruns)[3] = NULL;
     int nvruns = 0, nv_added = 0;
     gmem_ent_t *ents = calloc((size_t)(2 * N), sizeof *ents);
@@ -2153,12 +2866,14 @@ int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
             free(vruns);
         }
     }
-    VkBuffer b; VkDeviceMemory m; void *map;
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, *size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_SHARING_MODE_EXCLUSIVE};   // (device address: NVN2 descriptor buffer pipelines bind by address)
-    VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &b));
-    VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, b, &req);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &g_pool_af, req.size, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
-    VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &m)); VKCHK(vkBindBufferMemory(V.dev, b, m, 0)); VKCHK(vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &map));
+    VkBuffer b; VkDeviceMemory m; void *map = NULL;
+#if defined(DM_SNAPRYU)
+    // Size the optional index only after merging the actual ranges, including
+    // sparse aliases. Other titles keep writing directly into their VkBuffer.
+    void *staging = oot ? malloc(OOT_GMEM_BASE) : NULL;
+    map = staging;
+#endif
+    if (!map) VKCHK(gmem_allocate(*size, &b, &m, &map));
     uint8_t *t = map; memset(t, 0, (size_t)*size);
     for (int k = 1; k < N; k++) memset(t + (size_t)k * E, 0xff, 8);
     int n = 1, over = 0; uint64_t end = 0;
@@ -2199,7 +2914,65 @@ int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
         }
         pool_unlock();
     }
+#if defined(DM_SNAPRYU)
+    const int reuse = staging && oot_map_enabled();
+    const VkDeviceSize old_size = g_gmem_bytes;
+    const int old_oot = g_gmem_oot;
+    // A pool generation can change without changing a single translation.
+    // Equality includes every range, limit, delta and unused entry. Do not
+    // reuse a fallback table if the previous indexed allocation failed.
+    if (reuse && old_oot && g_gmem_buf && old_size > OOT_GMEM_BASE &&
+        g_oot_gmem_count == (uint32_t)n && !over &&
+        !memcmp(g_oot_gmem_base, t, OOT_GMEM_BASE)) {
+        free(staging);
+        g_gmem_gen = gen;
+        *buf = g_gmem_buf;
+        *size = old_size;
+        ++oot_map_same;
+        return 1;
+    }
+    g_oot_gmem_count = 0;
+    if (staging) {
+        memcpy(g_oot_gmem_base, t, OOT_GMEM_BASE);
+        g_oot_gmem_count = n;
+        const uint32_t limit = V.props.limits.maxStorageBufferRange;
+        const uint32_t capacity = limit > OOT_GMEM_BASE ? (limit - OOT_GMEM_BASE) / OOT_GMEM_LEAF : 0;
+        oot_gmem_stats index = oot_gmem_index(t, n, NULL, capacity);
+        *size += index.leaves * OOT_GMEM_LEAF;
+        VkResult result = reuse && oot_map_take(*size, &b, &m, &map) ?
+                          VK_SUCCESS : gmem_allocate(*size, &b, &m, &map);
+        if (result != VK_SUCCESS && index.leaves && result != VK_ERROR_DEVICE_LOST) {
+            static int warned;
+            if (!warned++) VKLOG("OoT gmem: optional page index unavailable (%d), using sorted ranges", result);
+            *size = OOT_GMEM_BASE;
+            index.uncovered += index.pages;
+            index.pages = index.leaves = 0;
+            result = gmem_allocate(*size, &b, &m, &map);
+        }
+        VKCHK(result);
+        memcpy(map, t, OOT_GMEM_BASE);
+        if (index.leaves) {
+            memset((uint8_t *)map + OOT_GMEM_BASE, 0, index.leaves * OOT_GMEM_LEAF);
+            oot_gmem_index(t, n, map, index.leaves);
+        }
+        free(staging);
+        vkUnmapMemory(V.dev, m);
+        static uint64_t builds;
+        ++builds;
+        if (reuse && !(builds % 128))
+            VKLOG("OoT R21: %llu index builds, %llu retired buffers reused, %llu identical maps",
+                  (unsigned long long)builds, (unsigned long long)oot_map_hits, (unsigned long long)oot_map_same);
+        if (!(builds & (builds - 1)))
+            VKLOG("OoT gmem: build %llu, %d ranges, %u leaves, %u full pages indexed, %u over budget, %llu bytes",
+                  (unsigned long long)builds, n - 1, index.leaves, index.pages, index.uncovered, (unsigned long long)*size);
+    }
+    g_gmem_bytes = *size;
+    g_gmem_oot = oot;
+#endif
     if (over) VKRED_ONCE(94, "raw global memory: %d more memory pools than the %d entries of the pool table; addresses in them are not reached", over, N - 1);
+#if defined(DM_SNAPRYU)
+    if (reuse && old_oot && oot_map_keep(g_gmem_buf, g_gmem_mem, old_size)) g_gmem_buf = VK_NULL_HANDLE;
+#endif
     if (g_gmem_buf) vk_defer_free_buffer(g_gmem_buf, g_gmem_mem);
     g_gmem_buf = b; g_gmem_mem = m; g_gmem_gen = gen; g_gmem_rebuilds++;
     { static int said, vp_said;
@@ -2579,7 +3352,15 @@ static void o3f_present(void);
 typedef struct { uint32_t w, h, fmt, draws, fidx; } pass_meta;   // fidx: the pass's place in its frame (submissions are cut every DM_VK_CB_DRAWS draws)
 enum { FPASSQ = 1024 }; static int g_fpass;   // passes of the frame so far
 static uint64_t g_r138_nf;   // completed frames with NVN submissions
-void vk_pass_frame(void) { g_fpass = 0; if (g_occdiag) occd_present(); if (g_occ2 >= 2) { occ2_bound(); o3f_present(); } }   // a present: the next pass is the frame's first
+void vk_pass_frame(void) {
+#if defined(DM_SNAPRYU)
+    if (atomic_load_explicit(&g_oot_phase, memory_order_acquire) == OOT_LOAD) {
+        oot_poll_imports();
+    } else if (atomic_load_explicit(&g_load_images.available, memory_order_acquire)) {
+        oot_release_images();
+    }
+#endif
+    g_fpass = 0; if (g_occdiag) occd_present(); if (g_occ2 >= 2) { occ2_bound(); o3f_present(); } }   // a present: the next pass is the frame's first
 static pass_meta g_pmeta[NSLOT][PASSQ]; static int g_npass[NSLOT];
 static double g_pacc[FPASSQ]; static uint32_t g_pcnt[FPASSQ]; static pass_meta g_plast[FPASSQ]; static int g_pmax;
 // r138 (diagnostic, DM_VK_PASS_TIMES): the timed passes grouped by what they are, not by their place in the frame (the frame's pass list changes, so one place mixed
@@ -2606,6 +3387,9 @@ static void r138_report(void) {
     static const char *bn[5] = {"0", "1", "2-99", "100-999", "1000+"};
     for (int k = 0; k < n; k++) { const r138_grp *g = &g_r138[ix[k]];
         if (g->fmt == VK_TS_DISPATCH) VKLOG("r138:   %6.2f ms %6.2f a frame: dispatch ..%08x, %ux%u groups", g->ms / (double)nf, (double)g->n / (double)nf, g->key, g->w, g->h);
+        else if (g->fmt == 0x4f4f5401u || g->fmt == 0x4f4f5402u)
+            VKLOG("r138:   %6.3f ms %6.2f a frame: OoT atomic %s", g->ms / (double)nf, (double)g->n / (double)nf,
+                  g->fmt == 0x4f4f5401u ? "copy" : "merge");
         else if (g->fmt == VK_TS_OCC2) VKLOG("r138:   %6.3f ms %6.2f a frame: occlusion resolve points (occ-s3fast)", g->ms / (double)nf, (double)g->n / (double)nf);
         else VKLOG("r138:   %6.2f ms %6.2f a frame: %ux%u fmt %u, draws %s (%.0f on average)", g->ms / (double)nf, (double)g->n / (double)nf, g->w, g->h, g->fmt, bn[g->b], (double)g->dr / (double)g->n); }
     memset(g_r138, 0, sizeof g_r138); g_r138_full = 0; g_r138_gpu0 = g_gpu_ns; g_r138_nf0 = g_r138_nf;
@@ -3524,7 +4308,28 @@ void vk_cmd_split(void) {
 }   // outside a submission nothing may be recorded (present, a pool finalized between frames)
 // Split the current command buffer, submit all work recorded so far with a fence, wait for GPU completion,
 // and begin a fresh command buffer. Used by in-frame synchronous Hexagon NPU upscaling (QuickSR NDSR/DLSS).
-int vk_cmd_split_wait(void) {
+#if defined(DM_SNAPRYU)
+// A changing WDDM budget can put a 6 GiB working set over the 89% warning
+// while there is still room for one more guest capture. No second replay,
+// present credit, extra buffer import or change to the eviction policy.
+static int oot_can_prepare_sharp(int measured) {
+    if (measured <= 0 || measured >= 93) return 0;
+    if (measured < 89) return 1;
+    const nvn2_pressure_limits *limits = nvn2_limits();
+    uint64_t used, budget;
+    if (!limits->on || limits->hi != 85 || limits->lo != 80 ||
+        !vk_heap_worst(&used, &budget) || !budget || used >= budget ||
+        used >= budget / 100 * 93 || budget - used < (512ull << 20)) return 0;
+    static int reported;
+    if (!reported) {
+        reported = 1;
+        VKLOG("OoT R19: bounded Sharp preparation, %.1f MiB available", (budget - used) / 1048576.0);
+    }
+    return 1;
+}
+#endif
+
+int vk_cmd_split_wait(int sharp) {
     vksub_t *s = cur();
     if (!s || s->nmain_used == MAIN_CBS || s->nup_used == MAIN_CBS || s->cb_err) return 0;
     const uint64_t sp_t0 = core_tick_ns();
@@ -3566,6 +4371,13 @@ int vk_cmd_split_wait(void) {
         vkDestroyFence(V.dev, fence, NULL);
         die("[vk] vkQueueSubmit (part-wait): %d (device lost?)", r);
     }
+#if defined(DM_SNAPRYU)
+    if (sharp && atomic_load(&oot_stream_on) && nvnh_oot_gpu_active() &&
+        dm_env_bool("SNAPRYU_OOT_PREPARE", 1) && oot_can_prepare_sharp(g_nvn2_heap_pct)) {
+        void nvn_oot_pack_submitted(void);
+        nvn_oot_pack_submitted();
+    }
+#endif
     VkResult wr = vkWaitForFences(V.dev, 1, &fence, VK_TRUE, 2000000000ULL);
     vkDestroyFence(V.dev, fence, NULL);
     nvf0_accepted(&s->f0, s->nmain_used, 1);
@@ -3608,6 +4420,91 @@ VkCommandBuffer vk_upload_cmd(void) {
     if (!s->up_used) { VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}; VKCHK(nvn2_begin(s->up, &bi, "vkBeginCommandBuffer (upload)")); s->up_used = 1; g_up_gen++; }
     return s->up;
 }
+#if defined(DM_SNAPRYU)
+// OoT atomic staging is recorded only in main command buffers under g_sub_lock.
+// Every part is submitted in order to V.q. The caller must finish the preceding
+// merge before rewinding, then order ALL_COMMANDS -> TRANSFER before the next
+// copies, including the first copies of a new submission. No CPU mapping, slot
+// recycling or whole-device waits are needed to reuse these bytes.
+enum { OOT_HY3_CAPACITY = 64u << 20 };
+static struct {
+    VkDevice device;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkDeviceSize used;
+    uint64_t generation, retry_ns;
+} g_hy3_arena;
+
+void vk_hy3_rewind(void) {
+    if (!g_sub_owned || g_cur < 0 || !nvnh_oot_gpu_active()) return;
+    g_hy3_arena.used = 0;
+    g_hy3_arena.generation = g_cmd_gen;
+}
+
+// Optional optimization. Do not evict guest resources or retry an allocation
+// for every descriptor if the device is under memory pressure.
+static int hy3_arena_create(void) {
+    const uint64_t now = now_ns();
+    if (now < g_hy3_arena.retry_ns) return 0;
+    g_hy3_arena.retry_ns = now + 1000000000ull;
+    if (vk_nvn2_memory_need(OOT_HY3_CAPACITY)) return 0;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, OOT_HY3_CAPACITY,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT | (V.has_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
+        VK_SHARING_MODE_EXCLUSIVE};
+    VkBuffer b;
+    if (vkCreateBuffer(V.dev, &bi, NULL, &b) != VK_SUCCESS) return 0;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(V.dev, b, &req);
+    const uint32_t type = vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        V.has_bda ? &g_pool_af : NULL, req.size, type};
+    VkDeviceMemory m;
+    if (type == UINT32_MAX || req.size > OOT_HY3_CAPACITY ||
+        vkAllocateMemory(V.dev, &ai, NULL, &m) != VK_SUCCESS) {
+        vkDestroyBuffer(V.dev, b, NULL);
+        return 0;
+    }
+    if (vkBindBufferMemory(V.dev, b, m, 0) != VK_SUCCESS) {
+        vkDestroyBuffer(V.dev, b, NULL);
+        vkFreeMemory(V.dev, m, NULL);
+        return 0;
+    }
+    g_hy3_arena.device = V.dev;
+    g_hy3_arena.buffer = b;
+    g_hy3_arena.memory = m;
+    VKLOG("OoT atomic staging: shared %u MiB device-local buffer", OOT_HY3_CAPACITY >> 20);
+    return 1;
+}
+
+VkBuffer vk_hy3_mem(VkDeviceSize n, VkDeviceSize al, VkDeviceSize *off) {
+    if (!off || !n || n > OOT_HY3_CAPACITY || !g_sub_owned || g_cur < 0 ||
+        !V.dev || !V.q || !nvnh_oot_gpu_active() || g_hy3_arena.generation != g_cmd_gen)
+        return VK_NULL_HANDLE;
+    if (!al) al = 256;
+    if (al > OOT_HY3_CAPACITY) return VK_NULL_HANDLE;
+    const VkDeviceSize start = (g_hy3_arena.used + al - 1) / al * al;
+    if (start > OOT_HY3_CAPACITY - n || n > V.props.limits.maxStorageBufferRange)
+        return VK_NULL_HANDLE;
+    if (!g_hy3_arena.buffer && !hy3_arena_create()) return VK_NULL_HANDLE;
+    if (g_hy3_arena.device != V.dev) return VK_NULL_HANDLE;
+    g_hy3_arena.used = start + n;
+    *off = start;
+    return g_hy3_arena.buffer;
+}
+
+// Called by the shutdown path only after replay has stopped and the device is idle.
+void vk_hy3_release_idle(void) {
+    oot_map_idle();
+    if (g_hy3_arena.buffer) {
+        if (g_hy3_arena.device != V.dev) return;
+        vkDestroyBuffer(V.dev, g_hy3_arena.buffer, NULL);
+        vkFreeMemory(V.dev, g_hy3_arena.memory, NULL);
+    }
+    memset(&g_hy3_arena, 0, sizeof g_hy3_arena);
+}
+#endif
 void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) {
     vksub_t *s = cur(); if (!align) align = 16;
     for (int i = 0; i < s->nblk; i++) {
@@ -3669,7 +4566,7 @@ static void df_add(int kind, void *a, void *b) {
 // ran towards the kernel's per-process mapping limit (Xenoblade Chronicles 3: about 9,400 driver mappings in its first area, 2,216 of them 172 KB). Images up to
 // IMG_SLOT_MAX take a slot of a block (64 slots, 2 MB to IMG_BLOCK bytes), in size classes 2^(k/2) x 4 KB apart (a slot is at most 41% larger than the image); larger ones, or
 // ones that need more than 4 KB alignment, get memory of their own
-enum { IMG_CLASSES = 18, IMG_BLOCK = 32 << 20 };
+enum { IMG_REGULAR = 18, IMG_OOT_TIGHT = 20, IMG_CLASSES = 28, IMG_BLOCK = 32 << 20 };
 #define IMG_SLOT_MAX ((VkDeviceSize)2 << 20)
 typedef struct imgblk { VkDeviceMemory m; uint32_t type, cls, nslot, nfree; uint64_t bits[128]; struct imgblk *next; } imgblk;   // bits: 1 = slot free
 #include "nvn_zero_share.h"
@@ -3685,26 +4582,77 @@ static imgblk *img_block_reuse(int cls, uint32_t type) {
             (uint64_t)b->nfree*best->nslot<(uint64_t)best->nfree*b->nslot)) best=b;
     return best;
 }
-static VkDeviceSize img_class_size(int c) { return (c & 1 ? 6144ull : 4096ull) << (c >> 1); }   // 4K, 6K, 8K, 12K, 16K, 24K, ... 2M
+static VkDeviceSize img_class_size(int c) {
+    // R21: the 1,096 KiB and 2,108 KiB camera textures previously pinned
+    // 1,536 KiB and 3,072 KiB slots. The extra classes have independent
+    // lists, including when Sharp stops while old images are still live.
+    static const uint16_t tight_kib[IMG_CLASSES - IMG_OOT_TIGHT] = {
+        320, 576, 672, 1152, 1792, 2112, 2240, 2688,
+    };
+    if (c >= IMG_OOT_TIGHT) return (VkDeviceSize)tight_kib[c - IMG_OOT_TIGHT] << 10;
+    return (c & 1 ? 6144ull : 4096ull) << (c >> 1);
+}
+// The original 18 size classes end at 1.5 MiB. Camera turns repeatedly
+// allocate ~2.0-2.7 MiB images. Use the same completion-protected allocator
+// for these, with four slots per block and no address or image aliasing.
+static int img_size_class(const VkMemoryRequirements *req) {
+    int c = 0;
+    while (c < IMG_REGULAR && img_class_size(c) < req->size) ++c;
+#if defined(DM_SNAPRYU)
+    if (req->size > (256ull << 10) && req->size <= (2688ull << 10) &&
+        req->alignment && req->alignment <= 4096 &&
+        atomic_load_explicit(&oot_stream_on, memory_order_relaxed) && nvnh_oot_gpu_active() &&
+        dm_env_bool("SNAPRYU_OOT_TIGHT_IMAGES", 1)) {
+        const VkDeviceSize before = img_class_size(c + (req->size > img_class_size(c)));
+        for (int j = IMG_OOT_TIGHT; j < IMG_CLASSES; ++j) {
+            const VkDeviceSize unit = img_class_size(j);
+            if (unit >= before) break;
+            if (unit >= req->size && !(unit % req->alignment)) return j;
+        }
+    }
+#endif
+    if (c < IMG_REGULAR && req->size <= IMG_SLOT_MAX && req->alignment <= 4096) return c;
+#if defined(DM_SNAPRYU)
+    if (c == IMG_REGULAR && req->size <= (3ull << 20) &&
+        atomic_load_explicit(&oot_stream_on, memory_order_relaxed) && nvnh_oot_gpu_active()) {
+        if (req->size > img_class_size(c)) ++c;
+        if (req->alignment && !(img_class_size(c) % req->alignment)) return c;
+    }
+#endif
+    return IMG_CLASSES;
+}
+static VkDeviceSize img_block_size(int c, uint32_t type) {
+    const VkDeviceSize unit = img_class_size(c);
+    VkDeviceSize bytes = unit * (c >= IMG_OOT_TIGHT && unit < (512ull << 10) ? 8 : c >= IMG_REGULAR ? 4 : 64);
+    if (bytes < (2 << 20)) bytes = 2 << 20;
+    if (bytes > IMG_BLOCK) bytes = IMG_BLOCK;
+#if defined(DM_SNAPRYU)
+    bytes = nvnh_memory_block_size(type, bytes, c >= IMG_REGULAR ? unit : (2ull << 20), unit);
+#endif
+    return bytes / unit * unit;
+}
 uint64_t vk_image_memory_growth(const VkMemoryRequirements *req, uint32_t type) {
-    int c = 0; while (c < IMG_CLASSES && img_class_size(c) < req->size) c++;
-    if (c == IMG_CLASSES || req->size > IMG_SLOT_MAX || req->alignment > 4096) return req->size;
+    const int c = img_size_class(req);
+    if (c == IMG_CLASSES) {
+#if defined(DM_SNAPRYU)
+        if (oot_match_image(req->size, type, 0)) return 0;
+#endif
+        return req->size;
+    }
     pthread_mutex_lock(&g_imgblk_mu);
     imgblk *b = img_block_reuse(c,type);
     int reuse = b != NULL; pthread_mutex_unlock(&g_imgblk_mu);
     if (reuse) return 0;
-    VkDeviceSize bytes = img_class_size(c) * 64;
-    if (bytes < (2 << 20)) bytes = 2 << 20;
-    if (bytes > IMG_BLOCK) bytes = IMG_BLOCK;
-#if defined(DM_SNAPRYU)
-    bytes=nvnh_memory_block_size(type,bytes,2ull<<20,img_class_size(c));
-#endif
-    return bytes / img_class_size(c) * img_class_size(c);
+    return img_block_size(c, type);
 }
 VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub) {
     *off = 0; *sub = NULL;
-    int c = 0; while (c < IMG_CLASSES && img_class_size(c) < req->size) c++;
-    if (c == IMG_CLASSES || req->size > IMG_SLOT_MAX || req->alignment > 4096) {   // memory of its own
+    const int c = img_size_class(req);
+    if (c == IMG_CLASSES) {   // memory of its own
+#if defined(DM_SNAPRYU)
+        VkDeviceMemory staged = oot_match_image(req->size, type, 1);
+        if (staged) return staged;
+#endif
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req->size, type}; VkDeviceMemory m;
         return vkAllocateMemory(V.dev, &ai, NULL, &m) ? VK_NULL_HANDLE : m;
     }
@@ -3715,10 +4663,8 @@ VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, V
     if (!b) {
         b = calloc(1, sizeof *b);
         if (!b) { pthread_mutex_unlock(&g_imgblk_mu); free(s); return VK_NULL_HANDLE; }
-        b->type = type; b->cls = (uint32_t)c; VkDeviceSize bs = img_class_size(c) * 64; if (bs < (2 << 20)) bs = 2 << 20; if (bs > IMG_BLOCK) bs = IMG_BLOCK;
-#if defined(DM_SNAPRYU)
-        bs=nvnh_memory_block_size(type,bs,2ull<<20,img_class_size(c));
-#endif
+        b->type = type; b->cls = (uint32_t)c;
+        VkDeviceSize bs = img_block_size(c, type);
         b->nslot = (uint32_t)(bs / img_class_size(c));
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, (VkDeviceSize)b->nslot * img_class_size(c), type};
         if (vkAllocateMemory(V.dev, &ai, NULL, &b->m)) { pthread_mutex_unlock(&g_imgblk_mu); free(b); free(s); return VK_NULL_HANDLE; }
@@ -4307,15 +5253,33 @@ static int g_odw_lost;
 static inline uint32_t odh(uint64_t k) { return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 49); }
 static occd_w *odw_find(uint64_t a) { for (uint32_t i = odh(a >> 4), k = 0; k < ODW_N; k++, i = (i + 1) & (ODW_N - 1)) { if (g_odw[i].a == a) return &g_odw[i]; if (!g_odw[i].a) return NULL; } return NULL; }
 static occd_pg *odp_find(uint64_t pg) { for (uint32_t i = odh(pg), k = 0; k < ODW_N; k++, i = (i + 1) & (ODW_N - 1)) { if (g_odp[i].pg == pg + 1) return &g_odp[i]; if (!g_odp[i].pg) return NULL; } return NULL; }
+#if defined(DM_SNAPRYU)
+// Full report history (including resolved entries), independent of the
+// live pending list. Rebuilt by the same sequence of inserts as g_odp.
+static struct { uint64_t lo, hi; uint32_t pages; } g_oot_odp;
+#endif
 static void odw_put(const occd_w *w) {
     uint32_t i = odh(w->a >> 4); while (g_odw[i].a && g_odw[i].a != w->a) i = (i + 1) & (ODW_N - 1);
     if (!g_odw[i].a) g_odw_n++; g_odw[i] = *w;
     const uint64_t pg = w->a >> 12; uint32_t j = odh(pg); while (g_odp[j].pg && g_odp[j].pg != pg + 1) j = (j + 1) & (ODW_N - 1);
-    if (!g_odp[j].pg) { g_odp_n++; g_odp[j].pg = pg + 1; g_odp[j].f = 0; } if (w->f > g_odp[j].f) g_odp[j].f = w->f;
+    if (!g_odp[j].pg) {
+#if defined(DM_SNAPRYU)
+        if (nvnh_oot_gpu_active()) {
+            if (!g_odp_n || pg < g_oot_odp.lo) g_oot_odp.lo = pg;
+            if (!g_odp_n || pg > g_oot_odp.hi) g_oot_odp.hi = pg;
+            g_oot_odp.pages++;
+        }
+#endif
+        g_odp_n++; g_odp[j].pg = pg + 1; g_odp[j].f = 0;
+    }
+    if (w->f > g_odp[j].f) g_odp[j].f = w->f;
 }
 static void occd_rebuild(void) {
     const uint64_t done = vk_fence_done(); occd_w *old = malloc(sizeof *old * ODW_N); if (!old) return;
     memcpy(old, g_odw, sizeof *old * ODW_N); memset(g_odw, 0, sizeof *g_odw * ODW_N); memset(g_odp, 0, sizeof *g_odp * ODW_N); g_odw_n = g_odp_n = 0;
+#if defined(DM_SNAPRYU)
+    g_oot_odp.pages = 0;
+#endif
     for (uint32_t i = 0; i < ODW_N; i++) if (old[i].a && old[i].f > done) odw_put(&old[i]);
     free(old);
 }
@@ -4334,6 +5298,14 @@ void vk_occd_read(uint64_t a, uint64_t n, int kind) {
     g_odr[kind].reads++;
     const uint64_t done = vk_fence_done(); const occd_w *best = NULL; uint64_t nw = 0;
     uint64_t pg = a >> 12, pg1 = (a + n - 1) >> 12; if (pg1 - pg > 4096) pg1 = pg + 4096;
+#if defined(DM_SNAPRYU)
+    // Only clip empty prefixes/suffixes. Test the original capped range
+    // and retain the full scan for incomplete or mixed-title indexes.
+    if (g_odp_n && g_oot_odp.pages == g_odp_n && nvnh_oot_gpu_active()) {
+        if (pg < g_oot_odp.lo) pg = g_oot_odp.lo;
+        if (pg1 > g_oot_odp.hi) pg1 = g_oot_odp.hi;
+    }
+#endif
     for (; pg <= pg1; pg++) { const occd_pg *p = odp_find(pg); if (!p || p->f <= done) continue;
         const uint64_t lo = (pg << 12 > a ? pg << 12 : a) & ~15ull, hi = (pg + 1) << 12 < a + n ? (pg + 1) << 12 : a + n;
         for (uint64_t w = lo; w < hi; w += 16) { const occd_w *e = odw_find(w); if (!e || e->f <= done) continue;
@@ -4366,6 +5338,28 @@ typedef struct { uint64_t addr, ticks, rseq, lo, hi; uint32_t base, incomplete; 
 typedef struct { uint32_t t; uint64_t a, b; uint32_t c, incomplete; } o2_opd;
 typedef struct { uint32_t pw; o2_opd x, y; } o2_cond;
 static o2_rep *g_o2p; static uint32_t g_o2p_n, g_o2p_cap;
+#if defined(DM_SNAPRYU)
+// Replay-thread only. A disjoint interval rules out every 16-byte report in
+// the pending list. Overlap, gaps and wrapping addresses keep the exact scan.
+static struct { uint64_t lo, hi; int valid; } g_oot_pending;
+static void oot_pending_append(uint64_t addr) {
+    if (!nvnh_oot_gpu_active() || addr > UINT64_MAX - 16) {
+        g_oot_pending.valid = 0;
+    } else if (!g_o2p_n) {
+        g_oot_pending.lo = addr;
+        g_oot_pending.hi = addr + 16;
+        g_oot_pending.valid = 1;
+    } else if (g_oot_pending.valid) {
+        if (addr < g_oot_pending.lo) g_oot_pending.lo = addr;
+        if (addr + 16 > g_oot_pending.hi) g_oot_pending.hi = addr + 16;
+    }
+}
+static int oot_pending_disjoint(uint64_t addr, uint64_t size) {
+    return g_oot_pending.valid && size <= UINT64_MAX - addr &&
+           (addr >= g_oot_pending.hi || addr + size <= g_oot_pending.lo) &&
+           nvnh_oot_gpu_active();
+}
+#endif
 static o2_cond g_o2q[O2_NQ]; static uint32_t g_o2q_n;
 static struct { uint64_t rseq1, fence; uint32_t pi; uint8_t st; } g_o2s[O2_NREC];
 static struct { uint64_t lo, cut; uint32_t base; int counting; } g_o2w = {0, 0, ~0u, 0};
@@ -4459,6 +5453,9 @@ static void occ2_report(uint64_t addr) {
     if (g_o2p_n == g_o2p_cap) { const uint32_t c = g_o2p_cap ? 2 * g_o2p_cap : 1024; void *p = realloc(g_o2p, (size_t)c * sizeof *g_o2p); if (!p) die("[vk] occ-s2: no memory for the pending reports"); g_o2p = p; g_o2p_cap = c; }
     if (g_o2p_n >= O2_NREC / 2) { g_o2c.over++; o2_red("more than 32K reports since the last resolve point (one pass): their records would collide", addr, g_o2p_n); }
     const unsigned i = (unsigned)(rs % O2_NREC); g_o2s[i].rseq1 = rs + 1; g_o2s[i].st = 1; g_o2s[i].pi = g_o2p_n; g_o2s[i].fence = g_fence + 1;
+#if defined(DM_SNAPRYU)
+    oot_pending_append(addr);
+#endif
     g_o2p[g_o2p_n++] = r; g_o2c.rep++; g_od_sub_rep++;
     occd_word_add(addr, ser);
     { const unsigned k = (unsigned)(g_tex_frame & 15); if (g_o2_pff[k].pf != g_tex_frame) { g_o2_pff[k].pf = g_tex_frame; g_o2_pff[k].f = 0; } g_o2_pff[k].f = g_fence + 1; }
@@ -4643,6 +5640,9 @@ static void occ2_resolve(int why) {
     for (uint32_t i = 0; i < nrun; i++) vk_gpu_wrote(runs[i].lo, runs[i].hi - runs[i].lo);
     g_o2c.words += ncp; g_o2c.runs += nrun; g_o2c.regions += nreg; g_o2c.res[why < O2R_N ? why : 0]++;
     for (uint32_t i = 0; i < g_o2p_n; i++) { const unsigned s = (unsigned)(g_o2p[i].rseq % O2_NREC); if (g_o2s[s].rseq1 == g_o2p[i].rseq + 1) { g_o2s[s].st = 2; g_o2s[s].fence = g_fence + 1; } }
+#if defined(DM_SNAPRYU)
+    g_oot_pending.valid = 0;
+#endif
     g_o2p_n = 0; g_o2q_n = 0; g_odw_lost = 0;
     g_o2c.ns += now_ns() - t0; g_o3f.res++;
 }
@@ -4665,7 +5665,14 @@ void vk_occ2_pass_end(void) { occ2_opp(O2R_PASS); }
 void vk_occ2_opp(void) { occ2_opp(O2R_PASS); }
 static int occ2_unres_in(uint64_t a, uint64_t n) {
     if (g_occ2 < 2 || !g_o2p_n || !n) return 0;
-    if (!g_odw || g_odw_lost || n / 16 > g_o2p_n) { for (uint32_t i = 0; i < g_o2p_n; i++) if (g_o2p[i].addr < a + n && a < g_o2p[i].addr + 16) return 1; return 0; }
+    if (!g_odw || g_odw_lost || n / 16 > g_o2p_n) {
+#if defined(DM_SNAPRYU)
+        if (oot_pending_disjoint(a, n)) return 0;
+#endif
+        for (uint32_t i = 0; i < g_o2p_n; i++)
+            if (g_o2p[i].addr < a + n && a < g_o2p[i].addr + 16) return 1;
+        return 0;
+    }
     const uint64_t done = vk_fence_done(); uint64_t pg = a >> 12, pg1 = (a + n - 1) >> 12;
     for (; pg <= pg1; pg++) { const occd_pg *p = odp_find(pg); if (!p || p->f <= done) continue;
         const uint64_t lo = (pg << 12 > a ? pg << 12 : a) & ~15ull, hi = (pg + 1) << 12 < a + n ? (pg + 1) << 12 : a + n;
@@ -4701,6 +5708,9 @@ static void occ2_dropped(void) {
     if (g_oot_occ_base_fence == cur_f && g_o2w.base != UINT32_MAX)
         g_oot_occ_base_unknown[g_o2w.base] = 1;
     for (unsigned i = 0; i < O2_NREC; i++) if (g_o2s[i].st && g_o2s[i].fence == cur_f) g_o2s[i].st = 0;
+#if defined(DM_SNAPRYU)
+    g_oot_pending.valid = 0;
+#endif
     g_o2p_n = 0; g_o2q_n = 0; g_odw_lost = 0;
     if (n) o2_red("a refused submission: its query ring chunks are reset again before their next use", cur_f, n);
 }
@@ -4978,9 +5988,18 @@ void vk_ubd_land_drop(void) { g_nubd = 0; g_ubd_gen++; }
 // memory (shadows detached from moving characters, far pedestrians flickering).
 typedef struct { uint64_t lo, hi, fence; const uint8_t *data; } ubd_infl_t;   // data: the update's bytes in its submission's scratch memory, which is not reused before that submission completes
 static ubd_infl_t *g_infl; static int g_ninfl, g_capinfl;
+#if defined(DM_SNAPRYU)
+#include "oot_replay.h"
+static oot_updates g_oot_updates;
+#endif
 static void infl_prune(void) {
     uint64_t done = vk_fence_done(); int o = 0;
     for (int i = 0; i < g_ninfl; i++) if (g_infl[i].fence > done) g_infl[o++] = g_infl[i];
+#if defined(DM_SNAPRYU)
+    // After compaction even untouched pages may refer to different indices.
+    if (o != g_ninfl && (g_oot_updates.indexed || g_oot_updates.disabled))
+        memset(&g_oot_updates, 0, sizeof g_oot_updates);
+#endif
     g_ninfl = o;
 }
 static void sub_gpu_wrote(uint64_t a, uint64_t n);
@@ -5265,7 +6284,19 @@ static void ubd_read_base(uint64_t a, uint64_t n, uint8_t *dst, const uint8_t *b
         VKLOG("[RED] a CPU read of %#llx +%llu (%s) overlaps a GPU write not known to be complete", (unsigned long long)a, (unsigned long long)n, cov ? "covered by a deferred update" : "partly from memory"); } }
     ubd_copy_guest(a, n, dst, base);
     if (g_ninfl) { uint64_t done = vk_fence_done();
-        for (int i = 0; i < g_ninfl; i++) { if (g_infl[i].fence <= done) continue; uint64_t lo = g_infl[i].lo > a ? g_infl[i].lo : a, hi = g_infl[i].hi < a + n ? g_infl[i].hi : a + n;
+        int first = 0, end = g_ninfl;
+#if defined(DM_SNAPRYU)
+        if (end >= 16 && nvnh_oot_gpu_active()) {
+            // Appending (or reallocating) leaves existing indices intact.
+            oot_updates *m = &g_oot_updates;
+            for (int j = m->indexed; !m->disabled && j < end; ++j)
+                oot_add_update(m, j, g_infl[j].lo, g_infl[j].hi);
+            const oot_span span = oot_window(m, end, a, n);
+            first = span.first;
+            end = span.end;
+        }
+#endif
+        for (int i = first; i < end; i++) { if (g_infl[i].fence <= done) continue; uint64_t lo = g_infl[i].lo > a ? g_infl[i].lo : a, hi = g_infl[i].hi < a + n ? g_infl[i].hi : a + n;
             if (lo < hi) memcpy(dst + (lo - a), g_infl[i].data + (lo - g_infl[i].lo), hi - lo); } }
     for (int i = 0; i < g_nubd; i++) { uint64_t lo = g_ubd[i].lo > a ? g_ubd[i].lo : a, hi = g_ubd[i].hi < a + n ? g_ubd[i].hi : a + n;
         if (lo < hi) memcpy(dst + (lo - a), g_ubd[i].p + (lo - g_ubd[i].lo), hi - lo); }

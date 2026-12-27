@@ -1,0 +1,19 @@
+#version 450
+// Longshot HY3. Compare the staged atomic result with its snapshot.
+// Preserve bytes in the imported word that the dispatch left unchanged.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer S { uint s[]; };
+layout(std430, binding = 1) readonly buffer P { uint p[]; };
+layout(std430, binding = 2) buffer D { uint d[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(d.length())) return;   // All three descriptors have equal range.
+    uint a = s[i], b = p[i];
+    if (a == b) return;
+    uint x = a ^ b, m = 0u;
+    if ((x & 0x000000ffu) != 0u) m |= 0x000000ffu;
+    if ((x & 0x0000ff00u) != 0u) m |= 0x0000ff00u;
+    if ((x & 0x00ff0000u) != 0u) m |= 0x00ff0000u;
+    if ((x & 0xff000000u) != 0u) m |= 0xff000000u;
+    d[i] = m == 0xffffffffu ? a : (d[i] & ~m) | (a & m);
+}

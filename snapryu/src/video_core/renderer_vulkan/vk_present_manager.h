@@ -53,6 +53,8 @@ struct Frame {
     // Null when unused; cleared once handled.
     VkSemaphore wait_timeline{};
     u64 wait_value{};
+    // Nonzero only on a queued OoT Auto generation. Consumed with wait_timeline.
+    s64 oot_original_due_ns{};
 };
 
 class PresentManager {
@@ -82,7 +84,8 @@ public:
     Frame* GetRenderFrame();
 
     /// Optional generated frame: never wait for a fence or initialize/resize a frame.
-    Frame* TryGetRenderFrame(u32 width, u32 height);
+    Frame* TryGetRenderFrame(u32 width, u32 height, bool reserve_original = false);
+    [[nodiscard]] s64 DisplayRefreshPeriodNs() const;
 
     /// Pushes a frame for presentation
     void Present(Frame* frame, s64 not_before_ns = 0, bool generated = false,

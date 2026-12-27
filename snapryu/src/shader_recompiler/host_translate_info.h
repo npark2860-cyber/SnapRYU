@@ -46,6 +46,9 @@ struct HostTranslateInfo {
     bool single_lane_geometry_subgroups{};
     /// NVN2 (SnapRYU's NVN host layer, Switch 2 programs): global memory no storage buffer holds goes through the host's memory pool table (GMEM_MAP_CBUF_INDEX)
     bool nvn2_gmem_map{};
+    // Per-translation hint. It only examines the existing IR. It must never
+    // request new cbuf data from a serialized shader environment.
+    u32 nvn2_oot_store_mask{};
     bool support_byte_addressed_r16{};
     /// True when a handle read from a table at a per-invocation index may become a descriptor
     /// array of the table's entries (not OpenGL: its pipelines bind at most 64 textures; Vulkan

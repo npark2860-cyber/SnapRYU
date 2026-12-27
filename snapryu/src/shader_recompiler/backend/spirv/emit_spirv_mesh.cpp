@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <span>
 
+#include "common/oot_longshot.h"
+#include "common/settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
@@ -21,7 +23,9 @@ namespace {
 void Barrier(EmitContext& ctx) {
     auto semantics{spv::MemorySemanticsMask::AcquireRelease |
                    spv::MemorySemanticsMask::WorkgroupMemory};
-    if (!ctx.runtime_info.mesh_as_compute) {
+    // Keep the workgroup execution and AcquireRelease memory dependency.
+    // OutputMemory requires the Vulkan memory model, absent in GLSL450.
+    if (!ctx.runtime_info.mesh_as_compute && !ctx.oot_mesh_workgroup_outputs) {
         semantics = semantics | spv::MemorySemanticsMask::OutputMemory;
     }
     ctx.OpControlBarrier(ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
@@ -245,10 +249,26 @@ void MeshEpilogue(EmitContext& ctx) {
     Barrier(ctx);
     const Id count{ctx.OpUMin(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.mesh_primitive_count),
                               ctx.Const(mesh.max_primitives))};
-    const Id max_vertices{ctx.Const(mesh.max_vertices)};
+    // A culled OoT meshlet may have no surviving primitives. Keep
+    // all guest side effects and the uniform SetMeshOutputsEXT, but don't
+    // export any vertices or touch output arrays for an empty workgroup.
+    const bool trim_empty{Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID())};
+    Id nonempty{}, finished{};
+    Id max_vertices{ctx.Const(mesh.max_vertices)};
+    if (trim_empty) {
+        nonempty = ctx.OpINotEqual(ctx.U1, count, ctx.u32_zero_value);
+        max_vertices = ctx.OpSelect(ctx.U32[1], nonempty, max_vertices, ctx.u32_zero_value);
+    }
     // Marker for OpSetMeshOutputsEXT max_vertices, count (PatchMeshInstructions).
     ctx.OpStore(max_vertices, count);
     ctx.mesh_outputs_marker = {max_vertices, count};
+    if (trim_empty) {
+        const Id copy{ctx.OpLabel()};
+        finished = ctx.OpLabel();
+        ctx.OpSelectionMerge(finished, spv::SelectionControlMask::MaskNone);
+        ctx.OpBranchConditional(nonempty, copy, finished);
+        ctx.AddLabel(copy);
+    }
 
     const Id invocation{LocalInvocation(ctx)};
     const u32 threads{ctx.mesh_threads};
@@ -310,6 +330,10 @@ void MeshEpilogue(EmitContext& ctx) {
             CopyLines(ctx, primitive, ctx.mesh_primitive_base, primitive_lines,
                       ctx.mesh_primitive_targets);
         });
+    }
+    if (trim_empty) {
+        ctx.OpBranch(finished);
+        ctx.AddLabel(finished);
     }
 }
 } // Anonymous namespace

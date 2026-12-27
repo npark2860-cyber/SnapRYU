@@ -35,7 +35,8 @@ public:
 
     VkImageView Draw(const Device& device, Scheduler& scheduler, size_t image_index,
                      VkImage source_image, VkImageView source_image_view,
-                     VkExtent2D input_image_extent, const Common::Rectangle<f32>& crop_rect);
+                     VkExtent2D input_image_extent, const Common::Rectangle<f32>& crop_rect,
+                     bool nvn_rgba8);
 
     // In-frame Switch 2 NDSR / OP_DLSS 2-stage execution:
     // Stage 1: records Pack CS into raw_cmdbuf when NPU is Ready (starts async compile & returns
@@ -67,6 +68,10 @@ private:
     void InitializeOutputTargets(const Device& device);
     void EnsureExternalFallbackTarget(const Device& device, VkExtent2D extent, bool hdr);
     VkPipeline GetOrCreateDynamicPipeline(const Device& device, VkFormat color_format);
+    struct SharedRing;
+    void PrepareSharedRing(const Device& device);
+    void AllocateLegacyRing();
+    void PackTransferredInput(u8* data, bool hdr);
     void RebuildNpuBuffers(const Device& device, VkExtent2D lr_extent, bool defer_retire = false);
 
     MemoryAllocator& m_memory_allocator;
@@ -96,6 +101,9 @@ private:
     vk::PipelineLayout m_pack_pipe_layout;
     vk::PipelineLayout m_present_pipe_layout;
     vk::Pipeline m_pack_pipeline;
+    std::unique_ptr<SharedRing> m_shared_ring;
+    std::vector<std::unique_ptr<SharedRing>> m_retired_shared;
+    bool m_shared_checked{};
     vk::RenderPass m_present_renderpass;
     vk::Pipeline m_present_pipeline;
 
@@ -126,6 +134,9 @@ private:
     size_t m_ext_pending_slot{0};
     size_t m_ext_pending_desc{0};
     bool m_ext_pending_valid{false};
+    bool m_ext_pending_transfer{false};
+    bool m_oot_sharp_transfer{false};
+    bool m_oot_transfer_logged{false};
     bool m_ext_pending_hdr{false};
     bool m_ext_pending_square_out{false};
 

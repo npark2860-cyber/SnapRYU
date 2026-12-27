@@ -382,6 +382,8 @@ public:
     Id write_global_func_u32x4{};
     /// Global memory functions take a uvec2 address (int64 lowered to 32-bit pairs).
     bool global_memory_without_int64{};
+    bool oot_fixed_broadcast{};
+    bool oot_mesh_workgroup_outputs{};
     // 32-bit global atomics on untracked addresses, routed to the storage buffer holding them.
     enum class GlobalAtomic : size_t {
         IAdd, SMin, UMin, SMax, UMax, Inc, Dec, And, Or, Xor, Exchange, AddF32, Count,

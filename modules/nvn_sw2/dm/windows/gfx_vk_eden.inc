@@ -94,6 +94,16 @@ static uint32_t eden_pool_word(uint64_t addr) {
     }
     return v;
 }
+#if defined(DM_SNAPRYU)
+static uint32_t oot_handle_word(uint64_t addr) {
+    if (addr && oot_word_resident(addr)) {
+        uint32_t v;
+        vk_ubd_read(addr, 4, (uint8_t *)&v);
+        return v;
+    }
+    return eden_pool_word(addr);
+}
+#endif
 static const nvn_eden_query g_eden_q = {NULL, eden_q_cbuf, eden_q_texture, eden_q_is_gpu_ptr, eden_q_read_u64};
 
 // A texture handle as Eden's read_handle takes it (vk_graphics_pipeline.cpp): the word at c[cbuf][offset + (index << size_shift)], shifted and
@@ -109,7 +119,12 @@ static uint64_t eden_handle(int st, const nvn_eden_bind *b, uint32_t k) {
     int raw = 0; uint64_t h = 0;
     if (b->handle_info) {
         const VkDeviceSize al = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 16;
-        h = nvn_eden_eval_handle(b, k, &g_eden_q, al, eden_pool_word);
+#if defined(DM_SNAPRYU)
+        if (st < 5 && nvnh_oot_gpu_active())
+            h = nvn_eden_eval_handle(b, k, &g_eden_q, al, oot_handle_word);
+        else
+#endif
+            h = nvn_eden_eval_handle(b, k, &g_eden_q, al, eden_pool_word);
         raw = 1;
     } else {
         uint32_t io = k << b->size_shift;
@@ -172,10 +187,26 @@ static void eden_fill_state(nvn_eden_draw_state *d, int prim) {
 
 // ---- pipelines: the replay's cache in front of the bridge (whose lookup builds environments and hashes code) ----
 typedef struct { nvn_eden_shader *sh[5]; nvn_eden_draw_state d; } eden_gkey;
-typedef struct { nvn_eden_pipeline *p; nvn_eden_pipeline_info pi; void *full; int ready; eden_gkey k0; int s64w; } eden_pipe;   // s64w: 0 not looked at, 1 no storage writes, 2 writes storage
+typedef struct { nvn_eden_pipeline *p; nvn_eden_pipeline_info pi; void *full; int ready; eden_gkey k0; int s64w; unsigned oot_flags; } eden_pipe;   // s64w: 0 not looked at, 1 no storage writes, 2 writes storage
 static nvn_hmap g_eden_gp = {.klen = sizeof(eden_gkey)}, g_eden_cp = {.klen = sizeof(void *)}; static pthread_mutex_t g_eden_mu = PTHREAD_MUTEX_INITIALIZER;
 static eden_gkey g_eden_lk; static eden_pipe *g_eden_lp;   // the last draw's (replay thread)
 static struct { eden_gkey k; eden_pipe *p; } g_ep_cache[64];
+#if defined(DM_SNAPRYU)
+// OoT switches shaders hundreds of times per frame. Use a small selector
+// before hashing the entire normalized state. This is only a hint. Always
+// verify all bytes against the immutable pipeline key, including XFB.
+static eden_pipe *g_oot_recent[1024];
+static unsigned oot_pipe_slot(const eden_gkey *k) {
+    const nvn_eden_draw_state *d = &k->d;
+    uint64_t v = (uintptr_t)k->sh[0] + 17ull*(uintptr_t)k->sh[1] +
+                 37ull*(uintptr_t)k->sh[4] + 67ull*(uintptr_t)k->sh[2];
+    v ^= (uint64_t)(uint32_t)d->color_format[0] << 32;
+    v ^= (uint64_t)d->num_colors << 48 | (uint64_t)d->blend_enable << 40;
+    v ^= (uint64_t)d->num_attribs << 20 | (uint64_t)d->stream[0].stride << 24;
+    v ^= d->primitive + 64u*d->cull_face + 256u*d->depth_func + 4096u*d->depth_write;
+    return (unsigned)((v * UINT64_C(0x9e3779b97f4a7c15)) >> 54);
+}
+#endif
 static struct { const void *sh; eden_pipe *p; } g_ec_cache[16];
 static uint64_t g_eden_skip_build, g_eden_wait_ns;
 static int g_eden_kdyn = -1;
@@ -359,9 +390,33 @@ static eden_pipe *eden_graphics(int prim, nvn_eden_draw_state *d) {
         if (sw2_perf_on()) g_s45_ring[g_s45_rw++ & 15u] = (typeof(g_s45_ring[0])){g_s45_kgen, c45, *d, g_eden_lp, g_s45_dver};
         return g_eden_lp == (void *)1 ? NULL : g_eden_lp;
     }
+#if defined(DM_SNAPRYU)
+    eden_pipe **recent = NULL;
+    if (nvnh_oot_gpu_active() && !g_s45_verify) {
+        recent = &g_oot_recent[oot_pipe_slot(&k)];
+        eden_pipe *candidate = *recent;
+        const int same = candidate && !memcmp(&candidate->k0, &k, sizeof k);
+        if (dm_perf_log_on()) {
+            static unsigned checks, hits;
+            hits += same;
+            if (!(++checks & 65535u)) {
+                VKLOG("OoT R11: verified pipeline reuse %u of 65536 lookups", hits);
+                hits = 0;
+            }
+        }
+        if (same) {
+            g_eden_lk = k; g_eden_lp = candidate;
+            if (sw2_perf_on()) g_s45_ring[g_s45_rw++ & 15u] = (typeof(g_s45_ring[0])){g_s45_kgen, c45, *d, candidate, g_s45_dver};
+            return candidate;
+        }
+    }
+#endif
     const unsigned ck = (unsigned)(fnv(0xcbf29ce484222325ull, &k, sizeof k) & 63u);
     if (g_ep_cache[ck].p && !memcmp(&g_ep_cache[ck].k, &k, sizeof k)) {
         g_eden_lk = k; g_eden_lp = g_ep_cache[ck].p;
+#if defined(DM_SNAPRYU)
+        if (recent && g_eden_lp != (void *)1) *recent = g_eden_lp;
+#endif
         if (sw2_perf_on()) g_s45_ring[g_s45_rw++ & 15u] = (typeof(g_s45_ring[0])){g_s45_kgen, c45, *d, g_eden_lp, g_s45_dver};
         return g_eden_lp == (void *)1 ? NULL : g_eden_lp;
     }
@@ -384,6 +439,9 @@ static eden_pipe *eden_graphics(int prim, nvn_eden_draw_state *d) {
         __atomic_add_fetch(&g_vkst.pipes_built, 1, __ATOMIC_RELAXED);
     }
     g_ep_cache[ck].k = k; g_ep_cache[ck].p = e;
+#if defined(DM_SNAPRYU)
+    if (recent && e != (void *)1) *recent = e;
+#endif
     g_eden_lk = k; g_eden_lp = e;
     if (sw2_perf_on()) g_s45_ring[g_s45_rw++ & 15u] = (typeof(g_s45_ring[0])){g_s45_kgen, c45, *d, e, g_s45_dver};
     return e == (void *)1 ? NULL : e;
@@ -487,6 +545,9 @@ static void s45_drv(int st, int bank, VkBuffer *buf, VkDeviceSize *off) {
     m->ok = 1; m->bank = bank; m->sboff = sboff; m->dsz = dsz; m->epoch = g_set_epoch; m->bind = g_bind_gen[st]; m->binst = g_draw_binst; m->ubo = g_ubo_gen[st]; m->ubd = g_ubd_gen; m->tex = g_tex_gen;
     m->tb = S.tex_base; m->sb = S.samp_base; m->list = g_s45_list; m->b = *buf; m->o = *off; m->h = h; m->hv = g_s45_verify;
 }
+#if defined(DM_SNAPRYU)
+#include "oot_atomic.h"
+#endif
 static void eden_ubo(int st, uint32_t bank, eden_entry *e, int dbuf) {
     const VkDeviceSize ual = V.props.limits.minUniformBufferOffsetAlignment ? V.props.limits.minUniformBufferOffsetAlignment : 256;
     if (bank == 0 || bank == 2) {   // the driver's c0 / c2 segment
@@ -512,6 +573,16 @@ static void eden_ubo(int st, uint32_t bank, eden_entry *e, int dbuf) {
         return; }
     dmsv_bind tb; memset(&tb, 0, sizeof tb); tb.kind = RK_CBUF; tb.desc = RD_UBO; tb.reg = (int16_t)(bank - 3);
     VkDescriptorBufferInfo bi; cbuf_desc(st, S.sh[st], &tb, &bi);
+#if defined(DM_SNAPRYU)
+    if (st == 5 && oot_at.collecting && bank - 3 < 16) {
+        const p_bind_buf *u = &S.ubo[5][bank - 3];
+        // Snapshotted or shadowed uniforms already point at private scratch.
+        // Only actual bindings into guest memory can alias staged writes.
+        VkBuffer ub; VkDeviceSize uo;
+        if (u->addr && u->size && vk_buf_at(u->addr, 1, &ub, &uo) && ub == bi.buffer)
+            oot_atomic_exclude(u->addr, u->size);
+    }
+#endif
     if (!dbuf) { e->buffer = bi; return; }
     const p_bind_buf *u = bank - 3 < 16 ? &S.ubo[st][bank - 3] : NULL;
     uint64_t ua = u ? u->addr : 0;
@@ -577,6 +648,54 @@ typedef struct {
     int copied;
 } eden_meter_binding;
 static eden_meter_binding *g_eden_meter;
+#if defined(DM_SNAPRYU)
+// v131072 cube_map_probe_analyze. It only atomically adds four floats to
+// bytes [128,144) of a 192-byte block. sky_analyze uses a separate region
+// of this same block. All other fields, including padding, are live inputs.
+#define OOT_CUBE_ANALYZE UINT64_C(0x1bba09ec4bc8ff67)
+#define OOT_SKY_ANALYZE UINT64_C(0x21d9f83e6027c565)
+typedef struct {
+    VkBuffer buf;
+    VkDeviceSize off;
+    unsigned writes;
+    uint64_t serial;
+    uint32_t sky_base;
+    eden_entry *binding;
+    int dbuf;
+} oot_cube_target;
+static _Thread_local oot_cube_target *oot_cube_pending;
+// Only the render submission owning these scratch bytes may use this view.
+// The game can clear the imported pool while the GPU is still drawing.
+typedef struct {
+    VkDescriptorBufferInfo storage;
+    VkBuffer original;
+    VkDeviceSize offset;
+    uint64_t serial, session, frame, fence;
+    int published;
+} oot_sky_view;
+static _Thread_local oot_sky_view oot_lit;
+
+static int oot_sky_reader(int stage, unsigned bank, uint32_t field) {
+    return bank == 0 && ((stage == 0 && field == 0x110) ||
+                        (stage == 1 && (field == 0x510 || field == 0x530)) ||
+                        (stage == 4 && field == 0x770));
+}
+
+extern uint64_t nvnh_title_session(void);
+static int oot_sky_match(const oot_sky_view *v, VkBuffer buf, uint64_t off, uint64_t serial) {
+    return v->published && v->original == buf && v->offset == off && v->serial == serial &&
+           v->frame == g_tex_frame && v->fence == mtl_last_fence() + 1 &&
+           v->session == nvnh_title_session() && nvnh_oot_gpu_active();
+}
+
+static int oot_cube_extent(uint64_t key, unsigned bank, uint32_t field, uint64_t req, uint64_t n,
+                           uint64_t addr, uint64_t off, uint64_t alignment) {
+    const int exact = (key == OOT_CUBE_ANALYZE && field == 0x30) ||
+                      (key == OOT_SKY_ANALYZE && field == 0x20);
+    return !bank && exact && req == 192 && n == req && addr && !(addr & 15) &&
+           !(off & 3) && alignment && !(off % alignment) && off <= UINT64_MAX - 192;
+}
+#endif
 static uint64_t g_eden_cs_key;   // the NVN key of the dispatch whose bindings eden_payload is making (eden_dispatch_prep; 0 for draws)
 
 static void eden_scan_large_ptr_block(const void *ptr, size_t bytes, uint64_t llo, uint64_t lhi, int chase) {
@@ -630,10 +749,21 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
         if (!dbuf) e->buffer = bi; else eden_addr_of(e, &bi, VK_FORMAT_UNDEFINED);
         return;
     }
+#if defined(DM_SNAPRYU)
+    if (st == 5 && oot_at.collecting && b->cbuf == 0xFF) {
+        if (oot_at.raw) oot_at.unsafe = 1;
+        oot_at.raw = e;
+        if (oot_at.trace) VKLOG("OoT bind %016llx raw: writes=%d atomic=%d proven read only=%d",
+            (unsigned long long)g_eden_cs_key, b->is_written, b->is_atomic, b->raw_readonly);
+    }
+#endif
     if (b->cbuf == 0xFF) {   // NVN2 raw global memory: reserved pool table (shader_info.h GMEM_MAP_CBUF_INDEX; gfx_vk_core.c vk_gmem_map)
         eden_note_large_gmem_ptrs(st);
         VkBuffer buf; VkDeviceSize n; VkDescriptorBufferInfo bi = {vk_zero_buffer(), 0, 65536};
         if (vk_gmem_map(&buf, &n)) bi = (VkDescriptorBufferInfo){buf, 0, n};
+#if defined(DM_SNAPRYU)
+        if (st == 5 && oot_at.collecting) oot_at.table = bi.buffer;
+#endif
         if (!dbuf) e->buffer = bi; else eden_addr_of(e, &bi, VK_FORMAT_UNDEFINED);
         return;
     }
@@ -644,6 +774,9 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
     if (is_ind) {
         static uint64_t ind_n, ind_null; static int ind_logged;
         const uint64_t table = a;
+#if defined(DM_SNAPRYU)
+        if (st == 5 && table && oot_at.collecting) oot_atomic_exclude(table + b->indirect_offset, 8);
+#endif
         n = b->is_written ? 8ull << 20 : 0;
         a = table ? eden_q_read_u64(NULL, table + b->indirect_offset) : 0;
         ind_n++; if (!a) ind_null++;
@@ -662,6 +795,10 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
     }
     VkDescriptorBufferInfo bi = {b->is_written ? vk_wsink_buffer() : vk_zero_buffer(), 0, 65536};
     const uint64_t req = n;
+#if defined(DM_SNAPRYU)
+    if (st == 5 && oot_cube_pending && (b->is_written || b->is_atomic))
+        ++oot_cube_pending->writes;
+#endif
     if (!p && dm_sdk_ounce()) eden_ssbo_diag(st, b, k, off, a, req, 0, 1);
     if (p) {
         VkDeviceSize o = a - p->lo, al = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 16;
@@ -670,6 +807,34 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
         const VkDeviceSize mx = V.props.limits.maxStorageBufferRange;
         if (mx > al && n + o % al > mx) n = mx - o % al;
         bi = (VkDescriptorBufferInfo){p->buf, o - o % al, n + o % al};
+#if defined(DM_SNAPRYU)
+        if (st == 5 && oot_cube_pending && b->is_written && b->is_atomic && !is_ind &&
+            b->indirect_offset == ~0u && !k && b->count == 1 && p->zero_copy &&
+            !p->shadow && !p->bridge && !(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) &&
+            oot_cube_extent(g_eden_cs_key, b->cbuf, off, req, n, a, o, al)) {
+            oot_cube_pending->buf = p->buf;
+            oot_cube_pending->off = o + 128;
+            oot_cube_pending->serial = p->serial;
+            oot_cube_pending->binding = e;
+            oot_cube_pending->dbuf = dbuf;
+        }
+        if (oot_lit.published && p->buf == oot_lit.original) {
+            if (b->is_written || b->is_atomic) {
+                if (o < oot_lit.offset + 192 && n > (o < oot_lit.offset ? oot_lit.offset - o : 0))
+                    oot_lit.published = 0;
+            } else if (req == 192 && n == req && !k && b->count == 1 && !is_ind &&
+                       b->indirect_offset == ~0u && p->zero_copy && !p->shadow && !p->bridge &&
+                       !(p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && oot_sky_reader(st, b->cbuf, off) &&
+                       oot_sky_match(&oot_lit, p->buf, o, p->serial)) {
+                bi = oot_lit.storage;
+                static _Thread_local unsigned stages;
+                if (!(stages & (1u << st))) {
+                    VKLOG("OoT R13: sky view for draw stage %d, 192 bytes", st);
+                    stages |= 1u << st;
+                }
+            }
+        }
+#endif
         if (st == 5 && b->is_written && g_eden_cs_key) vk_pool_id_ssbo(g_eden_cs_key, a, n);
         if ((b->is_written || b->is_atomic) && S.sh[st]) crumb_writer(a, n, S.sh[st]->key);
         uint64_t reach = 0;
@@ -687,6 +852,14 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
             }
         }
         vk_ssbo_bound(st, a, n, b->is_written || b->is_atomic, is_ind, has_reach, reach);
+#if defined(DM_SNAPRYU)
+        if (st == 5) {
+            if (oot_at.trace) VKLOG("OoT bind %016llx: bank %u +%x B, %llu B requested, %llu B bound, write=%d atomic=%d import=%d",
+                (unsigned long long)g_eden_cs_key, b->cbuf, off, (unsigned long long)req, (unsigned long long)bi.range,
+                b->is_written, b->is_atomic, p->zero_copy);
+            oot_atomic_add(p, bi, e, b->is_written && b->is_atomic);
+        }
+#endif
     }
     if (!dbuf) e->buffer = bi; else eden_addr_of(e, &bi, VK_FORMAT_UNDEFINED);
 }
@@ -704,6 +877,9 @@ static void eden_tbuf(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
         if (!bv && ok && !img) bv = vk_tbuf_copy_view(t);   // r75
         e->texel = bv ? bv : vk_dummy_tbuf(img);
     }
+#if defined(DM_SNAPRYU)
+    if (st == 5 && ok && oot_at.collecting) oot_atomic_exclude((uint64_t)(uintptr_t)t->mem, t->L.size);
+#endif
     if (ok && img) vk_sub_wrote((uint64_t)(uintptr_t)t->mem, t->L.size);   // a storage texel buffer: copied back (copied pools)
 }
 static int eden_image_read_only(const nvn_eden_bind *b) {
@@ -811,13 +987,28 @@ static eden_pay_memo_t g_pay_memo;
 
 static void eden_pay_memo_setup(eden_pipe *ep) {
     const nvn_eden_pipeline_info *pi = &ep->pi;
-    memset(&g_pay_memo, 0, sizeof g_pay_memo);
+    size_t clear_bytes = sizeof g_pay_memo;
+#if defined(DM_SNAPRYU)
+    // Only entries belonging to the new layout can be consumed. The
+    // unused tail is cleared if it becomes visible on a later switch.
+    if (nvnh_oot_gpu_active() && pi->num_entries <= EDEN_PSC_MAXE)
+        clear_bytes = offsetof(eden_pay_memo_t, pay) + pi->num_entries * sizeof(eden_entry);
+#endif
+    memset(&g_pay_memo, 0, clear_bytes);
     g_pay_memo.ep = ep;
+#if defined(DM_SNAPRYU)
+    if (oot_light_c3(S.sh[1])) return;
+#endif
     if (pi->descriptor_buffer || ep->s64w != 1 || pi->num_entries > EDEN_PSC_MAXE || pi->num_binds > 64) return;
     for (uint32_t i = 0; i < pi->num_binds; i++) {
         const nvn_eden_bind *b = &pi->binds[i];
         if (b->nvn_stage >= 5) return;
         if (b->kind == NVN_EB_UBO) g_pay_memo.stage_ubo_mask[b->nvn_stage] |= 1ull << i;
+#if defined(DM_SNAPRYU)
+        // A handle program may chase storage pointers or UBO words even
+        // when the nominal bank is c0. A UBO-only refresh cannot update it.
+        else if (b->handle_info && nvnh_oot_gpu_active()) return;
+#endif
         else if (b->cbuf >= 3 || (b->has_secondary && b->secondary_cbuf >= 3) || b->handle_is_pointer || b->indirect_offset != ~0u) return;
     }
     g_pay_memo.can_psc = 1;
@@ -890,6 +1081,24 @@ static void eden_prof(uint64_t pre, uint64_t key, uint64_t state, uint64_t vb) {
 }
 
 static int eden_draw(VkCommandBuffer cb, int prim, int indexed, int var, uint64_t t0, const p_draw *arrays, const p_draw_idx *elements) {
+#if defined(DM_SNAPRYU)
+    // Only the first 640-wide lighting read of a frame with a submitted prefix.
+    // Never wait for a recording in progress or advance the completion index.
+    if (g_oot_compute_fence && g_oot_compute_frame == g_tex_frame &&
+        g_oot_compute_fence <= mtl_last_fence() && S.pass_w == 640 && oot_light_c3(S.sh[1])) {
+        const uint64_t producer = g_oot_compute_fence;
+        g_oot_compute_fence = 0;
+        if (dm_env_bool("SNAPRYU_OOT_LIGHT_WAIT", 0) && vk_fence_done() < producer) {
+            extern int mtl_wait(uint64_t, uint64_t);
+            static unsigned waits, missed;
+            const int ok = mtl_wait(producer, 12000000);
+            missed += !ok;
+            if (++waits == 1 || !(waits % 600))
+                VKLOG("OoT R12: lighting waits %u, timeouts %u, width %d (SNAPRYU_OOT_LIGHT_WAIT=0 off)",
+                      waits, missed, (int)S.pass_w);
+        }
+    }
+#endif
     (void)arrays; (void)elements;
     if (!S.rp_pass) { g_vkst.skip_rt++; VKRED_ONCE(168, "Eden mode: a pass begun with dynamic rendering (Eden's pipelines are made against render pass objects): its draws are skipped"); return 0; }
     const int prof = draw_timers_on();
@@ -902,6 +1111,16 @@ static int eden_draw(VkCommandBuffer cb, int prim, int indexed, int var, uint64_
     if (!ep->s64w) { int w = 0; for (uint32_t i = 0; i < ep->pi.num_binds; i++) { const nvn_eden_bind *b = &ep->pi.binds[i];
           w |= b->kind == NVN_EB_IMG || b->kind == NVN_EB_IMG_TBUF || (b->kind == NVN_EB_SSBO && b->is_written); } ep->s64w = w ? 2 : 1; }
     if (ep->s64w == 2) g_s64_pwrite = 1;
+#if defined(DM_SNAPRYU)
+    if (oot_pass.enabled || oot_mesh.next < oot_mesh.count) {
+        if (!ep->oot_flags) ep->oot_flags = oot_mesh_pipeline_flags(&ep->pi);
+        if (ep->oot_flags & OOT_PIPE_WRITE) {
+            if (oot_mesh.next < oot_mesh.count) ++oot_mesh.writes;
+            oot_mesh_drop();
+            oot_pass_invalidate();
+        }
+    }
+#endif
     const nvn_eden_pipeline_info *pi = &ep->pi;
     if (pi->layer_stages) {   // pkm2: an Eden shader that writes gl_Layer
         static const int nvn_of[4] = {0, 3, 4, 2}; int fresh = 0;
@@ -1074,7 +1293,13 @@ static int eden_draw(VkCommandBuffer cb, int prim, int indexed, int var, uint64_
 // s64: 1 when the draw about to be made reads memory of the open pass's attachments
 static int s64_hits_att(uint64_t a, uint64_t n) {
     if (!a) return 0; if (!n) n = 1;
-    for (int i = 0; i < 8; i++) if (S.rt_has_col[i]) { uint64_t m = (uint64_t)(uintptr_t)S.rt_col[i].mem, z = S.rt_col[i].L.size; if (m && a < m + (z ? z : 1) && m < a + n) return 1; }
+    // set_rt only replaces [0, rt_n). A previous MRT can still occupy a
+    // higher slot after OoT switches to a smaller attachment set.
+    int slots = 8;
+#if defined(DM_SNAPRYU)
+    if (nvnh_oot_gpu_active() && S.rt_n >= 0 && S.rt_n < 8) slots = S.rt_n;
+#endif
+    for (int i = 0; i < slots; i++) if (S.rt_has_col[i]) { uint64_t m = (uint64_t)(uintptr_t)S.rt_col[i].mem, z = S.rt_col[i].L.size; if (m && a < m + (z ? z : 1) && m < a + n) return 1; }
     if (S.rt_has_dep) { uint64_t m = (uint64_t)(uintptr_t)S.rt_dep.mem, z = S.rt_dep.L.size; if (m && a < m + (z ? z : 1) && m < a + n) return 1; }
     return 0;
 }
@@ -1119,6 +1344,9 @@ static void eden_first_stores(VkCommandBuffer cb, const nvn_eden_pipeline_info *
         if (!a || !vk_buf_at(a + f[2], 4, &b, &o) || (o & 3)) { g_fs_miss++;
             static int n; if (n++ < 8) VKLOG("[RED] first_store: dispatch %016llx: its list at %#llx (+%u) is in no buffer of the host's: the store of %u not made", (unsigned long long)key, (unsigned long long)a, f[2], f[3]);
             continue; }
+#if defined(DM_SNAPRYU)
+        if (oot_at.count) oot_atomic_first(a + f[2], &b, &o);
+#endif
         vkCmdUpdateBuffer(cb, b, o, 4, &f[3]); g_fs_pre++;
     }
     static uint64_t said[8]; static int ns; int known = 0; for (int i = 0; i < ns && !known; i++) known = said[i] == key;
@@ -1146,7 +1374,116 @@ static int eden_meter_finish(VkCommandBuffer cb, const eden_meter_binding *m, ui
     return 0;
 }
 
-typedef struct { eden_pipe *ep; eden_entry *pay; eden_meter_binding meter; } eden_cs_t;
+typedef struct {
+    eden_pipe *ep; eden_entry *pay; eden_meter_binding meter;
+#if defined(DM_SNAPRYU)
+    oot_cube_target cube;
+#endif
+} eden_cs_t;
+#if defined(DM_SNAPRYU)
+// sky_analyze adds four RGB coefficients, each padded to a vec4. Its
+// destination is parameterised. Only remember the observed +48 layout.
+static _Thread_local struct {
+    uint64_t session, frame, serial;
+    VkBuffer buf;
+    VkDeviceSize off;
+} oot_sky;
+static void oot_sky_written(const oot_cube_target *t, const p_dispatch *d) {
+    if (t->writes != 1 || !t->buf || t->sky_base != 48 || d->ind ||
+        d->x != 1 || d->y != 1 || d->z != 1 || oot_at.mode) return;
+    oot_sky.session = nvnh_title_session();
+    oot_sky.frame = g_tex_frame;
+    oot_sky.serial = t->serial;
+    oot_sky.buf = t->buf;
+    oot_sky.off = t->off;
+}
+static void oot_sum_reset(VkCommandBuffer cb, unsigned slot, VkBuffer buf, VkDeviceSize off, uint64_t serial) {
+    // Slot 0 is the cube sum, 1 and 2 are the two named fixed-age meters.
+    static _Thread_local struct { uint64_t session, frame; int valid; } sums[3];
+    if (slot >= 3 || !buf || !nvnh_oot_gpu_active() || oot_at.mode ||
+        !dm_env_bool("SNAPRYU_OOT_SUM_RESET", 1)) return;
+    const uint64_t current = nvnh_title_session();
+    if (sums[slot].valid && sums[slot].session == current && sums[slot].frame == g_tex_frame) return;
+    // Order the reset on the same queue as the producer. A CPU fence at
+    // the later lighting draw cannot change an already accumulated sum.
+    _Static_assert(NVN_METER_BYTES == 16, "cube sum width");
+    eden_meter_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    if (!slot && off >= 128 && oot_sky.buf == buf && oot_sky.off == off &&
+        oot_sky.session == current && oot_sky.serial == serial && g_tex_frame &&
+        oot_sky.frame == g_tex_frame - 1 && dm_env_bool("SNAPRYU_OOT_SKY_RESET", 1)) {
+        // Match the game's inter-frame clear before light_probe_interpolator.
+        // Never touch vector padding, neighbouring inputs or the later sky pass.
+        for (unsigned i = 0; i < 4; ++i)
+            vkCmdFillBuffer(cb, buf, off - 128 + 48 + 16 * i, 12, 0);
+        static _Thread_local uint64_t noted;
+        if (noted != current + 1) {
+            VKLOG("OoT R13: prior sky sums cleared before cube, four RGB triplets");
+            noted = current + 1;
+        }
+    }
+    eden_meter_clear(cb, buf, off);
+    if (!sums[slot].valid || sums[slot].session != current)
+        VKLOG("OoT R13: GPU sum reset, slot %u, 16 bytes at +%u", slot, slot ? 0 : 128);
+    sums[slot].session = current;
+    sums[slot].frame = g_tex_frame;
+    sums[slot].valid = 1;
+}
+// Only used for a direct 1x1x1 sky_analyze with one writable descriptor.
+// The four 12-byte RGB triplets start at zero, as in the inter-frame reset.
+// All other bytes (including four alpha/padding words) come from the GPU.
+static void oot_sky_prepare(VkCommandBuffer cb, const oot_cube_target *t, const p_dispatch *d) {
+    oot_lit.published = 0;
+    oot_lit.original = VK_NULL_HANDLE;
+    if (!t->binding || !t->buf || t->writes != 1 || t->off < 128 || t->sky_base != 48 ||
+        d->ind || d->x != 1 || d->y != 1 || d->z != 1 || oot_at.mode || !nvnh_oot_gpu_active() ||
+        !dm_env_bool("SNAPRYU_OOT_SKY_VIEW", 1) || !dm_env_bool("SNAPRYU_OOT_SUM_RESET", 1)) return;
+
+    VkDescriptorBufferInfo view = {VK_NULL_HANDLE, 0, 192};
+    const VkDeviceSize al = V.props.limits.minStorageBufferOffsetAlignment;
+    uint8_t *mapped = vk_scratch(192, al > 16 ? al : 16, &view.buffer, &view.offset);
+    if (!mapped || !view.buffer || (t->dbuf && (!V.has_bda || !eden_bda(view.buffer)))) return;
+    memset(mapped, 0, 192);
+    const VkDeviceSize base = t->off - 128;
+    VkBufferCopy copies[5] = {{base, view.offset, 48}};
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned at = 60 + 16 * i;
+        copies[i+1] = (VkBufferCopy){base + at, view.offset + at, i == 3 ? 84 : 4};
+    }
+    eden_meter_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vkCmdCopyBuffer(cb, t->buf, view.buffer, 5, copies);
+    eden_meter_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    if (t->dbuf) eden_addr_of(t->binding, &view, VK_FORMAT_UNDEFINED);
+    else t->binding->buffer = view;
+    oot_lit = (oot_sky_view){view, t->buf, base, t->serial, nvnh_title_session(),
+                             g_tex_frame, mtl_last_fence() + 1, 0};
+}
+
+static void oot_sky_publish(VkCommandBuffer cb) {
+    if (!oot_lit.original || oot_lit.published || oot_lit.frame != g_tex_frame ||
+        oot_lit.fence != mtl_last_fence() + 1 || oot_lit.session != nvnh_title_session()) return;
+    // Publish the actual written components to the game's allocation as well.
+    VkBufferCopy copies[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned at = 48 + 16 * i;
+        copies[i] = (VkBufferCopy){oot_lit.storage.offset + at, oot_lit.offset + at, 12};
+    }
+    eden_meter_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+    vkCmdCopyBuffer(cb, oot_lit.storage.buffer, oot_lit.original, 4, copies);
+    eden_meter_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    oot_lit.published = 1;
+}
+
+static void oot_cube_reset(VkCommandBuffer cb, const oot_cube_target *t, const p_dispatch *d) {
+    if (t->writes == 1 && !d->ind && d->x == 4 && d->y == 4 && d->z == 6)
+        oot_sum_reset(cb, 0, t->buf, t->off, t->serial);
+}
+#endif
 static int eden_dispatch_prep(vkshader_t *cs, eden_cs_t *c, unsigned meter_mode) {
     static eden_entry pay[EDEN_MAXE];
     memset(&c->meter, 0, sizeof c->meter);
@@ -1155,7 +1492,20 @@ static int eden_dispatch_prep(vkshader_t *cs, eden_cs_t *c, unsigned meter_mode)
     if (!c->ep || !eden_ready(c->ep)) return 0;
     g_eden_cs_key = cs->key;
     g_eden_meter = meter_mode ? &c->meter : NULL;
+#if defined(DM_SNAPRYU)
+    oot_atomic_start(cs->key, &c->ep->pi);
+    if (cs->key == OOT_CUBE_ANALYZE || cs->key == OOT_SKY_ANALYZE) {
+        c->cube = (oot_cube_target){0};
+        if (nvnh_oot_gpu_active()) oot_cube_pending = &c->cube;
+    }
+#endif
     const int r = eden_payload(&c->ep->pi, pay);
+#if defined(DM_SNAPRYU)
+    // The sky shader uses c1[0] for the byte offset of the first RGB vector.
+    if (r && oot_cube_pending && cs->key == OOT_SKY_ANALYZE)
+        c->cube.sky_base = eden_cbuf_word(5, 1, 0);
+    oot_cube_pending = NULL;
+#endif
     g_eden_meter = NULL;
     g_eden_cs_key = 0;
     return r;

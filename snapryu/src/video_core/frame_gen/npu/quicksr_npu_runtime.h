@@ -203,8 +203,9 @@ class PcHexagonQuickSrRuntime {
 public:
     static constexpr size_t kBindingSlots = 3;
 
-    PcHexagonQuickSrRuntime(Preset preset, u32 lr_w, u32 lr_h)
-        : m_preset{preset}, m_lr_w{lr_w}, m_lr_h{lr_h}, m_hr_w{lr_w * 2}, m_hr_h{lr_h * 2},
+    PcHexagonQuickSrRuntime(Preset preset, u32 lr_w, u32 lr_h, bool oot_shared = false)
+        : m_preset{preset}, m_oot_shared{oot_shared && preset == Preset::Sharp},
+          m_lr_w{lr_w}, m_lr_h{lr_h}, m_hr_w{lr_w * 2}, m_hr_h{lr_h * 2},
           m_in_bytes{static_cast<size_t>(lr_w) * lr_h * 3},
           m_out_bytes{static_cast<size_t>(m_hr_w) * m_hr_h * 3},
           m_perf_mode{NpuShared::SelectPcHtpPerfMode()} {
@@ -237,7 +238,49 @@ public:
         return m_state.load(std::memory_order_acquire);
     }
 
-    // Direct zero-copy inference using pre-bound 3-slot ORT IoBinding ring directly over
+    // Shared allocations belong to the session. The Vulkan imports are released
+    // before this runtime is destroyed. Never pass an ordinary CPU allocation
+    // to QNN with the QnnHtpShared memory tag.
+    u8* AllocateOotTensor(size_t index, size_t bytes) {
+        if (!m_oot_shared || State() != RuntimeState::Ready ||
+            index >= m_shared_ptrs.size() || !bytes || m_shared_ptrs[index]) return nullptr;
+        if (!m_htp_alloc) {
+            NpuShared::CheckOrtStatus(m_api, m_api->CreateMemoryInfo(
+                "QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeDefault, &m_htp_info),
+                "CreateMemoryInfo(QnnHtpShared)");
+            NpuShared::CheckOrtStatus(m_api, m_api->CreateAllocator(m_session, m_htp_info, &m_htp_alloc),
+                                     "CreateAllocator(QnnHtpShared)");
+            int different = 1;
+            const auto* actual = m_htp_alloc->Info(m_htp_alloc);
+            NpuShared::CheckOrtStatus(m_api, m_api->CompareMemoryInfo(actual, m_htp_info, &different),
+                                     "CompareMemoryInfo(HTP)");
+            if (different || m_api->MemoryInfoGetDeviceMemType(actual) != OrtDeviceMemoryType_HOST_ACCESSIBLE)
+                return nullptr;
+        }
+        void* ptr{};
+        NpuShared::CheckOrtStatus(m_api, m_api->AllocatorAlloc(m_htp_alloc, bytes, &ptr),
+                                 "AllocatorAlloc(HTP)");
+        return m_shared_ptrs[index] = static_cast<u8*>(ptr);
+    }
+
+    void DropOotAllocations() noexcept {
+        if (m_htp_alloc) {
+            for (auto& p : m_shared_ptrs) {
+                if (p) {
+                    if (auto* err = m_api->AllocatorFree(m_htp_alloc, p)) m_api->ReleaseStatus(err);
+                    p = nullptr;
+                }
+            }
+            m_api->ReleaseAllocator(m_htp_alloc);
+            m_htp_alloc = nullptr;
+        }
+        if (m_htp_info) {
+            m_api->ReleaseMemoryInfo(m_htp_info);
+            m_htp_info = nullptr;
+        }
+    }
+
+    // Regular sessions retain the original CPU IoBinding path over
     // Vulkan UMA host-mapped buffers (`in_rgb` and `out_rgb`).
     bool RunInto(const u8* in_rgb, size_t in_bytes, u8* out_rgb, size_t out_bytes) noexcept {
         if (State() != RuntimeState::Ready || !in_rgb || !out_rgb || in_bytes < m_in_bytes ||
@@ -249,6 +292,13 @@ public:
             return false;
         }
         try {
+            const bool shared = m_htp_alloc && m_oot_shared;
+            if (shared) {
+                size_t i = 0;
+                while (i < kBindingSlots && m_shared_ptrs[i*2] != in_rgb) ++i;
+                if (i == kBindingSlots || m_shared_ptrs[i*2+1] != out_rgb) return false;
+            }
+            const OrtMemoryInfo* tensor_memory = shared ? m_htp_info : m_cpu_mem_info;
             BindingSlot* matched = nullptr;
             for (size_t i = 0; i < kBindingSlots; ++i) {
                 if (m_slots[i].in_ptr == in_rgb && m_slots[i].out_ptr == out_rgb) {
@@ -278,13 +328,15 @@ public:
                     NpuShared::CheckOrtStatus(
                         m_api,
                         m_api->CreateTensorWithDataAsOrtValue(
-                            m_cpu_mem_info, const_cast<u8*>(in_rgb), m_in_bytes, m_in_shape.data(),
+                            tensor_memory, const_cast<u8*>(in_rgb), m_in_bytes, m_in_shape.data(),
                             4, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &matched->in_val),
                         "CreateTensorWithDataAsOrtValue(in)");
-                    NpuShared::CheckOrtStatus(
-                        m_api,
-                        m_api->BindInput(matched->binding, m_input_name.c_str(), matched->in_val),
-                        "BindInput");
+                    if (!shared) {
+                        NpuShared::CheckOrtStatus(
+                            m_api,
+                            m_api->BindInput(matched->binding, m_input_name.c_str(), matched->in_val),
+                            "BindInput");
+                    }
                     matched->in_ptr = in_rgb;
                 }
                 if (matched->out_ptr != out_rgb) {
@@ -295,22 +347,39 @@ public:
                     NpuShared::CheckOrtStatus(
                         m_api,
                         m_api->CreateTensorWithDataAsOrtValue(
-                            m_cpu_mem_info, out_rgb, m_out_bytes, m_out_shape.data(), 4,
+                            tensor_memory, out_rgb, m_out_bytes, m_out_shape.data(), 4,
                             ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &matched->out_val),
                         "CreateTensorWithDataAsOrtValue(out)");
-                    NpuShared::CheckOrtStatus(
-                        m_api,
-                        m_api->BindOutput(matched->binding, m_output_name.c_str(),
-                                          matched->out_val),
-                        "BindOutput");
+                    if (!shared) {
+                        NpuShared::CheckOrtStatus(
+                            m_api,
+                            m_api->BindOutput(matched->binding, m_output_name.c_str(),
+                                              matched->out_val),
+                            "BindOutput");
+                    }
                     matched->out_ptr = out_rgb;
                 }
             }
 
             const auto t0 = std::chrono::steady_clock::now();
-            NpuShared::CheckOrtStatus(
-                m_api, m_api->RunWithBinding(m_session, m_run_opts, matched->binding),
-                "RunWithBinding");
+            if (shared) {
+                // Persist the tensor descriptors, not an IoBinding snapshot of the
+                // first frame. Reusing a binding with FastRPC memory returned stale
+                // input on ORT 1.24.4. Run consumes this slot's current OrtValues.
+                const char* input[] = {m_input_name.c_str()};
+                const char* output[] = {m_output_name.c_str()};
+                OrtValue* result = matched->out_val;
+                NpuShared::CheckOrtStatus(m_api, m_api->Run(m_session, m_run_opts, input,
+                    &matched->in_val, 1, output, 1, &result), "Run(HTP shared)");
+                if (result != matched->out_val) {
+                    if (result) m_api->ReleaseValue(result);
+                    throw std::runtime_error("Shared output was replaced");
+                }
+            } else {
+                NpuShared::CheckOrtStatus(
+                    m_api, m_api->RunWithBinding(m_session, m_run_opts, matched->binding),
+                    "RunWithBinding");
+            }
             const double ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                     .count();
@@ -363,6 +432,7 @@ private:
             s.in_ptr = nullptr;
             s.out_ptr = nullptr;
         }
+        DropOotAllocations();
         if (m_run_opts) {
             m_api->ReleaseRunOptions(m_run_opts);
             m_run_opts = nullptr;
@@ -412,7 +482,7 @@ private:
         NpuShared::QnnSessionConfig qcfg{
             .perf_mode = m_perf_mode,
             .enable_fp16 = !spec.quantized,
-            .enable_shared_mem = false,
+            .enable_shared_mem = m_oot_shared,
             .disable_io_quant_offload = false,
         };
         NpuShared::ConfigureQnnSessionOptions(opts, qcfg, tier);
@@ -571,6 +641,21 @@ private:
             }
 
             std::string rt_err;
+            // The Windows ML plugin on X1 does not export the HTP allocator.
+            // This optional local directory is never searched for other presets
+            // or titles. Respect a runtime already chosen by the user or host.
+            if (m_oot_shared && !std::getenv("SNAPRYU_NPU_PREFER_WINML") &&
+                !NpuShared::detail::FindManualRuntimeDirectory()) {
+                const auto dir = NpuShared::ExecutableDir() / "npu" / "oot-runtime";
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(dir / "onnxruntime.dll", ec)) {
+                    auto& state = NpuShared::GetSharedRuntime();
+                    std::scoped_lock lock{state.mutex};
+                    if (!state.initialized && !NpuShared::InitManualRuntimeLocked(state, dir, rt_err)) {
+                        LOG_WARNING(Render_Vulkan, "OoT R19 local QNN unavailable: {}", rt_err);
+                    }
+                }
+            }
             if (!NpuShared::EnsureRuntimeInitialized(rt_err)) {
                 LOG_WARNING(Render_Vulkan, "QuickSR NPU runtime unavailable: {}", rt_err);
                 m_state.store(RuntimeState::Unavailable, std::memory_order_release);
@@ -603,6 +688,7 @@ private:
                    << "|be=" << static_cast<u32>(shared.backend) << "|ort=" << shared.ort_version
                    << "|qnn=" << shared.qnn_pkg_version << "|perf=" << m_perf_mode << "|"
                    << NpuShared::QnnTierCacheTag(tier);
+                if (m_oot_shared) ks << "|oot-htp-shared=1";
                 const std::string ctx_key = Sha256String(ks.str());
 
                 try {
@@ -668,6 +754,10 @@ private:
                                                                               : "local-bundle",
                      NpuShared::QnnTierLabel(used_tier, m_perf_mode), cache_hit ? "hit" : "compiled",
                      init_ms, proof_ms);
+            if (m_oot_shared) {
+                LOG_INFO(Render_Vulkan, "OoT R19 Sharp {}x{}: QNN enable_htp_shared_memory_allocator={} (tier {})",
+                         m_lr_w, m_lr_h, used_tier <= 3 ? 1 : 0, used_tier);
+            }
         } catch (const std::exception& e) {
             LOG_ERROR(Render_Vulkan, "QuickSR NPU init failed: {}", e.what());
             m_state.store(RuntimeState::Unavailable, std::memory_order_release);
@@ -678,6 +768,7 @@ private:
     }
 
     Preset m_preset;
+    const bool m_oot_shared;
     u32 m_lr_w;
     u32 m_lr_h;
     u32 m_hr_w;
@@ -695,6 +786,9 @@ private:
     const OrtApi* m_api{nullptr};
     OrtSession* m_session{nullptr};
     OrtMemoryInfo* m_cpu_mem_info{nullptr};
+    OrtMemoryInfo* m_htp_info{};
+    OrtAllocator* m_htp_alloc{};
+    std::array<u8*, kBindingSlots * 2> m_shared_ptrs{};
     OrtRunOptions* m_run_opts{nullptr};
     std::string m_input_name;
     std::string m_output_name;
@@ -712,13 +806,15 @@ private:
 
 class PcHexagonQuickSrRuntime {
 public:
-    PcHexagonQuickSrRuntime(Preset preset, u32 lr_w, u32 lr_h)
+    PcHexagonQuickSrRuntime(Preset preset, u32 lr_w, u32 lr_h, bool = false)
         : m_preset{preset}, m_lr_w{lr_w}, m_lr_h{lr_h}, m_hr_w{lr_w * 2}, m_hr_h{lr_h * 2} {}
     [[nodiscard]] Preset ActivePreset() const noexcept { return m_preset; }
     [[nodiscard]] u32 InputWidth() const noexcept { return m_lr_w; }
     [[nodiscard]] u32 InputHeight() const noexcept { return m_lr_h; }
     [[nodiscard]] u32 OutputWidth() const noexcept { return m_hr_w; }
     [[nodiscard]] u32 OutputHeight() const noexcept { return m_hr_h; }
+    u8* AllocateOotTensor(size_t, size_t) { return nullptr; }
+    void DropOotAllocations() noexcept {}
     [[nodiscard]] size_t InputBytes() const noexcept { return size_t(m_lr_w) * m_lr_h * 3; }
     [[nodiscard]] size_t OutputBytes() const noexcept { return size_t(m_hr_w) * m_hr_h * 3; }
     [[nodiscard]] std::string PerfMode() const noexcept { return "burst"; }

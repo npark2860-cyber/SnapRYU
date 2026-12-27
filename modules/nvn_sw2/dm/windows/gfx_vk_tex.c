@@ -1061,6 +1061,7 @@ void vk_tex_archive_prepare(void) {
     }
 }
 void nvnh_vk_archive_shutdown(void) {
+    vk_oot_opening_shutdown();
     atomic_store_explicit(&g_preserve_closing,1,memory_order_release);
     pthread_mutex_lock(&g_preserve_lifecycle);
     nvnp_stop();
@@ -1091,6 +1092,9 @@ void nvnh_vk_archive_shutdown(void) {
 static void zero_retired_finish(void);
 static int zero_retired_pending(void);
 int nvnh_vk_archive_finish_shutdown(int device_idle) {
+#if defined(DM_SNAPRYU)
+    if (device_idle) { extern void vk_oot_atomic_shutdown(void); vk_oot_atomic_shutdown(); }
+#endif
     if (!atomic_load_explicit(&g_preserve_ready,memory_order_acquire) && !vk_image_zero_bytes() && !zero_retired_pending()) return 1;
     if (!device_idle) return 0;
     if (!mtl_wait(mtl_last_fence(),UINT64_MAX)) return 0;
@@ -1232,6 +1236,22 @@ static uint64_t img_evict_nvn2(uint64_t want, uint64_t idle, int allocation_fail
     // hundreds of MiB on the replay thread. Real OOM retains the recovery path.
     if (!urgent && (g_trim_frame_ns >= 3000000ull || g_trim_frame_bytes >= (64ull << 20))) { g_trim_yielded++; return 0; }
     const uint64_t start = now_ns(), done = vk_fence_done();
+    int cheap_only = g_f3_cheap_only;
+#if defined(DM_SNAPRYU)
+    extern int vk_oot_can_defer_archive(void);
+    if (!cheap_only && !urgent && idle >= 8 && !g_preserve_plan &&
+        vk_tex_preserve_enabled() && vk_oot_can_defer_archive()) {
+        // Only the normal trim pass. Leave images needing a GPU download
+        // resident for the asynchronous preservation planner. Completed
+        // clean archives, guest-backed and zero images are still eligible.
+        cheap_only = 1;
+        static int reported;
+        if (!reported) {
+            reported = 1;
+            VKLOG("OoT R20: defer pressure snapshots to F4C");
+        }
+    }
+#endif
     nvf0_scope diag; vk_f0_begin(&diag, NVF0_TRIM, want);
     uint64_t got = g_preserve_plan ? 0 : vk_image_trim_empty();
     size_t cap = (size_t)g_by_key.cap + g_by_serial.cap, n = 0, nb = 0;
@@ -1252,7 +1272,7 @@ static uint64_t img_evict_nvn2(uint64_t want, uint64_t idle, int allocation_fail
             if (!allocation_failed && g_tex_frame - im->used < im->residency_idle) { g_trim_hot++; continue; }
             const nvni_decision eligibility=image_eligibility(im,done);
             if (eligibility.source==NVNI_KEEP) { g_f3_pinned_bytes+=im->allocation_bytes; continue; }
-            if (g_f3_cheap_only && eligibility.source==NVNI_SAVE_REQUIRED) { g_f3_preserve_bytes+=im->allocation_bytes; continue; }
+            if (cheap_only && eligibility.source==NVNI_SAVE_REQUIRED) { g_f3_preserve_bytes+=im->allocation_bytes; continue; }
             images[n].im = im; images[n].table = h;
             memcpy(images[n].key, h->keys + (size_t)i * h->klen, h->klen); n++;
         }
@@ -1486,19 +1506,43 @@ void vk_tex_trim_released(uint64_t budget) {
 // The OS low-memory event requests shrink; reserve/heap pressure requests hold.
 static uint64_t g_pressure_frame=UINT64_MAX,g_pressure_limit;
 static int g_pressure_level;
+#if defined(DM_SNAPRYU)
+extern int vk_oot_sharp_playing(void);
+#endif
 static uint64_t image_physical_bytes(void) {
     uint64_t bytes=vk_image_zero_bytes();
     size_t count=0,cap=(size_t)g_by_key.cap+g_by_serial.cap;
-    uint64_t *seen=calloc(cap?cap:1,sizeof *seen);if (!seen) return UINT64_MAX;
+    // R20: under the existing image lock. A handle can be shared by many
+    // suballocations in both tables. Keep exact handle equality and count
+    // the first observation, including the original slot-size calculation.
+    size_t mask=0;
+#if defined(DM_SNAPRYU)
+    if (cap && vk_oot_sharp_playing() && cap <= SIZE_MAX/4) {
+        size_t buckets=2;
+        while (buckets<cap*2) buckets*=2;
+        mask=buckets-1;
+    }
+#endif
+    uint64_t *seen=calloc(mask ? mask+1 : (cap?cap:1),sizeof *seen);
+    if (!seen && mask) { mask=0; seen=calloc(cap,sizeof *seen); }
+    if (!seen) return UINT64_MAX;
     for (int pass=0;pass<2;pass++) {
         nvn_hmap *h=pass?&g_by_serial:&g_by_key;
         for (uint32_t i=0;i<h->cap;i++) {
             vkimg_t *im=h->vals[i];
             if (!im || !im->img || !im->mem || im->zero_shared || im->s2sp || im->s2t) continue;
             uint64_t key=(uint64_t)(uintptr_t)im->mem;
-            size_t j=0;while (j<count && seen[j]!=key) j++;
-            if (j<count) continue;
-            seen[count++]=key;
+            if (mask) {
+                // Non-null handles only. Keep the load at most one half.
+                size_t j=(size_t)(((key^(key>>20))*UINT64_C(0x9e3779b97f4a7c15))>>16)&mask;
+                while (seen[j] && seen[j]!=key) j=(j+1)&mask;
+                if (seen[j]) continue;
+                seen[j]=key;
+            } else {
+                size_t j=0;while (j<count && seen[j]!=key) j++;
+                if (j<count) continue;
+                seen[count++]=key;
+            }
             uint32_t slots;bytes+=vk_image_allocation_size(im->sub,im->allocation_bytes,&slots);
         }
     }
@@ -1909,6 +1953,59 @@ static void pkg_upload_vp(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
 static void pkg_upload_s(vkimg_t *im, const tex_t *t, const vkfmt_t *f, const uint8_t *vsrc);
 static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) { pkg_upload_s(im, t, f, NULL); }
 // vsrc: NVN2, a vmode-2 texture's storage as copied through the page table (pkg_upload_vp), read instead of t->mem; NULL: t->mem
+#if defined(DM_SNAPRYU)
+// Process each 512-byte GOB while its eight rows are resident. Preserve
+// guest block stride, padded sparse widths and level offsets from NVN2.
+static int oot_large_astc(const nvn_texdesc *d, unsigned level, unsigned layer,
+                          const uint8_t *src, uint8_t *dst, size_t pitch) {
+    if (d->format != 0x7b || d->target != 1 || d->width != d->height ||
+        (d->width != 6144 && d->width != 3072) || layer || level > 2 ||
+        pitch < 4096 || !nvn_gob_switch2) return 0;
+    uint32_t bytes, rows, slices, bpb;
+    uint64_t base;
+    unsigned th, td;
+    if (nvn_deswizzle_geom(d, level, layer, &bytes, &rows, &slices, &base, &th, &td, &bpb) ||
+        slices != 1 || th > 5 || td || bpb != 16 || bytes != pitch || bytes % 16) return 0;
+    uint32_t gobs = nvn_tex_level_gobs(d, level);
+    if (gobs < (bytes + 63) / 64) return 0;
+    const size_t block = 512u << th;
+    const uint32_t height = 8u << th;
+    src += base;
+    for (uint32_t y0 = 0; y0 < rows; y0 += height) {
+        const uint32_t limit = rows-y0 < height ? rows-y0 : height;
+        for (uint32_t x0 = 0; x0 < bytes; x0 += 512) {
+            const uint32_t stop = (x0+512 < bytes ? x0+512 : bytes) & ~63u;
+            for (uint32_t y = 0; y < limit; y += 8) {
+                const uint8_t *line = src + (y/8)*512;
+                uint8_t *row = dst + (size_t)(y0+y)*pitch;
+                uint32_t nr = limit-y < 8 ? limit-y : 8;
+                uint32_t x = x0;
+                for (; x < stop; x+=64) {
+                    const uint8_t *p = line + (x/64)*block;
+                    for (uint32_t i=0; i<nr; ++i) {
+                        const uint8_t *s = p + (i >> 2)*128 + (i & 3)*16;
+                        uint8_t *q = row + i*pitch + x;
+                        memcpy(q, s, 16);       memcpy(q+16, s+64, 16);
+                        memcpy(q+32, s+256, 16); memcpy(q+48, s+320, 16);
+                    }
+                }
+                if (x + 64 <= bytes || x == bytes) continue;
+                const uint8_t *p = line + (x/64)*block;
+                for (uint32_t i=0; i<nr; ++i) {
+                    const uint8_t *s = p + (i >> 2)*128 + (i & 3)*16;
+                    uint8_t *q = row + i*pitch + x;
+                    memcpy(q, s, 16);
+                    if (bytes-x > 16) memcpy(q+16, s+64, 16);
+                    if (bytes-x > 32) memcpy(q+32, s+256, 16);
+                }
+            }
+        }
+        if (y0+height<rows) src += gobs*block;
+    }
+    return 1;
+}
+#endif
+
 static void pkg_upload_s(vkimg_t *im, const tex_t *t, const vkfmt_t *f, const uint8_t *vsrc) {
 #if defined(DM_SNAPRYU)
     if (!vsrc && vp2_tex(t)) { pkg_upload_vp(im, t, f); return; }   // NVN2: a vmode-2 texture, through the page table (which calls back here with its copy)
@@ -1954,7 +2051,16 @@ static void pkg_upload_s(vkimg_t *im, const tex_t *t, const vkfmt_t *f, const ui
             if (linear) {   // linear storage: rows of the texture's stride, one level, one layer
                 size_t stride = t->d.stride ? t->d.stride : pitch;
                 for (uint32_t y = 0; y < by * z; y++) memcpy(dst + y * pitch, src + (size_t)y * stride, pitch);
-            } else if (nvn_deswizzle(&t->d, lv, ly, src, dst, pitch)) { VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+            }
+#if defined(DM_SNAPRYU)
+            else if (pitch >= 4096 && (t->d.width == 6144 || t->d.width == 3072) &&
+                     t->d.format == 0x7b && vk_oot_sharp_playing() &&
+                     oot_large_astc(&t->d, lv, ly, src, dst, pitch)) {
+                static int reported;
+                if (!reported) { reported = 1; VKLOG("OoT R21: large ASTC tile upload active"); }
+            }
+#endif
+            else if (nvn_deswizzle(&t->d, lv, ly, src, dst, pitch)) { VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
             uint64_t q3 = now_ns(); g_pkg_part[2] += q3 - q2;
             VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
             vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r); g_pkg_part[3] += now_ns() - q3;

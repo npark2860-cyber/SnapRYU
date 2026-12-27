@@ -216,9 +216,12 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         }
     } else if (quicksr_state && *quicksr_state && fsr4_allowed) {
         if (!QuickSrNpu::WasActiveInGamePassRecently()) {
+            const bool nvn_rgba8 = use_accelerated && framebuffer.nvn_image &&
+                                   framebuffer.nvn_format == VK_FORMAT_R8G8B8A8_UNORM &&
+                                   std::holds_alternative<std::monostate>(anti_alias);
             source_image_view = (*quicksr_state)
                                     ->Draw(device, scheduler, image_index, source_image,
-                                           source_image_view, render_extent, crop_rect);
+                                           source_image_view, render_extent, crop_rect, nvn_rgba8);
             crop_rect = {0, 0, 1, 1};
         }
     }

@@ -82,7 +82,7 @@ void vk_sub_resume(const nvnr_submission *saved);
 void vk_tex_archive_prepare(void); // bounded transfer reserve, before memory pressure
 
 // ---- memory pools (gfx_vk_core.c): the guest's pool memory is GPU memory where the driver can import it (VK_EXT_external_memory_host), else a GPU copy ----
-typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end; int flags, synced, noncoh; uint64_t stamp, stamp0, sync_epoch; const void *span; VkDeviceAddress gpu; uint64_t used, retry, last_binding_fence; VkDeviceMemory mem2; int bridge; int s48; int s48b; uint8_t addr_given; uint64_t dg_sync, dg_rev; } vkpool_t;   // sync_epoch: submission in which the copied contents were refreshed; serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync
+typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end; int flags, synced, noncoh; uint16_t s48d; uint64_t stamp, stamp0, sync_epoch; const void *span; VkDeviceAddress gpu; uint64_t used, retry, last_binding_fence; VkDeviceMemory mem2; int bridge; int s48; int s48b; uint8_t addr_given; uint16_t s48c; uint64_t dg_sync, dg_rev; } vkpool_t;   // sync_epoch: submission in which the copied contents were refreshed; serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync
 void vk_pool_note_addr(const void *mem, uint64_t size);
 void vk_pool_note_large_addr(const void *mem, uint64_t size);
 void vk_pool_note_large_tex(const void *mem, uint64_t size);
@@ -102,6 +102,10 @@ VkCommandBuffer vk_cmd_peek(void);     // same handle without marking main dirty
 int vk_main_dirty(void);
 int vk_sub_open(void);                 // a submission is being recorded
 VkCommandBuffer vk_upload_cmd(void);   // the current submission's upload command buffer (runs before the main one)
+#if defined(DM_SNAPRYU)
+void vk_oot_opening(void);
+void vk_oot_opening_shutdown(void);
+#endif
 int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size);
 void vk_gml_note(const uint32_t *log);   // its write log, copied back after the submission (gfx_vk_core.c gml_copy_back)   // raw global memory: the memory pool table (dmsh_abi.h DMSH_GMEM_MAP_*), 0 when the device has no buffer device address
 void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off);   // host-visible memory that lives until this submission completes

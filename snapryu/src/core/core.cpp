@@ -27,6 +27,7 @@
 #include "core/core_timing.h"
 #include "core/cpu_manager.h"
 #include "core/debugger/debugger.h"
+#include "common/oot_longshot.h"
 #include "core/device_memory.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/content_archive.h"
@@ -516,6 +517,14 @@ struct System::Impl {
         SetShuttingDown(true);
         Common::ADPF::Shutdown();
 
+        // OoT may issue IPC as soon as it sees the exit request. Quiesce its
+        // native threads while the services, timing and NVN callbacks are live.
+        const bool suspend_first =
+            is_powered_on && Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID());
+        if (suspend_first) {
+            std::scoped_lock lk{suspend_guard};
+            kernel.SuspendEmulation(true);
+        }
         is_powered_on = false;
         Core::Sv1::StopWatchdog();   // combined1120: join watchdog threads before tearing down system
         Core::NvnLayer::OnShutdown();
@@ -527,7 +536,9 @@ struct System::Impl {
         stop_event.request_stop();
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
-        kernel.SuspendEmulation(true);
+        if (!suspend_first) {
+            kernel.SuspendEmulation(true);
+        }
         Core::NvnLayer::DrainHostWork();
         kernel.CloseServices();
         kernel.ShutdownCores();

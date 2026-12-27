@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host adapter for the existing, unmodified LSFG ARM64 C ABI. No Anvil/ORT/QNN.
 #include "video_core/renderer_vulkan/vk_lsfg_arm64.h"
+#include "video_core/renderer_vulkan/vk_lsfg_arm64_oot.h"
 #include "video_core/renderer_vulkan/vk_snap_go_capture.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -13,9 +14,11 @@
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
+#include "common/env.h"
 #include "common/fs/fs_util.h"
 #include "common/logging.h"
 #include "common/lsfg_runtime.h"
+#include "common/oot_longshot.h"
 #include "common/settings.h"
 #include "common/steady_clock.h"
 #include "video_core/frame_gen/lsfg_cemu.h"
@@ -213,6 +216,10 @@ struct Arm64Lsfg::Impl {
     u64 sequence{};
     s64 last_time{};
     double interval{};
+    OotLsfgCadence oot_cadence{};
+    s64 oot_probe_ns{}, oot_display_ns{};
+    unsigned oot_startup_frames{};
+    bool oot_interrupted{};
     // Also set by the scheduler worker when a queued generation or reset fails.
     std::atomic<bool> failed{};
     bool allocated{};
@@ -341,14 +348,64 @@ struct Arm64Lsfg::Impl {
     }
     void ResetHost() {
         sequence = 0; last_time = 0; interval = 0;
+        oot_interrupted = false;
         encoded_output_ready = false;  // bak123: next use starts from UNDEFINED (always valid)
         reset_floor = q1_planned;      // bak131: generations before the reset may still read the history slots
         Settings::LsfgRuntime::active.store(false);
     }
     void Reset() {
+        oot_cadence = {};
+        ResetHistory();
+    }
+    void ResetHistory() {
         // History is reset on the worker, in queue order after the last queued generation.
         if (sequence && context) scheduler.Record([this](vk::CommandBuffer) { ResetModule(); });
         ResetHost();
+    }
+    static bool OotAutoEnabled(bool remote_only) {
+        // Compact mode has its own presentation target independent of the local monitor.
+        if (remote_only || !Common::OotLongshot::Active()) return false;
+        static const bool enabled = Common::EnvBool("SNAPRYU_OOT_LSFG_AUTO", true);
+        return enabled;
+    }
+    void InterruptOotHistory() {
+        if (sequence && !oot_interrupted) {
+            oot_interrupted = true;
+            Settings::LsfgRuntime::active.store(false);
+        }
+    }
+    bool OotAdmit(const Frame& frame) {
+        const auto fmt = EncodedFormat(swapchain.GetImageFormat());
+        if (frame.width < 128 || frame.height < 128 ||
+            (fmt != VK_FORMAT_R8G8B8A8_UNORM && fmt != VK_FORMAT_B8G8R8A8_UNORM)) {
+            oot_cadence = {};
+            return false;
+        }
+        const auto now = Now();
+        // A few slow boot-logo frames can otherwise compile the full LSFG
+        // pipeline under the submit mutex before the first AV1 output. Let
+        // the original cadence settle once, without touching playback speed.
+        if (oot_startup_frames < 120 &&
+            Common::OotLongshot::GpuActive(Settings::GetCurrentProgramID())) {
+            ++oot_startup_frames;
+            return false;
+        }
+        if (Common::OotLongshot::MoviePlaying(now)) {
+            // Keep 60 Hz originals through the opening and its menu overlay.
+            // Resume from fresh cadence and history after the decoder stops.
+            oot_cadence = {};
+            return false;
+        }
+        if (!oot_probe_ns || now - oot_probe_ns >= 5'000'000'000) {
+            const auto period = present.DisplayRefreshPeriodNs();
+            if (!oot_probe_ns || period != oot_display_ns) {
+                LOG_INFO(Render_Vulkan, "OoT Longshot LSFG Auto: display {:.1f} Hz",
+                         period > 0 ? 1e9 / double(period) : 60.0);
+            }
+            oot_display_ns = period;
+            oot_probe_ns = now;
+        }
+        return oot_cadence.Admit(now, oot_display_ns);
     }
     // Scheduler worker.
     void ResetModule() noexcept {
@@ -452,30 +509,51 @@ struct Arm64Lsfg::Impl {
         }
         if (!Settings::values.frame_gen.GetValue() || Settings::LsfgRuntime::paused.load()) {
             if (sequence) Reset();
+            else oot_cadence = {};
             return false;
+        }
+        const bool oot_auto = OotAutoEnabled(remote_only);
+        // Admit before any history copy, frame ID or queue reservation. A
+        // rejected original therefore makes no holes in the queue-1 ring.
+        if (oot_auto && !OotAdmit(*frame)) {
+            InterruptOotHistory();
+            return false;
+        }
+        if (oot_interrupted) {
+            // Do not drain while passing originals through. Resume with a new
+            // first sample only after all older history reads retire.
+            if (q1_on && q1_sem.GetCounter() < q1_planned) return false;
+            if (sequence > 1) ResetHistory();
+            else ResetHost();
         }
         peak_guest.width = (std::max)(peak_guest.width, guest.width);
         peak_guest.height = (std::max)(peak_guest.height, guest.height);
         Ensure(frame->width, frame->height, FlowScale(peak_guest, frame->width));
         const s64 now = Now();
         if (last_time && now - last_time > 1'000'000'000) Reset();
+        const u64 id = sequence + 1;
+        // bak131: slot id % 3 was last read by generation id - 2 (as its previous frame) on the LSFG queue.
+        if (q1_on && (id > 3 || reset_floor)) {
+            const u64 need = id > 3 ? gen_value[(id - 2) % 8] : reset_floor;
+            if (q1_sem.GetCounter() < need) {
+                if (oot_auto) {
+                    // Do not advance the sequence or overwrite a slot still read by queue 1.
+                    InterruptOotHistory();
+                    return false;
+                }
+                ++b131_slot_waits;
+                if (!q1_sem.Wait(need, 5'000'000'000ULL))
+                    throw std::runtime_error("bak131: LSFG queue generation not done in 5 s");
+            }
+            if (id > 3) reset_floor = 0;
+        }
         if (last_time) {
             const double dt = std::clamp(double(now - last_time), 8'000'000., 66'666'667.);
             interval = interval > 0.0 ? interval * .8 + dt * .2 : dt;
         }
         last_time = now;
-        const u64 id = ++sequence;
+        sequence = id;
         const u64 hn = HistorySlots();  // bak131
-        // bak131: slot id % 3 was last read by generation id - 2 (as its previous frame) on the LSFG queue.
-        if (q1_on && (id > 3 || reset_floor)) {
-            const u64 need = id > 3 ? gen_value[(id - 2) % 8] : reset_floor;
-            if (id > 3) reset_floor = 0;
-            if (q1_sem.GetCounter() < need) {
-                ++b131_slot_waits;
-                if (!q1_sem.Wait(need, 5'000'000'000ULL))
-                    throw std::runtime_error("bak131: LSFG queue generation not done in 5 s");
-            }
-        }
         // Copy into UNORM first to preserve encoded RGB bytes on an SRGB swapchain.
         // Only the subsequent UNORM-to-UNORM blit swaps BGRA/RGBA channels.
         VkImage source = *frame->image;
@@ -490,7 +568,7 @@ struct Arm64Lsfg::Impl {
             // The generated image belongs to the other queue. Keep the
             // original available to capture before signaling its semaphore.
             if (capture) capture->Single(frame, swapchain.GetImageFormat(), layout);
-            return ProcessQ1(frame, layout, blit, id, remote_only);
+            return ProcessQ1(frame, layout, blit, id, remote_only, oot_auto);
         }
 #if SNAPRYU_DIAGNOSTICS
         if (BisectMode() == LsfgBisect::Single) {
@@ -510,8 +588,8 @@ struct Arm64Lsfg::Impl {
         scheduler.Record([this, gi](vk::CommandBuffer cmd) { Generate(gi, cmd); });
         // bak123: the generation above always runs (the library needs continuous frame IDs);
         // only showing it depends on a free presentation frame.
-        const bool try_only = NoWait();
-        Frame* generated = try_only ? present.TryGetRenderFrame(frame->width, frame->height)
+        const bool try_only = oot_auto || NoWait();
+        Frame* generated = try_only ? present.TryGetRenderFrame(frame->width, frame->height, oot_auto)
                                    : present.GetRenderFrame();
         if (!generated) {
             if (!try_only)
@@ -559,7 +637,7 @@ struct Arm64Lsfg::Impl {
     // tick t; the worker then submits the generation and the generated frame's copies on the LSFG queue, waiting
     // there for t. Both the timeline and the generated frame's render_ready semaphore are signaled by SubmitSignal.
     bool ProcessQ1(Frame* frame, const Layout::FramebufferLayout& layout, BlitScreen& blit, u64 id,
-                   bool remote_only) {
+                   bool remote_only, bool oot_auto) {
         const u64 hn = HistorySlots();
         // Signal the original in the same submission as its history copy.
         // Neither the library nor a second main-queue submission is needed
@@ -569,8 +647,8 @@ struct Arm64Lsfg::Impl {
         gen_value[id % 8] = v;
         const LsfgCemuGenerateInfo gi{sizeof(LsfgCemuGenerateInfo), *history[(id - 1) % hn],
                                       *history[id % hn], *output, id - 1, id, VK_NULL_HANDLE};
-        const bool try_only = NoWait();
-        Frame* generated = try_only ? present.TryGetRenderFrame(frame->width, frame->height)
+        const bool try_only = oot_auto || NoWait();
+        Frame* generated = try_only ? present.TryGetRenderFrame(frame->width, frame->height, oot_auto)
                                     : present.GetRenderFrame();
         if (try_only) Note123(generated != nullptr);
         if (generated) blit.PrepareFrame(device, generated, layout);
@@ -588,6 +666,7 @@ struct Arm64Lsfg::Impl {
         if (generated) {
             generated->wait_timeline = *q1_sem;
             generated->wait_value = v;
+            generated->oot_original_due_ns = oot_auto ? display_time + half_interval : 0;
             if (remote_only) present.DiscardRenderedFrame(generated);
             else present.Present(generated, display_time, true, half_interval);
         }

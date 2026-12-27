@@ -17,6 +17,8 @@
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
 #include "shader_recompiler/frontend/ir/program.h"
+#include "shader_recompiler/backend/spirv/oot_mesh_scan.h"
+#include "shader_recompiler/backend/spirv/oot_record_load.h"
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -161,8 +163,63 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
     }
 }
 
-void Traverse(EmitContext& ctx, IR::Program& program) {
+// Integer REDUX lowers to 32 shuffles masked by the same active ballot.
+// Accept only the complete reduction in one straight-line block. The active
+// invocations of each aligned group of 32 contribute once, even when divergent.
+bool OotWarpReduction(EmitContext& ctx, IR::Inst& last, IR::Inst* active) {
+    using Op = IR::Opcode;
+    const bool sum = last.GetOpcode() == Op::IAdd32;
+    auto match = [](IR::Value v, Op op) -> IR::Inst* {
+        auto* p = v.TryInstRecursive();
+        return p && p->GetOpcode() == op ? p : nullptr;
+    };
+    IR::Inst* node{&last};
+    IR::Value source;
+    for (int i = 31; i >= 0; --i) {
+        const IR::Value lane{static_cast<u32>(i)};
+        if (!node || node->HasAssociatedPseudoOperation()) return false;
+        // The optimizer folds IAdd32(0, lane0). Integer addition wraps
+        // modulo 2^32. Never reorder a floating-point reduction.
+        auto* masked = sum && i == 0 ? node : match(node->Arg(1), Op::BitwiseAnd32);
+        if (!masked) return false;
+        auto* sh = match(masked->Arg(0), Op::ShuffleIndex);
+        auto* neg = match(masked->Arg(1), Op::INeg32);
+        if (!sh || !neg || sh->Arg(1).Resolve() != lane ||
+            sh->Arg(2).Resolve() != IR::Value{31U} || sh->Arg(3).Resolve() != IR::Value{0U}) {
+            return false;
+        }
+        if (i == 31) source = sh->Arg(0).Resolve();
+        if (source != sh->Arg(0).Resolve()) return false;
+        auto* bit = match(neg->Arg(0), Op::BitwiseAnd32);
+        if (!bit || bit->Arg(1).Resolve() != IR::Value{1U}) return false;
+        auto* shr = match(bit->Arg(0), Op::ShiftRightLogical32);
+        if (!shr || shr->Arg(1).Resolve() != lane || shr->Arg(0).TryInstRecursive() != active) {
+            return false;
+        }
+        if (i == 0) {
+            if (!sum && node->Arg(0).Resolve() != IR::Value{0U}) return false;
+        } else {
+            node = match(node->Arg(0), sum && i == 1 ? Op::BitwiseAnd32 : last.GetOpcode());
+        }
+    }
+    // Sirit lacks clustered reductions. Use its four-operand layout then
+    // replace the opcode before validation, as for other missing operations.
+    ctx.AddCapability(spv::Capability::GroupNonUniformArithmetic);
+    ctx.AddCapability(spv::Capability::GroupNonUniformClustered);
+    const Id result{ctx.OpBitFieldInsert(ctx.U32[1],
+        ctx.Const(static_cast<u32>(spv::Scope::Subgroup)),
+        Id{static_cast<u32>(spv::GroupOperation::ClusteredReduce)}, ctx.Def(source), ctx.Const(32U))};
+    ctx.opcode_rewrites.emplace_back(result.value, sum ? spv::Op::OpGroupNonUniformIAdd
+                                                        : spv::Op::OpGroupNonUniformUMax);
+    last.SetDefinition<Id>(result);
+    return true;
+}
+
+void Traverse(EmitContext& ctx, IR::Program& program, bool oot_clusters, OotRecordEmitter* records) {
     IR::Block* current_block{};
+    const bool oot_mesh = oot_clusters && program.stage == Stage::Mesh;
+    std::vector<std::pair<IR::Inst*, OotMeshScanInfo>> scans;
+    size_t scan_count{};
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Block: {
@@ -172,7 +229,39 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
+            IR::Inst* active{};
+            // Find the scan tails before emitting ShuffleIndex, which consumes
+            // its GetInBoundsFromOp pseudo. Keep matches local to this block.
+            if (oot_mesh) {
+                scans.clear();
+                for (auto& inst : current_block->Instructions()) {
+                    if (inst.GetOpcode() == IR::Opcode::SubgroupBallot &&
+                        inst.Arg(0).Resolve() == IR::Value{true}) {
+                        active = &inst;
+                    } else if (active && inst.GetOpcode() == IR::Opcode::IAdd32) {
+                        if (auto scan = MatchOotMeshScan(inst, active)) {
+                            scans.emplace_back(&inst, *scan);
+                        }
+                    }
+                }
+                active = nullptr;
+            }
+            size_t next_scan{};
             for (IR::Inst& inst : node.data.block->Instructions()) {
+                if (records && records->Emit(ctx, inst)) continue;
+                if (oot_mesh && next_scan < scans.size() && scans[next_scan].first == &inst) {
+                    EmitOotMeshScan(ctx, inst, scans[next_scan++].second);
+                    ++scan_count;
+                    continue;
+                }
+                if (oot_clusters && inst.GetOpcode() == IR::Opcode::SubgroupBallot &&
+                    inst.Arg(0).Resolve() == IR::Value{true}) {
+                    active = &inst;
+                } else if (active && (inst.GetOpcode() == IR::Opcode::UMax32 ||
+                            ((ctx.oot_fixed_broadcast || oot_mesh) && inst.GetOpcode() == IR::Opcode::IAdd32)) &&
+                           OotWarpReduction(ctx, inst, active)) {
+                    continue;
+                }
                 EmitInst(ctx, &inst);
             }
             break;
@@ -237,15 +326,18 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             current_block = nullptr;
         }
     }
+    if (oot_mesh) {
+        LOG_INFO(Shader_SPIRV, "OoT R7: mesh exclusive scan count {}", scan_count);
+    }
 }
 
-Id DefineMain(EmitContext& ctx, IR::Program& program) {
+Id DefineMain(EmitContext& ctx, IR::Program& program, bool oot_clusters, OotRecordEmitter* records) {
     const Id void_function{ctx.TypeFunction(ctx.void_id)};
     const Id main{ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function)};
     for (IR::Block* const block : program.blocks) {
         block->SetDefinition(ctx.OpLabel());
     }
-    Traverse(ctx, program);
+    Traverse(ctx, program, oot_clusters, records);
     ctx.OpFunctionEnd();
     return main;
 }
@@ -619,6 +711,7 @@ void RewriteOpcodes(std::vector<u32>& code, std::span<const std::pair<u32, spv::
             return;
         }
         if (opcode == spv::Op::OpGroupNonUniformShuffleXor ||
+            opcode == spv::Op::OpBitFieldInsert ||
             opcode == spv::Op::OpGroupNonUniformQuadBroadcast ||
             opcode == spv::Op::OpCompositeExtract ||
             opcode == spv::Op::OpAtomicExchange) {
@@ -679,12 +772,27 @@ void PatchMeshInstructions(std::vector<u32>& code, const EmitContext& ctx) {
 }
 } // Anonymous namespace
 
-std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings) {
+std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings, bool oot_clusters, bool oot_records) {
     const std::optional<u32> tensor_scratch_word{ReserveCooperativeHmmaScratch(profile, program)};
     EmitContext ctx{profile, runtime_info, program, bindings};
+    ctx.oot_fixed_broadcast = oot_clusters && program.stage == Stage::Compute;
+    // The selected native mesh shaders stage all attributes in workgroup
+    // memory. Nothing in the Output storage class is live before the epilogue.
+    ctx.oot_mesh_workgroup_outputs = oot_records && program.stage == Stage::Mesh &&
+                                     !runtime_info.mesh_as_compute;
     ctx.tensor_scratch_word = tensor_scratch_word;
     DefineSoftwareMatrixFunctions(ctx, program);
-    const Id main{DefineMain(ctx, program)};
+    OotRecordEmitter records;
+    if (oot_records) {
+        records.Prepare(ctx, program);
+        u32 reads{};
+        for (const auto& plan : records.plans) reads += OotLayouts[plan.layout].count;
+        LOG_INFO(Shader_SPIRV, "OoT R13: {} grouped {} reads in {} records",
+                 program.stage == Stage::Mesh ? "mesh" : program.stage == Stage::VertexB ? "model" :
+                 program.stage == Stage::Compute ? "compute" : "fragment",
+                 reads, records.plans.size());
+    }
+    const Id main{DefineMain(ctx, program, oot_clusters, oot_records ? &records : nullptr)};
     DefineEntryPoint(program, ctx, main);
     if (profile.support_float_controls) {
         ctx.AddExtension("SPV_KHR_float_controls");
@@ -696,6 +804,19 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     PatchPhiNodes(program, ctx);
     std::vector<u32> code{ctx.Assemble()};
     RewriteOpcodes(code, ctx.opcode_rewrites);
+    if (oot_clusters && ctx.stage == Stage::Mesh) {
+        const auto sums = std::ranges::count(ctx.opcode_rewrites, spv::Op::OpGroupNonUniformIAdd,
+                                             &std::pair<u32, spv::Op>::second);
+        LOG_INFO(Shader_SPIRV, "OoT R7: mesh clustered IAdd count {}", sums);
+    } else if (oot_clusters) {
+        const auto count = std::ranges::count(ctx.opcode_rewrites, spv::Op::OpGroupNonUniformUMax,
+                                              &std::pair<u32, spv::Op>::second);
+        LOG_INFO(Shader_SPIRV, "OoT R5: {} clustered UMax count {}",
+                 ctx.stage == Stage::Task ? "task" : "compute", count);
+        const auto sums = std::ranges::count(ctx.opcode_rewrites, spv::Op::OpGroupNonUniformIAdd,
+                                             &std::pair<u32, spv::Op>::second);
+        if (sums) LOG_INFO(Shader_SPIRV, "OoT R6: compute clustered IAdd count {}", sums);
+    }
     PatchMeshInstructions(code, ctx);
     if (ctx.cooperative_hmma) {
         PatchCooperativeHmma(code, *ctx.cooperative_hmma);

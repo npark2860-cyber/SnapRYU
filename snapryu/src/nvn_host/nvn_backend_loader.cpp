@@ -425,6 +425,15 @@ bool GetLoadedModuleSpan(std::uintptr_t& base, std::size_t& size) noexcept {
     return base != 0 && size != 0;
 }
 
+bool SetOotGpu(bool enable) noexcept {
+    if (ActiveBackend() != BackendKind::Switch2 || !g_module) {
+        return false;
+    }
+    int (*set_profile)(int) = nullptr;
+    return BindSymbol(g_module, "vk_oot_gpu_v1", set_profile, false) &&
+           set_profile && set_profile(enable ? 1 : 0) == 1;
+}
+
 void SetFpsState(std::uint8_t* ptr) noexcept {
     if (IsLoaded() && g_api.p_dm_fps_state != nullptr) {
         __atomic_store_n(g_api.p_dm_fps_state, ptr, __ATOMIC_RELEASE);
